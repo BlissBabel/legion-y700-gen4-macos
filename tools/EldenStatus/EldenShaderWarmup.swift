@@ -34,7 +34,7 @@ enum DesktopWarmup {
     // Admit at most one small offscreen pass after the standard stages. An
     // in-flight driver compile is synchronous and must run to completion.
     static func allowed(elapsed: Double, lowPower: Bool, thermal: ProcessInfo.ThermalState) -> Bool {
-        elapsed < 2.0 && !lowPower && (thermal == .nominal || thermal == .fair)
+        elapsed < 5.0 && !lowPower && (thermal == .nominal || thermal == .fair)
     }
 }
 

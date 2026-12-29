@@ -283,9 +283,9 @@ do {
     let extra = DesktopWarmup.stage
     let plan = ["coreimage.blur-chain", extra]
     let desktop = ShaderWarmupLedger(dir: root.appendingPathComponent("desktop"))
-    assert(DesktopWarmup.allowed(elapsed: 1.99, lowPower: false, thermal: .nominal))
-    assert(DesktopWarmup.allowed(elapsed: 1, lowPower: false, thermal: .fair))
-    assert(!DesktopWarmup.allowed(elapsed: 2, lowPower: false, thermal: .nominal))
+    assert(DesktopWarmup.allowed(elapsed: 4.99, lowPower: false, thermal: .nominal))
+    assert(DesktopWarmup.allowed(elapsed: 2.0, lowPower: false, thermal: .fair))
+    assert(!DesktopWarmup.allowed(elapsed: 5.0, lowPower: false, thermal: .nominal))
     assert(!DesktopWarmup.allowed(elapsed: 0, lowPower: true, thermal: .nominal))
     for pressure in [ProcessInfo.ThermalState.serious, .critical] {
         assert(!DesktopWarmup.allowed(elapsed: 0, lowPower: false, thermal: pressure))

@@ -22,7 +22,7 @@ done
 
 # Use the toolkit runtime before the developer tools shim on macOS.
 export LC_ALL=C
-for py in /opt/elden/python/bin/python3 "$HOME/Library/Application Support/Elden/runtime/python/bin/python3" python python3; do
+for py in /opt/elden/python/bin/python3 "${HOME:-}/Library/Application Support/Elden/runtime/python/bin/python3" python python3; do
     if command -v "$py" >/dev/null && "$py" -I -B -c 'import sys;sys.exit(sys.version_info < (3,8))' 2>/dev/null; then
         break
     fi
@@ -38,6 +38,7 @@ import struct
 import subprocess
 import sys
 import time
+import xml.parsers.expat
 
 mode, as_json, dry = sys.argv[1], sys.argv[2] == "1", sys.argv[3] == "1"
 duration = 10 if mode == "quick" else 60
@@ -54,18 +55,42 @@ def run(*args):
 def text(*args):
     return run(*args).decode("utf-8", "replace")
 
-def properties(cls):
+def parse_properties(data):
     try:
-        return plistlib.loads(run("/usr/sbin/ioreg", "-a", "-r", "-c", cls, "-d", "1"))[0]
-    except (ValueError, IndexError, KeyError, plistlib.InvalidFileException):
+        items = plistlib.loads(data)
+    except (ValueError, TypeError, IndexError, KeyError, plistlib.InvalidFileException,
+            xml.parsers.expat.ExpatError):
         return {}
+    return items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else {}
+
+def properties(cls):
+    return parse_properties(run("/usr/sbin/ioreg", "-a", "-r", "-c", cls, "-d", "1"))
+
+def external_power(battery, power):
+    connected = battery.get("ExternalConnected")
+    if isinstance(connected, int):
+        return int(bool(connected))
+    # Either port proves AC; both must report offline to prove battery operation.
+    ports = (power.get("ExternalOnline"), power.get("ShortPortOnline"))
+    if any(isinstance(v, int) and v != 0 for v in ports):
+        return 1
+    return 0 if ports == (0, 0) else None
 
 def panel_mode():
     # CGDisplayMode describes the compositor, not the transient DPU idle rate.
-    from ctypes import CDLL, byref, c_double, c_size_t, c_uint32, c_void_p
+    from ctypes import CDLL, POINTER, byref, c_double, c_int32, c_size_t, c_uint32, c_void_p
     try:
         cg = CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGGetActiveDisplayList.argtypes = [c_uint32, POINTER(c_uint32), POINTER(c_uint32)]
+        cg.CGGetActiveDisplayList.restype = c_int32
+        for fn in (cg.CGDisplayIsBuiltin, cg.CGDisplayVendorNumber, cg.CGDisplayModelNumber):
+            fn.argtypes = [c_uint32]
+            fn.restype = c_uint32
+        cg.CGDisplayCopyDisplayMode.argtypes = [c_uint32]
         cg.CGDisplayCopyDisplayMode.restype = c_void_p
+        for fn in (cg.CGDisplayModeRelease, cg.CGDisplayModeGetRefreshRate,
+                   cg.CGDisplayModeGetPixelWidth, cg.CGDisplayModeGetPixelHeight):
+            fn.argtypes = [c_void_p]
         cg.CGDisplayModeRelease.restype = None
         cg.CGDisplayModeGetRefreshRate.restype = c_double
         cg.CGDisplayModeGetPixelWidth.restype = cg.CGDisplayModeGetPixelHeight.restype = c_size_t
@@ -161,7 +186,7 @@ def sample():
     s["load_mw"] = number(battery.get("PowerTelemetryData", {}).get("SystemLoad"))
     s["pack_uv"] = number(power.get("PackVoltageUV"))
     s["battery_pct"] = number(battery.get("CurrentCapacity"))
-    s["external"] = number(power.get("ExternalOnline"))
+    s["external"] = external_power(battery, power)
     for k in ("thermal-state", "hottest-cpu-deci-c", "gpu-temp-deci-c", "skin-mC", "xo-mC",
               "gpu-ceiling-khz", "cpu-input-boosts"):
         s[k] = number(thermal.get(k))
@@ -203,6 +228,20 @@ def latency(start, end):
     return {"matched": len(values), "p50": round(values[(len(values)-1)//2], 2),
             "p95": round(values[math.ceil(len(values)*.95)-1], 2)}
 
+def check_fixtures():
+    short_only = {"ExternalOnline": 0, "ShortPortOnline": 1}
+    xml = plistlib.dumps([short_only])
+    assert external_power({}, parse_properties(xml)) == 1
+    assert external_power({"ExternalConnected": False}, short_only) == 0
+    assert external_power({"ExternalConnected": True}, {}) == 1
+    assert external_power({}, {"ExternalOnline": 1}) == 1
+    assert external_power({}, {"ExternalOnline": 0, "ShortPortOnline": 0}) == 0
+    assert external_power({}, {"ExternalOnline": 0}) is None
+    assert external_power({}, {}) is None
+    for bad in (xml[:-12], xml.replace(b"ShortPortOnline", b"Short\x01PortOnline"),
+                plistlib.dumps([]), plistlib.dumps(short_only), plistlib.dumps([123])):
+        assert parse_properties(bad) == {}
+
 def fixture(i):
     s = parse_system("""kern.erhai_cpu.cap0_khz: 2400000
 kern.erhai_cpu.cap1_khz: 2649600
@@ -216,11 +255,15 @@ machdep.sm8750_gpu_recovery: lost 0 recoveries 0 jobs_failed 0 failures 0 watchd
 vm.swapusage: total = 512.00M used = 12.50M free = 499.50M""" % (1000+i*400000, 10+i*120, i*800, i*1200),
         "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages occupied by compressor: 100.\nSwapouts: 0.",
         " 123 0:%02d.00 51200 /System/WindowServer\n 456 0:00.12 8192 elden-refreshd" % i)
+    s["external"] = external_power({}, {"ExternalOnline": 0, "ShortPortOnline": 1})
     s.update({"profile": "eco", "cpu0-level-changes": 100+i*20, "cpu1-level-changes": 50+i*4,
               "cpu0-demand-khz": 2400000, "cpu0-ceiling-khz": 2400000, "cpu-input-boosts": i*80,
               "ws_panel": {"hz": 120, "pixel_width": 1524, "pixel_height": 2434},
               "flips": i*200, "compressed-flips": i*200, "underruns": 0, "mode-hz": 120, "load_mw": 4000+i, "hottest-cpu-deci-c": 297})
     return s
+
+if dry:
+    check_fixtures()
 
 rows = []
 start_trace = end_trace = None
