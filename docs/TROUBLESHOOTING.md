@@ -261,3 +261,49 @@ Y700 四代双 USB-C 口共享同一颗 `usb@a600000` 控制器（通过 TLMM GP
 | **长边接无源外设/扩展坞 + 短边充电**，或 **长边接带 PD 供电的扩展坞** | ✅ **支持并存** | 长边作为 Host 不抢充电输入（或扩展坞直通 PD 供电），实测可边用外设/外屏边充 |
 | **长边连电脑（PC/Mac USB 数据）+ 短边插 PD 充电器** | ❌ **仅通数据，短边不供电（甚至掉电）** | **ADSP `battery_charger` 固件「长边优先」选口策略**（已在 `elden-linux` 与 macOS 实机验证）：当双口同时有外部 VBUS 输入时，ADSP 虽能在短边握手 PD 契约，但**强制只从长边（电脑 5V SDP 口）取电**；电脑 USB 口仅 100–500 mA，低于平板亮屏功耗，导致短边空插不充甚至净放电。**建议**：需要边连电脑调试/传文件边快充时，改用 **Wi-Fi SSH / SMB + 单口 68W PD 快充** |
 | **长边插 PD 充电器 + 短边连电脑** | ℹ️ **充电正常，短边暂不枚举为电脑调试口** | 当前 macOS `EldenUsbMux` 仅支持将 USB Host（接外设）切换至短边，Device 模式（`DBG1`/`DBG3`/`en1` 连电脑）目前固定绑定长边（GPIO 29 LOW） |
+
+---
+
+## 9. macOS 原生屏幕共享卡在“正在连接”（Issue #27） {#screen-sharing}
+
+自动登录后，另一台 Mac 通过「屏幕共享」或 VNC 连接平板，迟迟看不到认证窗口，服务端日志反复出现 `no agent on console`。在 macOS 27.3 上，`screensharingd` 收到 TCP 5900 端口的连接请求时按需启动，空闲约 15 秒后退出。**保持客户端停在“正在连接”，在平板终端检查**：
+
+```bash
+bash scripts/elden_screensharing_heal.sh --check
+```
+
+出现 `idle` 时重新发起连接再查。出现 `missing`（当前用户缺少 Agent）或 `stale`（Agent 早于本次服务启动，可能未重新 check-in）时，执行一次：
+
+```bash
+sudo bash scripts/elden_screensharing_heal.sh --heal
+```
+
+可先加 `--dry-run` 预览。脚本只重启当前登录用户（UID ≥ 500）的 `ScreensharingAgent`，若显示 `disabled=yes` 会先启用它。停在登录窗口、服务未运行、Agent 与服务同秒或稍后启动时均跳过。修复后，确认客户端能进入认证并显示桌面。
+
+### 复现时保留现场
+
+在修复前执行 `sudo bash scripts/collect_blackbox_logs.sh --skip-system-log`，反馈时只需附上 `screen-sharing.txt`。其中 `autoLoginUser` 只记录开关，进程按 PID、UID、运行时长和名称列出。手动排查时按下列三步对照，原始命令行可能带有个人信息，请勿直接公开。
+
+```bash
+# 1. 区分服务、当前用户的 Agent 和其他会话
+pgrep -fl 'screensharing|Screensharing'
+
+# 2. 检查当前用户的触发器、运行次数和禁用表
+U=$(stat -f %u /dev/console)
+if [ "$U" -ge 500 ]; then
+  sudo launchctl print "gui/$U/com.apple.screensharing.agent" | grep -E 'state =|runs =|last exit|notifyd|WatchPaths|throttl'
+  launchctl print-disabled "gui/$U" | grep -i screensharing || true
+fi
+```
+
+**3. 仅供维护者在隔离测试机复核通知**。下面的 Darwin 通知面向全系统，可能唤起 LoginWindow 的 Agent。日常修复直接使用上面的 `--heal`。在当前用户 Agent 缺失、服务仍运行时，比较通知前后的 `runs`：
+
+```bash
+if [ "$U" -ge 500 ]; then
+  notifyutil -p com.apple.screensharing.agent.launchd
+  sleep 1
+  sudo launchctl print "gui/$U/com.apple.screensharing.agent" | grep -E 'state =|runs =|last exit'
+fi
+```
+
+若 `runs` 未增加，检查禁用表、`com.apple.notifyd.matching` 和启动限流状态；若次数增加但连接仍卡住，检查日志中是否出现 `SSDaemon_Checkin success`。
