@@ -1,5 +1,5 @@
 diff --git a/firmware/boot-manager/ErhaiTouch.c b/firmware/boot-manager/ErhaiTouch.c
-index 3181b2bc..f59bf719 100644
+index 3181b2b..f59bf71 100644
 --- a/firmware/boot-manager/ErhaiTouch.c
 +++ b/firmware/boot-manager/ErhaiTouch.c
 @@ -7,7 +7,9 @@
@@ -97,10 +97,10 @@ index 3181b2bc..f59bf719 100644
          return Failed;
      }
 diff --git a/firmware/boot-manager/PickerLogic.h b/firmware/boot-manager/PickerLogic.h
-index a4dfefa4..54680a78 100644
+index a4dfefa..26b95d6 100644
 --- a/firmware/boot-manager/PickerLogic.h
 +++ b/firmware/boot-manager/PickerLogic.h
-@@ -12,11 +12,42 @@ typedef unsigned int     pkr_u32;
+@@ -12,11 +12,90 @@ typedef unsigned int     pkr_u32;
  #endif
  
  #define PICKER_MAX_SLOTS  12U
@@ -141,10 +141,58 @@ index a4dfefa4..54680a78 100644
 +    *ly_out = cx;
 +}
 +
++/* Portrait GOP rotated 270 deg CW (90 deg CCW; 180 deg flip of rot90), matching TB322FC
++ * landscape orientation with sm8750-sensors-edge = "right":
++ *   Forward (logical -> physical): px = phys_w - 1 - ly, py = lx
++ *   Inverse (physical -> logical): lx = py, ly = phys_w - 1 - px
++ */
++static inline void picker_rot270_rect(
++    pkr_u32 lx, pkr_u32 ly, pkr_u32 lw, pkr_u32 lh,
++    pkr_u32 phys_w,
++    pkr_u32 *px_out, pkr_u32 *py_out, pkr_u32 *pw_out, pkr_u32 *ph_out)
++{
++    *px_out = phys_w - (ly + lh);
++    *py_out = lx;
++    *pw_out = lh;
++    *ph_out = lw;
++}
++
++static inline void picker_rot270_touch_from_portrait(
++    pkr_u32 raw_x, pkr_u32 raw_y, pkr_u32 phys_w, pkr_u32 phys_h,
++    pkr_u32 *lx_out, pkr_u32 *ly_out)
++{
++    pkr_u32 cx = (phys_w > 0U && raw_x >= phys_w) ? (phys_w - 1U) : raw_x;
++    pkr_u32 cy = (phys_h > 0U && raw_y >= phys_h) ? (phys_h - 1U) : raw_y;
++    *lx_out = cy;
++    *ly_out = (phys_w > 0U) ? ((phys_w - 1U) - cx) : 0U;
++}
++
++static inline void picker_rot_rect(
++    pkr_u32 lx, pkr_u32 ly, pkr_u32 lw, pkr_u32 lh,
++    pkr_u32 phys_w, pkr_u32 phys_h, pkr_u32 deg,
++    pkr_u32 *px_out, pkr_u32 *py_out, pkr_u32 *pw_out, pkr_u32 *ph_out)
++{
++    if (deg == 270U) {
++        picker_rot270_rect(lx, ly, lw, lh, phys_w, px_out, py_out, pw_out, ph_out);
++        return;
++    }
++    picker_rot90_rect(lx, ly, lw, lh, phys_h, px_out, py_out, pw_out, ph_out);
++}
++
++static inline void picker_flip180_point(
++    pkr_u32 x, pkr_u32 y, pkr_u32 w, pkr_u32 h,
++    pkr_u32 *ox_out, pkr_u32 *oy_out)
++{
++    pkr_u32 cx = (w > 0U && x >= w) ? (w - 1U) : x;
++    pkr_u32 cy = (h > 0U && y >= h) ? (h - 1U) : y;
++    *ox_out = (w > 0U) ? ((w - 1U) - cx) : 0U;
++    *oy_out = (h > 0U) ? ((h - 1U) - cy) : 0U;
++}
++
  enum picker_slot_kind { PICKER_SLOT_OS = 0, PICKER_SLOT_UTIL = 1, PICKER_SLOT_LANG = 2 };
  enum picker_tap_act   { PICKER_TAP_NONE = 0, PICKER_TAP_SELECT = 1, PICKER_TAP_ACTIVATE = 2, PICKER_TAP_LANG = 3 };
  enum picker_cfm_act   { PICKER_CFM_CANCEL = 0, PICKER_CFM_PREV = 1, PICKER_CFM_NEXT = 2, PICKER_CFM_OK = 3 };
-@@ -52,9 +83,10 @@ static inline int picker_compute_layout(pkr_u32 w, pkr_u32 h, pkr_u32 entry_coun
+@@ -52,9 +131,10 @@ static inline int picker_compute_layout(pkr_u32 w, pkr_u32 h, pkr_u32 entry_coun
      pkr_u32 hi_w     = (w >= 2400U);
      pkr_u32 top_h    = hi_h ? 104U : 84U;
      pkr_u32 card_h   = hi_h ? 500U : 310U;
@@ -158,14 +206,15 @@ index a4dfefa4..54680a78 100644
          card_w = max_cw;
  
 diff --git a/firmware/boot-manager/UiPicker.c b/firmware/boot-manager/UiPicker.c
-index 996c9328..aa976cec 100644
+index 996c932..0335bc8 100644
 --- a/firmware/boot-manager/UiPicker.c
 +++ b/firmware/boot-manager/UiPicker.c
-@@ -16,8 +16,12 @@ STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mPal[] = {
+@@ -16,8 +16,13 @@ STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mPal[] = {
  
  STATIC struct picker_layout           mLay;
  STATIC BOOLEAN                        mActive;
 +STATIC BOOLEAN                        mRotated;
++STATIC UINT16                         mRotDeg;
 +STATIC UINT32                         mPhysW;
 +STATIC UINT32                         mPhysH;
  STATIC UINT8                          mLang;
@@ -174,13 +223,13 @@ index 996c9328..aa976cec 100644
  
  STATIC EFI_GRAPHICS_OUTPUT_BLT_PIXEL Blend2 (
    EFI_GRAPHICS_OUTPUT_BLT_PIXEL Fg, EFI_GRAPHICS_OUTPUT_BLT_PIXEL Bg, UINT8 A)
-@@ -38,9 +42,34 @@ STATIC VOID FillRect (EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINTN X, UINTN Y, UINTN
+@@ -38,9 +43,42 @@ STATIC VOID FillRect (EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINTN X, UINTN Y, UINTN
      return;
    W = (W > mLay.w - X) ? (mLay.w - X) : W;
    H = (H > mLay.h - Y) ? (mLay.h - Y) : H;
 +  if (mRotated) {
 +    pkr_u32  Px, Py, Pw, Ph;
-+    picker_rot90_rect ((pkr_u32)X, (pkr_u32)Y, (pkr_u32)W, (pkr_u32)H, mPhysH, &Px, &Py, &Pw, &Ph);
++    picker_rot_rect ((pkr_u32)X, (pkr_u32)Y, (pkr_u32)W, (pkr_u32)H, mPhysW, mPhysH, mRotDeg, &Px, &Py, &Pw, &Ph);
 +    Gop->Blt (Gop, &C, EfiBltVideoFill, 0, 0, Px, Py, Pw, Ph, 0);
 +    return;
 +  }
@@ -197,10 +246,18 @@ index 996c9328..aa976cec 100644
 +    return;
 +  }
 +  pkr_u32  Px, Py, Pw, Ph;
-+  picker_rot90_rect ((pkr_u32)X, (pkr_u32)Y, (pkr_u32)W, (pkr_u32)H, mPhysH, &Px, &Py, &Pw, &Ph);
-+  for (UINTN ry = 0; ry < H; ++ry) {
-+    for (UINTN rx = 0; rx < W; ++rx) {
-+      mRotBuf[(W - 1U - rx) * H + ry] = Src[ry * W + rx];
++  picker_rot_rect ((pkr_u32)X, (pkr_u32)Y, (pkr_u32)W, (pkr_u32)H, mPhysW, mPhysH, mRotDeg, &Px, &Py, &Pw, &Ph);
++  if (mRotDeg == 270U) {
++    for (UINTN ry = 0; ry < H; ++ry) {
++      for (UINTN rx = 0; rx < W; ++rx) {
++        mRotBuf[rx * H + (H - 1U - ry)] = Src[ry * W + rx];
++      }
++    }
++  } else {
++    for (UINTN ry = 0; ry < H; ++ry) {
++      for (UINTN rx = 0; rx < W; ++rx) {
++        mRotBuf[(W - 1U - rx) * H + ry] = Src[ry * W + rx];
++      }
 +    }
 +  }
 +  Gop->Blt (Gop, mRotBuf, EfiBltBufferToVideo, 0, 0, Px, Py, Pw, Ph, Pw * sizeof (mRotBuf[0]));
@@ -209,7 +266,7 @@ index 996c9328..aa976cec 100644
  STATIC VOID BlitRle (EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINTN X, UINTN Y, UINTN W, UINTN H,
                       CONST UINT8 *Rle, EFI_GRAPHICS_OUTPUT_BLT_PIXEL Fg, EFI_GRAPHICS_OUTPUT_BLT_PIXEL Bg)
  {
-@@ -54,7 +83,7 @@ STATIC VOID BlitRle (EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINTN X, UINTN Y, UINTN
+@@ -54,7 +92,7 @@ STATIC VOID BlitRle (EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINTN X, UINTN Y, UINTN
      while (n-- > 0 && i < Total)
        mBuf[i++] = c;
    }
@@ -218,7 +275,7 @@ index 996c9328..aa976cec 100644
  }
  
  STATIC VOID DrawRoundBox (EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINTN X, UINTN Y, UINTN W, UINTN H,
-@@ -81,7 +110,7 @@ STATIC VOID DrawRoundBox (EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINTN X, UINTN Y, U
+@@ -81,7 +119,7 @@ STATIC VOID DrawRoundBox (EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop, UINTN X, UINTN Y, U
          mBuf[dy * R + dx] = Blend2 (Edge ? Bdr : Fill, Bg, a);
        }
      }
@@ -227,7 +284,7 @@ index 996c9328..aa976cec 100644
    }
  }
  
-@@ -179,10 +208,24 @@ STATIC CONST CHAR16 *SlotLabel (CONST UNIXNU_CONFIG *Cfg, UINTN Idx, UINTN *Icon
+@@ -179,10 +217,25 @@ STATIC CONST CHAR16 *SlotLabel (CONST UNIXNU_CONFIG *Cfg, UINTN Idx, UINTN *Icon
  
  VOID UniXNUUiPickerInit (IN UNIXNU_CONFIG *Config, OUT UNIXNU_UI *Ui)
  {
@@ -236,6 +293,7 @@ index 996c9328..aa976cec 100644
 -  if (Ui->Mode != UniXNUUiGraphics || Ui->Gop == NULL || Ui->Portrait)
 +  mActive  = FALSE;
 +  mRotated = FALSE;
++  mRotDeg  = (Config->Rotation == 270U) ? 270U : 90U;
 +  mPhysW   = 0;
 +  mPhysH   = 0;
 +  mLang    = (Config->Lang != 0) ? 1 : 0;
@@ -255,7 +313,7 @@ index 996c9328..aa976cec 100644
    pkr_u32  Mask = 0U;
    for (UINTN i = 0; i < Config->EntryCount && i < PICKER_MAX_SLOTS; ++i) {
      if (Config->Entries[i].Type == UniXNUEntryAction &&
-@@ -191,7 +234,7 @@ VOID UniXNUUiPickerInit (IN UNIXNU_CONFIG *Config, OUT UNIXNU_UI *Ui)
+@@ -191,7 +244,7 @@ VOID UniXNUUiPickerInit (IN UNIXNU_CONFIG *Config, OUT UNIXNU_UI *Ui)
      if (IsUtil (&Config->Entries[i]))
        Mask |= (1U << i);
    }
@@ -264,7 +322,25 @@ index 996c9328..aa976cec 100644
      mActive         = TRUE;
      Ui->VisibleRows = mLay.count;
    }
-@@ -303,5 +346,11 @@ VOID UniXNUUiPickerDrawCountdown (IN UNIXNU_UI *Ui, IN CONST UNIXNU_CONFIG *Conf
+@@ -300,8 +353,29 @@ VOID UniXNUUiPickerDrawCountdown (IN UNIXNU_UI *Ui, IN CONST UNIXNU_CONFIG *Conf
+   }
+ }
+ 
++VOID UniXNUUiPickerMapTouch (IN UINT32 Sx, IN UINT32 Sy, OUT UINT32 *Lx, OUT UINT32 *Ly)
++{
++  if (Lx == NULL || Ly == NULL)
++    return;
++  if (mActive && mRotated && mRotDeg == 270U) {
++    pkr_u32  Ox, Oy;
++    picker_flip180_point ((pkr_u32)Sx, (pkr_u32)Sy, mLay.w, mLay.h, &Ox, &Oy);
++    *Lx = (UINT32)Ox;
++    *Ly = (UINT32)Oy;
++    return;
++  }
++  *Lx = Sx;
++  *Ly = Sy;
++}
++
  INTN UniXNUUiPickerHitTest (IN UINT32 X, IN UINT32 Y)
  { return mActive ? (INTN)picker_hit_test (&mLay, X, Y) : -1; }
  
@@ -277,7 +353,7 @@ index 996c9328..aa976cec 100644
  CONST CHAR16 *UniXNUUiPickerCancelStr (VOID)
  { return gPickerStr[mLang][PICKER_STR_CANCEL]; }
 diff --git a/firmware/boot-manager/tests/test_boot_manager.c b/firmware/boot-manager/tests/test_boot_manager.c
-index 15b88639..f7710e7e 100644
+index 15b8863..d226425 100644
 --- a/firmware/boot-manager/tests/test_boot_manager.c
 +++ b/firmware/boot-manager/tests/test_boot_manager.c
 @@ -720,9 +720,9 @@ static unsigned decode_rle_count(const UINT8 *rle, size_t max_bytes, unsigned ex
@@ -293,7 +369,7 @@ index 15b88639..f7710e7e 100644
          for (pkr_u32 os_n = 1U; os_n <= PICKER_MAX_OS; ++os_n) {
              pkr_u32 total_entries = os_n + 3U; /* OSes + Reset/Shutdown/Fastboot */
              pkr_u32 util_mask = ((1U << 3U) - 1U) << os_n;
-@@ -758,15 +758,39 @@ static void test_picker_layout_touch_and_assets(void)
+@@ -758,15 +758,92 @@ static void test_picker_layout_touch_and_assets(void)
          }
      }
  
@@ -332,23 +408,154 @@ index 15b88639..f7710e7e 100644
 +        }
 +    }
 +
++    /* 2c. TB322FC portrait-to-landscape 270 deg CW (180 deg flip of rot90) & touch parity. */
++    {
++        pkr_u32 px = 0U, py = 0U, pw = 0U, ph = 0U;
++        pkr_u32 px90 = 0U, py90 = 0U, pw90 = 0U, ph90 = 0U;
++        picker_rot_rect(0U, 0U, 3040U, 1904U, 1904U, 3040U, 270U, &px, &py, &pw, &ph);
++        assert(px == 0U && py == 0U && pw == 1904U && ph == 3040U);
++
++        /* Blit corner mapping: rot270 must be exact 180-deg flip of rot90 in physical space. */
++        const pkr_u32 bw = 5U, bh = 3U;
++        for (pkr_u32 ry = 0U; ry < bh; ++ry) {
++            for (pkr_u32 rx = 0U; rx < bw; ++rx) {
++                pkr_u32 idx90  = (bw - 1U - rx) * bh + ry;
++                pkr_u32 idx270 = rx * bh + (bh - 1U - ry);
++                pkr_u32 dx90 = idx90 % bh, dy90 = idx90 / bh;
++                pkr_u32 dx270 = idx270 % bh, dy270 = idx270 / bh;
++                assert(dx270 == (bh - 1U - dx90));
++                assert(dy270 == (bw - 1U - dy90));
++            }
++        }
++
++        struct picker_layout lay3k;
++        assert(picker_compute_layout(3040U, 1904U, 8U, 0xE0U, &lay3k) == 1);
++        for (pkr_u32 i = 0U; i < lay3k.count; ++i) {
++            const struct picker_slot *sl = &lay3k.slots[i];
++            picker_rot_rect(sl->x, sl->y, sl->w, sl->h, 1904U, 3040U, 90U, &px90, &py90, &pw90, &ph90);
++            picker_rot_rect(sl->x, sl->y, sl->w, sl->h, 1904U, 3040U, 270U, &px, &py, &pw, &ph);
++            assert(px + pw <= 1904U && py + ph <= 3040U);
++            assert(pw == pw90 && ph == ph90);
++            assert(px == 1904U - (px90 + pw90));
++            assert(py == 3040U - (py90 + ph90));
++
++            /* Physical center maps back to exact slot via rot270 inverse AND ErhaiTouch(rot90)+flip180. */
++            pkr_u32 lx = 0U, ly = 0U, ex = 0U, ey = 0U, fx = 0U, fy = 0U;
++            picker_rot270_touch_from_portrait(px + pw / 2U, py + ph / 2U, 1904U, 3040U, &lx, &ly);
++            picker_rot90_touch_from_portrait(px + pw / 2U, py + ph / 2U, 1904U, 3040U, &ex, &ey);
++            picker_flip180_point(ex, ey, 3040U, 1904U, &fx, &fy);
++            assert(fx == lx && fy == ly);
++            assert(picker_hit_test(&lay3k, lx, ly) == (int)i);
++        }
++
++        /* Flip clamping & confirm zone left/right symmetry under 180-deg flip. */
++        pkr_u32 fx = 0U, fy = 0U;
++        picker_flip180_point(0U, 0U, 3040U, 1904U, &fx, &fy);
++        assert(fx == 3039U && fy == 1903U);
++        picker_flip180_point(9999U, 9999U, 3040U, 1904U, &fx, &fy);
++        assert(fx == 0U && fy == 0U);
++        picker_flip180_point(500U, 952U, 3040U, 1904U, &fx, &fy);
++        assert(picker_confirm_zone(500U, 3040U, 1) == PICKER_CFM_PREV);
++        assert(picker_confirm_zone(fx, 3040U, 1) == PICKER_CFM_NEXT);
++        picker_flip180_point(0U, 0U, 0U, 0U, &fx, &fy);
++        assert(fx == 0U && fy == 0U);
++    }
++
      /* 3. Touch/key parity tap resolution and absolute pointer coordinate scaling. */
      assert(picker_resolve_tap(0U, -1, 6U) == PICKER_TAP_NONE);
      assert(picker_resolve_tap(0U, 2, 6U) == PICKER_TAP_SELECT);
 diff --git a/firmware/boot-manager/unixnu-boot-manager.patch b/firmware/boot-manager/unixnu-boot-manager.patch
-index 0e134eff..551bd054 100644
+index 0e134ef..2bcb332 100644
 --- a/firmware/boot-manager/unixnu-boot-manager.patch
 +++ b/firmware/boot-manager/unixnu-boot-manager.patch
-@@ -431,7 +431,7 @@ index e3a1220..5094025 100644
+@@ -91,7 +91,7 @@ index 4b1e737..65ec1d9 100644
+      FreePool (Initrd);
+    }
+ diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
+-index 59db487..6f19d9a 100644
++index 59db487..6f71153 100644
+ --- a/package/UniXNUPkg/Library/UniXNULib/Config.c
+ +++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
+ @@ -20,6 +20,9 @@
+@@ -221,7 +221,7 @@ index 59db487..6f19d9a 100644
+    for (Index = 0; Index < Count; Index++) {
+      if (!UniXNUFileExists (Handles[Index], UNIXNU_FALLBACK_LOADER)) {
+        continue;
+-@@ -1419,14 +1464,27 @@ ApplyRoot (
++@@ -1419,14 +1464,38 @@ ApplyRoot (
+      Config->Console = UniXNUConsoleAuto;
+    }
+  
+@@ -249,6 +249,17 @@ index 59db487..6f19d9a 100644
+ +      if (AsciiStriCmp (Lang, "en") != 0) {
+ +        ConfigError (Config, "[ui] lang '%a' is not en or zh", Lang);
+ +      }
+++    }
+++  }
+++  {
+++    TOML_NODE  *RotNode = TomlGet (Ui, "rotation");
+++    if (RotNode == NULL) {
+++      Config->Rotation = 90;
+++    } else if ((RotNode->Type == TomlInteger) && ((RotNode->Integer == 90) || (RotNode->Integer == 270))) {
+++      Config->Rotation = (UINT16)RotNode->Integer;
+++    } else {
+++      Config->Rotation = 90;
+++      ConfigError (Config, "[ui] rotation must be 90 or 270");
+ +    }
+    }
+  
+@@ -269,7 +280,7 @@ index 08f07b8..b56b407 100644
+      //
+      // Global (config + kits) first, then the entry's own, /chosen last.
+ diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+-index e3a1220..5094025 100644
++index e3a1220..9c883f8 100644
+ --- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
+ +++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+ @@ -20,6 +20,7 @@
+@@ -309,15 +320,16 @@ index e3a1220..5094025 100644
+  } UNIXNU_THEME;
+  
+  #define UNIXNU_PORTRAIT_BELOW_DEFAULT  800   ///< width/height in thousandths.
+-@@ -277,6 +282,7 @@ typedef struct {
++@@ -277,6 +282,8 @@ typedef struct {
+    UNIXNU_LAYOUT      Layout;
+    UINTN          PortraitBelow;    ///< Auto threshold, width/height in thousandths.
+    UNIXNU_THEME       Theme;
+ +  UINT8              Lang;         ///< 0 = English, 1 = Simplified Chinese.
+++  UINT16             Rotation;     ///< Portrait GOP to landscape rotation: 90 (default) or 270.
+    //
+    // Injection, after kits are merged in.
+    //
+-@@ -314,6 +320,113 @@ UniXNUConfigLoad (
++@@ -314,6 +321,113 @@ UniXNUConfigLoad (
+    OUT UNIXNU_CONFIG   *Config
+    );
+  
+@@ -431,7 +443,7 @@ index e3a1220..5094025 100644
   // ---------------------------------------------------------------------------
   // Volumes and files (Volume.c)
   // ---------------------------------------------------------------------------
 -@@ -617,6 +730,66 @@ UniXNUUiOcLikeDrawStatus (
-+@@ -617,6 +730,76 @@ UniXNUUiOcLikeDrawStatus (
++@@ -617,6 +731,84 @@ UniXNUUiOcLikeDrawStatus (
     IN CONST CHAR16   *Text
     );
   
-@@ -480,6 +480,16 @@ index e3a1220..5094025 100644
+@@ -474,12 +486,30 @@ index e3a1220..5094025 100644
+ +  IN UINTN          Selected
+ +  );
+ +
+++VOID
+++UniXNUUiPickerMapTouch (
+++  IN  UINT32  Sx,
+++  IN  UINT32  Sy,
+++  OUT UINT32  *Lx,
+++  OUT UINT32  *Ly
+++  );
+++
+ +INTN
+ +UniXNUUiPickerHitTest (
+ +  IN UINT32  X,
  +  IN UINT32  Y
  +  );
  +
@@ -365,67 +572,130 @@ index 0e134eff..551bd054 100644
  +VOID
  +UniXNUUiPickerDrawCountdown (
  +  IN UNIXNU_UI            *Ui,
-@@ -498,7 +508,7 @@ index e3a1220..5094025 100644
+@@ -498,7 +528,7 @@ index e3a1220..5094025 100644
   VOID
   UniXNULogoRender (
     OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer,
 -@@ -628,22 +801,28 @@ UniXNULogoRender (
-+@@ -628,22 +811,28 @@ UniXNULogoRender (
++@@ -628,22 +820,28 @@ UniXNULogoRender (
   // Menu (Menu.c)
   // ---------------------------------------------------------------------------
   
-@@ -533,7 +543,7 @@ index e3a1220..5094025 100644
+@@ -533,7 +563,7 @@ index e3a1220..5094025 100644
   **/
   VOID
   UniXNUMenuRunTools (
 -@@ -654,16 +833,17 @@ UniXNUMenuRunTools (
-+@@ -654,16 +843,17 @@ UniXNUMenuRunTools (
++@@ -654,16 +852,17 @@ UniXNUMenuRunTools (
   /**
     Ask the user to confirm an entry that has a `confirm` text. Without choices only the Enter key (the power key on a device with
     hardware keys) confirms and any other key cancels. With choices, Up/Down step through them and a final Cancel (selected first),
-@@ -1004,8 +1014,8 @@ index e3e4619..32e1838 100644
+@@ -637,7 +667,7 @@ index c54a57a..8eb5ef2 100644
+    }
+  }
+ diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+-index e3e4619..32e1838 100644
++index e3e4619..772068b 100644
+ --- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
+ +++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+ @@ -12,6 +12,7 @@
+@@ -988,7 +1018,7 @@ index e3e4619..32e1838 100644
+        }
+  
+        if (!UserActive && (RotateMs > 0) && (Count > 1)) {
+-@@ -201,29 +363,66 @@ UniXNUMenuRun (
++@@ -201,29 +363,69 @@ UniXNUMenuRun (
+            Selected    = (Selected + 1) % Count;
+          }
+        }
+@@ -1004,8 +1034,11 @@ index e3e4619..32e1838 100644
  +        continue;
  +      }
  +      TouchDown = TRUE;
 -+      UINT32  Sx  = picker_scale_coord (Pt.CurrentX, Touch->Mode->AbsoluteMinX, Touch->Mode->AbsoluteMaxX, Ui->Width);
 -+      UINT32  Sy  = picker_scale_coord (Pt.CurrentY, Touch->Mode->AbsoluteMinY, Touch->Mode->AbsoluteMaxY, Ui->Height);
-++      UINT32  Sx  = picker_scale_coord (Pt.CurrentX, Touch->Mode->AbsoluteMinX, Touch->Mode->AbsoluteMaxX, UniXNUUiPickerWidth ());
-++      UINT32  Sy  = picker_scale_coord (Pt.CurrentY, Touch->Mode->AbsoluteMinY, Touch->Mode->AbsoluteMaxY, UniXNUUiPickerHeight ());
+++      UINT32  RawSx = picker_scale_coord (Pt.CurrentX, Touch->Mode->AbsoluteMinX, Touch->Mode->AbsoluteMaxX, UniXNUUiPickerWidth ());
+++      UINT32  RawSy = picker_scale_coord (Pt.CurrentY, Touch->Mode->AbsoluteMinY, Touch->Mode->AbsoluteMaxY, UniXNUUiPickerHeight ());
+++      UINT32  Sx;
+++      UINT32  Sy;
+++      UniXNUUiPickerMapTouch (RawSx, RawSy, &Sx, &Sy);
  +      INTN    Hit = UniXNUUiPickerHitTest (Sx, Sy);
  +      enum picker_tap_act  Act = picker_resolve_tap ((pkr_u32)Selected, (int)Hit, (pkr_u32)Count);
  +      if (Act == PICKER_TAP_NONE) {
-@@ -1158,7 +1168,7 @@ index e3e4619..32e1838 100644
+@@ -1064,7 +1097,7 @@ index e3e4619..32e1838 100644
+        } else if ((Key.UnicodeChar >= L'1') && (Key.UnicodeChar <= L'9') && ((UINTN)(Key.UnicodeChar - L'1') < Count)) {
+          Selected = Key.UnicodeChar - L'1';
+          UniXNULog ("menu: key %c, booting %u", Key.UnicodeChar, (UINT32)Selected);
+-@@ -231,6 +430,11 @@ UniXNUMenuRun (
++@@ -231,6 +433,11 @@ UniXNUMenuRun (
+        } else if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||
+                   (Key.UnicodeChar == L' ') || (Key.ScanCode == SCAN_RIGHT) || (Key.ScanCode == SCAN_SUSPEND))
+        {
+@@ -1076,7 +1109,7 @@ index e3e4619..32e1838 100644
+          UniXNULog ("menu: enter, booting %u", (UINT32)Selected);
+          break;
+        }
+-@@ -244,9 +448,22 @@ UniXNUMenuRun (
++@@ -244,9 +451,22 @@ UniXNUMenuRun (
+  
+    gBS->SetTimer (Timer, TimerCancel, 0);
+    gBS->CloseEvent (Timer);
+@@ -1099,7 +1132,7 @@ index e3e4619..32e1838 100644
+  //
+  // The Tools submenu reuses the ordinary menu loop against a temporary config
+  // whose entries are the installed menu plugins plus a leading Back entry. The
+-@@ -365,7 +582,7 @@ UniXNUMenuRunTools (
++@@ -365,7 +585,7 @@ UniXNUMenuRunTools (
+    CopyMem (SavedNotice, Ui->Notice, sizeof (SavedNotice));
+    Ui->Notice[0] = L'\0';
+    for ( ; ;) {
+@@ -1108,7 +1141,7 @@ index e3e4619..32e1838 100644
+      if ((Selected == 0) || (Selected > PluginCount)) {
+        break;
+      }
+-@@ -403,19 +620,38 @@ Done:
++@@ -403,19 +623,38 @@ Done:
+  
+  BOOLEAN
+  UniXNUMenuConfirm (
+@@ -1158,7 +1191,7 @@ index e3e4619..32e1838 100644
       UniXNULog ("menu: confirmation needs an input device, cancelled");
       return FALSE;
     }
 -@@ -428,39 +664,118 @@ UniXNUMenuConfirm (
-+@@ -428,39 +664,119 @@ UniXNUMenuConfirm (
++@@ -428,39 +667,125 @@ UniXNUMenuConfirm (
   
     UnicodeSPrint (Line, sizeof (Line), L"%s", Entry->Confirm);
     UniXNUUiDrawStatus (Ui, 0, Line);
-@@ -1256,8 +1266,9 @@ index e3e4619..32e1838 100644
+@@ -1256,8 +1289,15 @@ index e3e4619..32e1838 100644
  +        continue;
  +      }
  +      TouchDown = TRUE;
 -+      UINT32               Sx = picker_scale_coord (Pt.CurrentX, Touch->Mode->AbsoluteMinX, Touch->Mode->AbsoluteMaxX, Ui->Width);
 -+      enum picker_cfm_act  Za = picker_confirm_zone (Sx, Ui->Width, Items > 0);
-++      UINT32               Pw = (UniXNUUiPickerWidth () != 0) ? UniXNUUiPickerWidth () : (UINT32)Ui->Width;
-++      UINT32               Sx = picker_scale_coord (Pt.CurrentX, Touch->Mode->AbsoluteMinX, Touch->Mode->AbsoluteMaxX, Pw);
+++      UINT32               Pw    = (UniXNUUiPickerWidth () != 0) ? UniXNUUiPickerWidth () : (UINT32)Ui->Width;
+++      UINT32               Ph    = (UniXNUUiPickerHeight () != 0) ? UniXNUUiPickerHeight () : (UINT32)Ui->Height;
+++      UINT32               RawSx = picker_scale_coord (Pt.CurrentX, Touch->Mode->AbsoluteMinX, Touch->Mode->AbsoluteMaxX, Pw);
+++      UINT32               RawSy = picker_scale_coord (Pt.CurrentY, Touch->Mode->AbsoluteMinY, Touch->Mode->AbsoluteMaxY, Ph);
+++      UINT32               Sx;
+++      UINT32               Sy;
+++      UniXNUUiPickerMapTouch (RawSx, RawSy, &Sx, &Sy);
+++      (VOID)Sy;
 ++      enum picker_cfm_act  Za = picker_confirm_zone (Sx, Pw, Items > 0);
  +      ZeroMem (&Key, sizeof (Key));
  +      if (Za == PICKER_CFM_PREV) {
  +        Key.ScanCode = SCAN_UP;
-@@ -1289,7 +1300,7 @@ index e3e4619..32e1838 100644
+@@ -1289,7 +1329,7 @@ index e3e4619..32e1838 100644
           continue;
         }
       }
 -@@ -468,16 +783,21 @@ UniXNUMenuConfirm (
-+@@ -468,16 +784,21 @@ UniXNUMenuConfirm (
++@@ -468,16 +793,21 @@ UniXNUMenuConfirm (
       if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED)) {
         if (Items > 0) {
           if (Shown + 1 == Items) {
 diff --git a/tools/board.py b/tools/board.py
-index 356c5ea4..0dcc0222 100644
+index 356c5ea..0dcc022 100644
 --- a/tools/board.py
 +++ b/tools/board.py
 @@ -11,7 +11,12 @@ import tomllib
@@ -458,7 +728,7 @@ index 356c5ea4..0dcc0222 100644
 -    return [*mounts, '-e', f'BOARD_DIR={container_path(DIR)}']
 +    return [*mounts, '-e', f'BOARD_DIR={container_path(DIR)}', *extra]
 diff --git a/tools/boot-build-kc.py b/tools/boot-build-kc.py
-index 48f62f5f..c3172d25 100644
+index 48f62f5..c3172d2 100644
 --- a/tools/boot-build-kc.py
 +++ b/tools/boot-build-kc.py
 @@ -60,6 +60,8 @@ def board_dtb(work, output):
@@ -481,7 +751,7 @@ index 48f62f5f..c3172d25 100644
          work = Path(tmp)
          (directory / ESP_SHIM).write_bytes(loader_shim(work, fd.stat().st_size, 0))
 diff --git a/tools/boot-stage-darwin.py b/tools/boot-stage-darwin.py
-index 21059774..3253391a 100644
+index 2105977..3253391 100644
 --- a/tools/boot-stage-darwin.py
 +++ b/tools/boot-stage-darwin.py
 @@ -58,6 +58,8 @@ def render_boot_board_header(board_cfg):
@@ -508,7 +778,7 @@ index 21059774..3253391a 100644
          shutil.copyfile(bm_src / "NoTouch.c", unixnu_lib / "ErhaiTouch.c")
      shutil.copyfile(bm_src / "PickerLogic.h", unixnu_lib / "PickerLogic.h")
 diff --git a/tools/build b/tools/build
-index 72d4504a..2f15047b 100755
+index 72d4504..2f15047 100755
 --- a/tools/build
 +++ b/tools/build
 @@ -510,6 +510,8 @@ def collection_link_version(persistent, kernel_macho_sha, versions):
@@ -546,7 +816,7 @@ index 72d4504a..2f15047b 100755
          published = publish_boot(stage, output, filename, esp)
      print(published)
 diff --git a/tools/build-support/audio.py b/tools/build-support/audio.py
-index 228e6a1f..bccd203f 100644
+index 228e6a1..bccd203 100644
 --- a/tools/build-support/audio.py
 +++ b/tools/build-support/audio.py
 @@ -4,6 +4,7 @@
@@ -588,7 +858,7 @@ index 228e6a1f..bccd203f 100644
          PROJECT/'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h', AUDIO, CAPTURE, PROJECT/'drivers/soc/audio-output',
          PROJECT/'drivers/soc/power/Sm8750Power']).hexdigest()
 diff --git a/tools/build-support/collection.py b/tools/build-support/collection.py
-index daaf6b68..968c4d28 100644
+index daaf6b6..968c4d2 100644
 --- a/tools/build-support/collection.py
 +++ b/tools/build-support/collection.py
 @@ -24,6 +24,33 @@ BLUETOOTH = REPO / 'drivers/soc/bluetooth/Sm8750Bluetooth.json'
@@ -779,7 +1049,7 @@ index 016ebff..d43c010 100644
      add(PROJECT / 'image/desktop-rc.sh', 'private/etc/rc.server', 'Data', mode=0o755)
      add(PROJECT / 'image/bringup/erhai-state.sh', 'opt/erhai/libexec/erhai-state.sh', mode=0o755)
 diff --git a/tools/build-support/drivers.py b/tools/build-support/drivers.py
-index c346a6c3..b1e90c28 100644
+index c346a6c..b1e90c2 100644
 --- a/tools/build-support/drivers.py
 +++ b/tools/build-support/drivers.py
 @@ -205,11 +205,12 @@ def display_driver():
@@ -876,7 +1146,7 @@ index 7e08b08..b115bd7 100644
      disk = loop(partition, first * PAGE, logical)
      try:
 diff --git a/tools/build-support/utilities.py b/tools/build-support/utilities.py
-index fac2e6b3..319f4ce4 100644
+index fac2e6b..319f4ce 100644
 --- a/tools/build-support/utilities.py
 +++ b/tools/build-support/utilities.py
 @@ -94,6 +94,7 @@ def version():
@@ -888,7 +1158,7 @@ index fac2e6b3..319f4ce4 100644
      state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
      pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
 diff --git a/tools/build-support/wifi.py b/tools/build-support/wifi.py
-index fbca7d8e..cc14adc0 100644
+index fbca7d8..cc14adc 100644
 --- a/tools/build-support/wifi.py
 +++ b/tools/build-support/wifi.py
 @@ -28,7 +28,7 @@ def firmware(model=None):
@@ -919,7 +1189,7 @@ index fbca7d8e..cc14adc0 100644
  
 diff --git a/tools/elden-sign-boot.py b/tools/elden-sign-boot.py
 new file mode 100755
-index 00000000..56216269
+index 0000000..5621626
 --- /dev/null
 +++ b/tools/elden-sign-boot.py
 @@ -0,0 +1,539 @@
@@ -1463,7 +1733,7 @@ index 00000000..56216269
 +if __name__ == "__main__":
 +    raise SystemExit(main())
 diff --git a/tools/project_identity.py b/tools/project_identity.py
-index a95a8048..84a3292b 100644
+index a95a804..84a3292 100644
 --- a/tools/project_identity.py
 +++ b/tools/project_identity.py
 @@ -58,7 +58,8 @@ def revision():

@@ -123,6 +123,7 @@ def generate_multiboot_unixnu_toml(
     title: str = "Lenovo Legion Y700 Gen 4",
     theme: str | None = None,
     lang: str = "en",
+    rotation: int | None = None,
     scale: int | None = None,
     macos: MacosMenuSpec | None = None,
     linux: LinuxMenuSpec | None = None,
@@ -179,6 +180,10 @@ def generate_multiboot_unixnu_toml(
     if chosen_lang not in ("en", "zh"):
         raise ValueError(f"Unsupported [ui] lang {lang!r}; expected 'en' or 'zh'")
 
+    if rotation is not None:
+        if isinstance(rotation, bool) or not isinstance(rotation, int) or rotation not in (90, 270):
+            raise ValueError(f"Unsupported [ui] rotation {rotation!r}; expected 90 or 270")
+
     mac_spec = macos or MacosMenuSpec()
     lin_spec = linux or LinuxMenuSpec()
     ipa_spec = ipados or IpadosMenuSpec()
@@ -202,6 +207,8 @@ def generate_multiboot_unixnu_toml(
         f"theme = {_toml_quote(chosen_theme, 'ui.theme')}",
         f"lang = {_toml_quote(chosen_lang, 'ui.lang')}",
     ]
+    if rotation is not None:
+        lines.append(f"rotation = {rotation}")
     if scale is not None:
         if isinstance(scale, bool) or not isinstance(scale, int) or not (0 <= scale <= 10):
             raise ValueError("ui.scale must be an integer in 0..10")
@@ -384,6 +391,11 @@ def validate_unixnu_toml(text: str) -> dict:
             f"[ui].theme='picker' cannot render {len(os_entries)} OS entries (PICKER_MAX_OS={PICKER_MAX_OS})"
         )
 
+    ui_rotation = ui.get("rotation", 90)
+    if isinstance(ui_rotation, bool) or not isinstance(ui_rotation, int) or ui_rotation not in (90, 270):
+        errors.append(f"[ui].rotation={ui_rotation!r} must be 90 or 270")
+        ui_rotation = 90
+
     return {
         "passed": len(errors) == 0,
         "errors": errors,
@@ -393,6 +405,7 @@ def validate_unixnu_toml(text: str) -> dict:
             "timeout": boot.get("timeout"),
             "fallback_timeout": fb_tmo,
             "theme": ui_theme,
+            "rotation": ui_rotation,
             "os_ids": os_ids,
             "driver_paths": [d.get("path") for d in drivers],
             "esp_referenced_paths": _collect_esp_paths(doc),

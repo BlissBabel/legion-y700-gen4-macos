@@ -170,6 +170,7 @@ def cmd_menu(args) -> int:
             fallback_timeout=args.fallback_timeout,
             theme=args.theme,
             lang=args.lang,
+            rotation=args.rotation,
             linux=LinuxMenuSpec(volume=args.linux_rootfs_name),
             installer=InstallerMenuSpec(enabled=args.include_installer),
             allow_experimental=args.allow_experimental,
@@ -309,6 +310,7 @@ def cmd_stage(args) -> int:
         timeout=args.timeout,
         theme=args.theme,
         lang=args.lang,
+        rotation=args.rotation,
         include_installer_entry=args.include_installer,
         build_esp_fat=args.build_esp_fat,
         allow_experimental=args.allow_experimental,
@@ -392,6 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
     mg.add_argument("--fallback-timeout", type=int, default=15, help="Idle fallback seconds (1..15)")
     mg.add_argument("--theme", choices=("default", "picker", "oc-like"), default=None)
     mg.add_argument("--lang", choices=("en", "zh"), default="en")
+    mg.add_argument("--rotation", type=int, choices=(90, 270), default=None, help="Portrait GOP to landscape picker rotation (90 or 270)")
     mg.add_argument("--linux-rootfs-name", default="linux_rootfs")
     mg.add_argument("--include-installer", action="store_true", help="Add on-device installer rescue entry")
     mg.add_argument("-o", "--output", type=Path, help="Output file (stdout if omitted)")
@@ -458,6 +461,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_stg.add_argument("--timeout", type=int, default=None)
     p_stg.add_argument("--theme", choices=("picker", "default", "oc-like"), default=None, help="UniXNU menu theme (default: picker)")
     p_stg.add_argument("--lang", choices=("en", "zh"), default="en")
+    p_stg.add_argument("--rotation", type=int, choices=(90, 270), default=None, help="Portrait GOP to landscape picker rotation (90 or 270)")
     p_stg.add_argument("--include-installer", action="store_true")
     p_stg.add_argument("--build-esp-fat", action="store_true", help="Pack 4096B-sector FAT32 esp.fat")
     _add_os_selection_args(p_stg)

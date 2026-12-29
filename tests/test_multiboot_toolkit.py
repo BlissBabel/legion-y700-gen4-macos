@@ -307,6 +307,39 @@ class TestMenuBuilder(unittest.TestCase):
         self.assertFalse(res["passed"])
         self.assertTrue(any("Ext4Dxe.efi" in e for e in res["errors"]))
 
+    def test_picker_rotation_option_and_validation(self):
+        default_toml = generate_multiboot_unixnu_toml(["android", "macos"])
+        self.assertNotIn("rotation =", default_toml)
+        v_def = validate_unixnu_toml(default_toml)
+        self.assertTrue(v_def["passed"], v_def)
+        self.assertEqual(v_def["summary"]["rotation"], 90)
+
+        rot270_toml = generate_multiboot_unixnu_toml(["android", "macos"], rotation=270)
+        self.assertIn("rotation = 270", rot270_toml)
+        v_270 = validate_unixnu_toml(rot270_toml)
+        self.assertTrue(v_270["passed"], v_270)
+        self.assertEqual(v_270["summary"]["rotation"], 270)
+
+        rot90_toml = generate_multiboot_unixnu_toml(["android", "macos"], rotation=90)
+        self.assertIn("rotation = 90", rot90_toml)
+        v_90 = validate_unixnu_toml(rot90_toml)
+        self.assertTrue(v_90["passed"], v_90)
+        self.assertEqual(v_90["summary"]["rotation"], 90)
+
+        for bad_rot in (0, 180, "270", True):
+            with self.assertRaises(ValueError):
+                generate_multiboot_unixnu_toml(["android", "macos"], rotation=bad_rot)  # type: ignore[arg-type]
+
+        for bad_val in ("0", "180", '"270"', "true"):
+            bad_toml = (
+                'version = 1\n[boot]\ndefault = "macos"\ntimeout = 5\nfallback_timeout = 15\n'
+                f'[ui]\ntheme = "picker"\nrotation = {bad_val}\n'
+                '[[entry]]\nid = "macos"\ntitle = "macOS"\ntype = "xnu"\npath = "/EFI/DARWIN/BOOT.BIN"\n'
+            )
+            res = validate_unixnu_toml(bad_toml)
+            self.assertFalse(res["passed"], bad_val)
+            self.assertTrue(any("rotation" in e for e in res["errors"]), res)
+
 
 class TestBootHookAndDoctorE2E(unittest.TestCase):
     def test_pitfall118_doctor_audits_existing_sparse_pair(self):
