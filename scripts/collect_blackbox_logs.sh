@@ -80,14 +80,19 @@ sharing_job() {
     $1=="state" && $2=="=" && !seen_state {
       seen_state=1
       if ($3=="not" && $4=="running") print "state = not running"
+      else if ($3=="spawn" && $4=="scheduled") print "state = spawn scheduled"
       else if ($3 ~ /^(running|waiting|exited|scheduled|spawned|throttled|stopped)$/) print "state =", $3
       else print "state = unknown"
     }
     $1=="runs" && $2=="=" && $3 ~ /^[0-9]+$/ { print "runs =", $3 }
     $1=="last" && $2=="exit" && $3=="code" && $4=="=" {
-      if ($5 ~ /^-?[0-9]+$/) print "last exit code =", $5
+      code=$5
+      sub(/:$/, "", code)
+      if (code ~ /^-?[0-9]+$/) print "last exit code =", code
       else if ($5=="(never" && $6=="exited)") print "last exit code = (never exited)"
     }
+    $1=="minimum" && $2=="runtime" && $3=="=" && $4 ~ /^[0-9]+$/ { print "minimum runtime =", $4 }
+    $1=="successive" && $2=="crashes" && $3=="=" && $4 ~ /^[0-9]+$/ { print "successive crashes =", $4 }
     /com\.apple\.notifyd\.matching/ { notify=1 }
     /throttl/ { throttle=1 }
     $1=="throttle" && $2=="interval" && $3=="=" && $4 ~ /^[0-9]+$/ { interval=$4 }
@@ -125,9 +130,11 @@ screen_sharing_report() {
   if [ -n "$pids" ]; then
     ps -ww -p "$pids" -o pid=,uid=,etime=,comm= 2>/dev/null | awk '
       $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9:-]+$/ {
-        name=$NF; sub(/^.*\//, "", name)
-        if (name ~ /^(screensharingd|ScreensharingAgent|ScreensharingLauncher|ScreensharingMenulet)$/)
-          print $1, $2, $3, name
+        cmd=$0
+        sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9:-]+[[:space:]]+/, "", cmd)
+        sub(/^.*\//, "", cmd)
+        if (cmd=="screensharingd" || cmd=="ScreensharingAgent" || cmd=="ScreensharingLauncher" || cmd=="ScreensharingMenulet")
+          print $1, $2, $3, cmd
       }
     ' || echo "unavailable"
   fi

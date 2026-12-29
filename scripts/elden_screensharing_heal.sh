@@ -5,9 +5,9 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-用法: elden_screensharing_heal.sh [--check | --heal] [--dry-run]
+用法: elden_screensharing_heal.sh [--check | --heal [--dry-run] | --dry-run]
   --check    只读检查当前连接（默认）
-  --heal     连接卡住时，按需启用并重启缺失或较旧的用户 Agent
+  --heal     连接卡住时，按需启用、加载并重启缺失或较旧的用户 Agent
   --dry-run  只预览修复命令
 退出码: 0 无需操作或命令成功，1 发现异常未修复，2 参数、读取或执行失败。
 EOF
@@ -29,6 +29,9 @@ for arg in "$@"; do
     *) usage >&2; exit 2 ;;
   esac
 done
+if [ "$mode" = check ] && [ "$dry_run" -eq 1 ]; then
+  fail "请在 --check 和 --dry-run 中选择一项"
+fi
 
 uid=$(stat -f %u /dev/console 2>/dev/null) || fail "无法读取控制台 UID"
 case "$uid" in
@@ -55,8 +58,21 @@ status=$(LC_ALL=C ps -Aww -o uid=,etime=,comm= | awk -v uid="$uid" '
     n=split(t,a,/[-:]/)
     return a[n] + 60*a[n-1] + (n>=3 ? 3600*a[n-2] : 0) + (n==4 ? 86400*a[1] : 0)
   }
-  $NF ~ /(^|\/)screensharingd$/ { daemon=age($2); running=1 }
-  $1 == uid && $NF ~ /(^|\/)ScreensharingAgent$/ { agent=age($2); present=1 }
+  NF >= 3 && ($1 == 0 || $1 == uid) {
+    cmd=$0
+    sub(/^[[:space:]]*[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "", cmd)
+    sub(/^.*\//, "", cmd)
+    # The youngest instance has the smallest elapsed time, regardless of PID order.
+    if ($1 == 0 && cmd == "screensharingd") {
+      t=age($2)
+      if (!running || t < daemon) daemon=t
+      running=1
+    } else if ($1 == uid && cmd == "ScreensharingAgent") {
+      t=age($2)
+      if (!present || t < agent) agent=t
+      present=1
+    }
+  }
   END {
     if (!running) print "idle"
     else if (!present) print "missing"
@@ -83,16 +99,23 @@ if [ "$mode" != heal ] && [ "$dry_run" -eq 0 ]; then
   exit 1
 fi
 
+recovery="请尝试注销后重新登录，或在系统设置中关闭再开启「屏幕共享」"
 repair() {
   if [ "$dry_run" -eq 1 ]; then
     echo "[DRY-RUN] launchctl $*"
   else
-    launchctl "$@" || fail "launchctl $1 执行失败"
+    launchctl "$@" || fail "launchctl $1 执行失败。$recovery"
   fi
 }
 
 if [ "$disabled" = yes ]; then
   repair enable "$target"
+fi
+# A job disabled before login may be absent from the GUI domain even after enable.
+if ! launchctl print "$target" >/dev/null 2>&1; then
+  plist="${ELDEN_SCREENSHARING_AGENT_PLIST:-/System/Library/LaunchAgents/com.apple.screensharing.agent.plist}"
+  [ -f "$plist" ] || fail "Agent 未加载且找不到系统 plist。$recovery"
+  repair bootstrap "gui/$uid" "$plist"
 fi
 repair kickstart -k "$target"
 if [ "$dry_run" -eq 1 ]; then exit 1; fi

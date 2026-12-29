@@ -422,8 +422,11 @@ class TestScreenSharing(unittest.TestCase):
     # Shell functions replace only the OS probes. Exercise the actual parsers and
     # record every launchctl write, including unexpected targets and ordering.
     MOCKS = r"""
-stat() { [ "$*" = "-f %u /dev/console" ] && echo "$CONSOLE"; }
-ps() { [ "$FAIL" != ps ] && echo "$PROCESSES"; }
+exec 3>&1
+stat() { [ "$*" = "-f %u /dev/console" ] && [ "$FAIL" != stat ] && echo "$CONSOLE"; }
+ps() {
+  [ "$*" = "$PS_ARGS" ] && [ "$FAIL" != ps ] && echo "$PROCESSES"
+}
 launchctl() {
   case "$1" in
     print-disabled)
@@ -431,8 +434,12 @@ launchctl() {
       echo '"com.apple.screensharing.agent.other" => disabled'
       echo "\"com.apple.screensharing.agent\" => $DISABLED"
       ;;
-    print) echo "$JOB" ;;
-    *) echo "WRITE $*" ;;
+    print)
+      echo "PROBE $*" >&3
+      [ "$LOADED" = yes ] || return 1
+      echo "$JOB"
+      ;;
+    *) echo "WRITE $*" >&3 ;;
   esac
   [ "$1" != "$FAIL" ]
 }
@@ -441,16 +448,21 @@ launchctl() {
     TARGET = "gui/501/com.apple.screensharing.agent"
 
     def run_helper(self, *args, processes=DAEMON, uid="501", disabled="enabled",
-                   code=0, writes=(), fail=""):
+                   code=0, writes=(), fail="", loaded=True, plist=""):
         res = subprocess.run(
             ["bash", "-c", self.MOCKS + 'source "$0" "$@"',
              (SCRIPTS_DIR / "elden_screensharing_heal.sh").as_posix(), *args],
-            env=dict(os.environ, PROCESSES=processes, CONSOLE=uid, DISABLED=disabled, FAIL=fail),
+            env=dict(os.environ, PROCESSES=processes, CONSOLE=uid, DISABLED=disabled, FAIL=fail,
+                     PS_ARGS="-Aww -o uid=,etime=,comm=", JOB="", LOADED="yes" if loaded else "no",
+                     ELDEN_SCREENSHARING_AGENT_PLIST=plist),
             capture_output=True, encoding="utf-8",
         )
         self.assertEqual(res.returncode, code, res.stdout + res.stderr)
         actual = [line[6:] for line in res.stdout.splitlines() if line.startswith("WRITE ")]
-        self.assertEqual(actual, [f"{cmd} gui/{uid}/com.apple.screensharing.agent" for cmd in writes])
+        self.assertEqual(actual, [
+            f"bootstrap gui/{uid} {plist}" if cmd == "bootstrap" else f"{cmd} gui/{uid}/com.apple.screensharing.agent"
+            for cmd in writes
+        ])
         return res.stdout + res.stderr
 
     def test_skips_login_window_system_accounts_and_idle(self):
@@ -474,6 +486,29 @@ launchctl() {
         self.assertIn("missing", self.run_helper("--heal", processes=procs, writes=["kickstart -k"]))
         self.run_helper("--heal", uid="500", disabled="disabled", writes=["enable", "kickstart -k"])
 
+    def test_requires_root_daemon_and_exact_executable_name(self):
+        for procs in ("501 00:01 screensharingd", "  0  00:01 /Applications/Fake screensharingd"):
+            with self.subTest(processes=procs):
+                self.assertIn("idle", self.run_helper("--heal", processes=procs))
+        procs = self.DAEMON + "\n  501  00:01 /Applications/Fake ScreensharingAgent"
+        self.assertIn("missing", self.run_helper("--check", processes=procs, code=1))
+
+    def test_newest_instances_win_in_either_order(self):
+        daemon = "    0   00:08 /System/Remote Management/screensharingd"
+        old_daemon = "    0   01-02:03:04 screensharingd"
+        agent = "  501   00:04 /System/Remote Management/ScreensharingAgent"
+        old_agent = "  501   00:10 ScreensharingAgent"
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                rows = [daemon, old_daemon, old_agent]
+                if reverse:
+                    rows.reverse()
+                self.assertIn("stale", self.run_helper("--heal", processes="\n".join(rows),
+                                                      writes=["kickstart -k"]))
+                agents = [old_agent, agent] if reverse else [agent, old_agent]
+                rows = [daemon, "502 00:01 screensharingd", *agents]
+                self.assertIn("正常", self.run_helper("--heal", processes="\n".join(rows)))
+
     def test_stale_agent_and_disabled_repair_order(self):
         self.run_helper("--heal", processes=self.DAEMON + "\n501 00:09 ScreensharingAgent",
                         writes=["kickstart -k"])
@@ -484,6 +519,9 @@ launchctl() {
                                                       writes=["enable", "kickstart -k"]))
 
     def test_check_and_dry_run_are_read_only(self):
+        self.assertEqual(self.run_helper(code=1), self.run_helper("--check", code=1))
+        for args in (("--check", "--dry-run"), ("--dry-run", "--check")):
+            self.assertNotIn("[DRY-RUN]", self.run_helper(*args, code=2))
         self.assertIn("disabled=yes", self.run_helper("--check", disabled="disabled", code=1))
         for args in (("--dry-run",), ("--heal", "--dry-run")):
             with self.subTest(args=args):
@@ -491,8 +529,30 @@ launchctl() {
                 self.assertIn(f"[DRY-RUN] launchctl enable {self.TARGET}", out)
                 self.assertIn(f"[DRY-RUN] launchctl kickstart -k {self.TARGET}", out)
 
+    def test_disabled_unloaded_agent_bootstrap_and_preview(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "Screen Sharing.plist"
+            path.touch()
+            plist = path.as_posix()
+            options = dict(disabled="disabled", loaded=False, plist=plist)
+            out = self.run_helper("--heal", **options, writes=["enable", "bootstrap", "kickstart -k"])
+            preview = self.run_helper("--heal", "--dry-run", **options, code=1)
+            for output, prefix in ((out, "WRITE"), (preview, "[DRY-RUN] launchctl")):
+                calls = [line for line in output.splitlines() if line.startswith((prefix, "PROBE"))]
+                self.assertEqual(calls, [
+                    f"{prefix} enable {self.TARGET}",
+                    f"PROBE print {self.TARGET}",
+                    f"{prefix} bootstrap gui/501 {plist}",
+                    f"{prefix} kickstart -k {self.TARGET}",
+                ])
+            out = self.run_helper("--heal", **options, fail="bootstrap", code=2, writes=["enable", "bootstrap"])
+            self.assertIn("注销", out)
+            out = self.run_helper("--heal", loaded=False, plist=(Path(td) / "absent.plist").as_posix(), code=2)
+            self.assertIn("找不到系统 plist", out)
+
     def test_probe_and_launchctl_failures(self):
         self.run_helper("--check", "--heal", code=2)
+        self.run_helper("--heal", fail="stat", code=2)
         self.run_helper("--heal", uid="unknown", code=2)
         self.run_helper("--heal", fail="print-disabled", code=2)
         self.run_helper("--heal", fail="ps", code=2)
@@ -500,17 +560,16 @@ launchctl() {
         self.run_helper("--heal", fail="enable", disabled="disabled", code=2, writes=["enable"])
         self.run_helper("--heal", fail="kickstart", code=2, writes=["kickstart -k"])
 
-    def test_blackbox_sharing_report_only_emits_safe_fields(self):
-        secret = "sampleuser"
-        host = "example-host.local"
-        ip = ".".join(("192", "168", "12", "34"))
-        home = "/" + "Users/" + secret
-        job = ("state = running\nruns = 7\nlast exit code = 0\n"
-               f"com.apple.notifyd.matching = {host}\nthrottle interval = 10 seconds\n"
-               f"program = {home}/ScreensharingAgent --address {ip}\n")
+    def run_collector(self, job, uid="501", login="", raw="", processes=""):
         mocks = self.MOCKS + r"""
-defaults() { echo "$LOGIN"; }
-pgrep() { echo "42 $RAW"; echo "43 screensharingd"; }
+defaults() { [ -n "$LOGIN" ] && echo "$LOGIN"; }
+pgrep() {
+  [ -n "$RAW" ] || return 1
+  echo "42 $RAW"
+  echo "43 screensharingd"
+  echo "44 Fake screensharingd"
+  echo "45 Fake ScreensharingAgent"
+}
 sysctl() { :; }
 dmesg() { :; }
 nvram() { :; }
@@ -525,19 +584,48 @@ source "$0" --out report --skip-system-log --no-sanitize
             res = subprocess.run(
                 ["bash", "-c", mocks, (SCRIPTS_DIR / "collect_blackbox_logs.sh").as_posix()],
                 cwd=td, capture_output=True, encoding="utf-8",
-                env=dict(os.environ, SUDO_USER="root", CONSOLE="501", LOGIN=secret, JOB=job,
-                         DISABLED="disabled", FAIL="", RAW=f"{home}/ScreensharingAgent {host} {ip}",
-                         PROCESSES=f"42 501 01:23 {home}/ScreensharingAgent\n43 0 00:08 screensharingd"),
+                env=dict(os.environ, SUDO_USER="root", CONSOLE=uid, LOGIN=login, JOB=job,
+                         DISABLED="disabled", FAIL="", RAW=raw, PROCESSES=processes, LOADED="yes",
+                         PS_ARGS="-ww -p 42,43,44,45 -o pid=,uid=,etime=,comm="),
             )
             self.assertEqual(res.returncode, 0, res.stderr)
-            report = (Path(td) / "report/screen-sharing.txt").read_text(encoding="utf-8")
-        for value in (secret, host, ip, "agent.other", "WRITE "):
+            self.assertNotIn("WRITE ", res.stdout)
+            if uid == "0":
+                self.assertNotIn("PROBE print gui/", res.stdout)
+            return (Path(td) / "report/screen-sharing.txt").read_text(encoding="utf-8")
+
+    def test_blackbox_sharing_report_only_emits_safe_fields(self):
+        secret = "sampleuser"
+        host = "example-host.local"
+        ip = ".".join(("192", "168", "12", "34"))
+        home = "/" + "Users/" + secret
+        job = ("state = running\nruns = 7\nlast exit code = 0\n"
+               f"com.apple.notifyd.matching = {host}\nthrottle interval = 10 seconds\n"
+               f"program = {home}/ScreensharingAgent --address {ip}\n")
+        processes = (f"   42   501   01:23 {home}/Remote Management/ScreensharingAgent\n"
+                     "43 0 00:08 screensharingd\n44 0 00:05 Fake screensharingd\n"
+                     "45 501 00:02 /Applications/Fake ScreensharingAgent")
+        report = self.run_collector(job, login=secret, raw=f"{home}/ScreensharingAgent {host} {ip}",
+                                    processes=processes)
+        for value in (secret, host, ip, "agent.other", "44 0", "45 501"):
             self.assertNotIn(value, report)
         for value in ("system/com.apple.screensharing", self.TARGET, "state = running", "runs = 7",
                       "last exit code = 0", "com.apple.notifyd.matching", "throttle interval = 10",
                       '"com.apple.screensharing.agent" => disabled', "autoLoginUser = true",
                       "42 501 01:23 ScreensharingAgent", "43 0 00:08 screensharingd"):
             self.assertIn(value, report)
+
+    def test_blackbox_launchd_backoff_without_login_or_processes(self):
+        job = ("state = spawn scheduled\nlast exit code = 78: EX_CONFIG example-host.local\n"
+               "minimum runtime = 10 seconds\nsuccessive crashes = 3\n"
+               "minimum runtime = sampleuser\nsuccessive crashes = example-host.local\n")
+        report = self.run_collector(job, uid="0")
+        for line in ("autoLoginUser = false", "state = spawn scheduled", "last exit code = 78",
+                     "minimum runtime = 10", "successive crashes = 3", "console user unavailable"):
+            self.assertIn(line, report.splitlines())
+        for value in ("gui/", "EX_CONFIG", "example-host", "sampleuser"):
+            self.assertNotIn(value, report)
+        self.assertTrue(report.rstrip().endswith("=== PID UID ELAPSED COMMAND ==="))
 
 
 if __name__ == "__main__":

@@ -278,7 +278,9 @@ bash scripts/elden_screensharing_heal.sh --check
 sudo bash scripts/elden_screensharing_heal.sh --heal
 ```
 
-可先加 `--dry-run` 预览。脚本只重启当前登录用户（UID ≥ 500）的 `ScreensharingAgent`，若显示 `disabled=yes` 会先启用它。停在登录窗口、服务未运行、Agent 与服务同秒或稍后启动时均跳过。修复后，确认客户端能进入认证并显示桌面。
+可先用 `--heal --dry-run` 预览。脚本只处理当前登录用户（UID ≥ 500）的 `ScreensharingAgent`。重启前，若 Agent 已禁用，脚本会先启用它；若尚未加载，则从系统 plist 加载。修复后，确认客户端能进入认证并显示桌面。
+
+存在多个同名进程时，脚本比较最新的 root `screensharingd` 和当前用户最新的 Agent。停在登录窗口、`screensharingd` 未运行、Agent 与服务同秒或稍后启动时均跳过。
 
 ### 复现时保留现场
 
