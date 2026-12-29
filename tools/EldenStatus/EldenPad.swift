@@ -6,40 +6,77 @@ import IOKit.hid
 import ApplicationServices
 import ColorSync
 
+// The driver has already applied erhai-touch-fixed-rotate. Only the live
+// WindowServer rotation of the built-in panel remains (Quartz Y points down).
+struct PadSurface {
+    let size: CGSize
+    let rotation: Int
+
+    // Relative coordinates need no desktop origin or translation at the corners.
+    func vector(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+        let u: CGFloat, v: CGFloat
+        switch (rotation % 360 + 360) % 360 {
+        case 90:  (u, v) = (-y, x)
+        case 180: (u, v) = (-x, -y)
+        case 270: (u, v) = (y, -x)
+        default:  (u, v) = (x, y)
+        }
+        return CGPoint(x: u * size.width, y: v * size.height)
+    }
+
+    struct Sample {
+        var center = CGPoint.zero
+        var span = CGPoint.zero
+        var ids = 0
+        var cancel = false
+    }
+
+    // IOHID may include or strip report ID 1. Slot order is stable until lift.
+    func sample(_ bytes: UnsafeBufferPointer<UInt8>) -> Sample {
+        var result = Sample()
+        for i in 0..<8 {
+            let j = bytes.count - 48 + 6 * i
+            if bytes[j] & 8 != 0 { result.cancel = true }
+            guard bytes[j] & 5 == 5 else { continue }
+            let x = Int(bytes[j+2]) + Int(bytes[j+3]) * 256
+            let y = Int(bytes[j+4]) + Int(bytes[j+5]) * 256
+            let point = vector(CGFloat(x) / 32767, CGFloat(y) / 32767)
+            if result.ids.nonzeroBitCount == 1 {
+                result.span = CGPoint(x: point.x - result.center.x, y: point.y - result.center.y)
+            }
+            result.ids |= 1 << i
+            result.center.x += point.x
+            result.center.y += point.y
+        }
+        let count = CGFloat(max(1, result.ids.nonzeroBitCount))
+        result.center.x /= count
+        result.center.y /= count
+        return result
+    }
+}
+
 struct PadGesture {
     enum Output: Equatable {
-        case move(CGPoint), scroll(CGPoint), button(Bool, Int), secondary, swipe(UInt16)
+        case move(CGPoint), scroll(vertical: Int32, horizontal: Int32)
+        case button(Bool, Int), secondary, swipe(UInt16)
     }
-    var start = 0.0, lastTap = -10.0
-    var peak = 0, prior = 0
-    var origin = CGPoint.zero, last = CGPoint.zero
-    var travel: CGFloat = 0
-    var dragging = false
-    var swiped = false
-    var canceled = false
-    var ids = 0
-    var lastFrame = 0.0
 
-    static func contact(_ x:CGFloat, _ y:CGFloat, _ rotation:Int) -> CGPoint {
-        switch rotation {
-        case 90: return CGPoint(x:1-y,y:x)
-        case 180:return CGPoint(x:1-x,y:1-y)
-        case 270:return CGPoint(x:y,y:1-x)
-        default:return CGPoint(x:x,y:y)
-        }
-    }
+    static let tapInterval = 0.32
+    private var start = 0.0, lastFrame = 0.0
+    private var lastTap: Double?
+    private var clicks = 1
+    private var peak = 0, ids = 0
+    private var origin = CGPoint.zero, last = CGPoint.zero, initialSpan = CGPoint.zero
+    private var scrollRemainder = CGPoint.zero
+    private var moving = false, canTap = true, swiped = false, canceled = false
+    private(set) var dragging = false
 
     static func clampPointer(_ point: CGPoint, displays: [CGRect]) -> CGPoint {
-        guard !displays.isEmpty else { return point }
-        for rect in displays where rect.width > 0 && rect.height > 0 {
-            if point.x >= rect.minX && point.x <= rect.maxX - 1 &&
-               point.y >= rect.minY && point.y <= rect.maxY - 1 {
-                return point
-            }
-        }
+        // Preserve subpixel travel across the seam between adjacent displays.
         var best = point
         var bestDistSq = CGFloat.greatestFiniteMagnitude
         for rect in displays where rect.width > 0 && rect.height > 0 {
+            if rect.contains(point) { return point }
             let cx = min(rect.maxX - 1, max(rect.minX, point.x))
             let cy = min(rect.maxY - 1, max(rect.minY, point.y))
             let dx = point.x - cx, dy = point.y - cy
@@ -52,71 +89,113 @@ struct PadGesture {
         return best
     }
 
-    mutating func cancelActive() {
-        let hadContact = canceled || prior > 0 || ids != 0
-        self = Self()
-        if hadContact { canceled = true }
+    var holdDeadline: Double? {
+        peak == 1 && !moving && !dragging ? start + Self.tapInterval : nil
     }
 
-    mutating func frame(_ p: CGPoint, ids mask:Int, now:Double, cancel:Bool=false,
-                        pointerScale: CGFloat = 1.0, scrollScale: CGFloat = 1.0) -> [Output] {
+    mutating func hold(now: Double) -> [Output] {
+        guard let deadline = holdDeadline, now >= deadline else { return [] }
+        dragging = true
+        return [.button(true, clicks)]
+    }
+
+    // Rotation, lost contacts and shutdown must release exactly the button we sent.
+    mutating func cancelActive() -> [Output] {
+        let release: [Output] = dragging ? [.button(false, clicks)] : []
+        let waitForLift = canceled || ids != 0
+        self = Self()
+        canceled = waitForLift
+        return release
+    }
+
+    mutating func frame(_ p: CGPoint, ids mask: Int, now: Double, cancel: Bool = false,
+                        span: CGPoint = .zero, natural: Bool = true,
+                        pointerScale: CGFloat = 1, scrollScale: CGFloat = 1) -> [Output] {
         let count = mask.nonzeroBitCount
-        var out:[Output] = []
-        if cancel { canceled = true }
-        if canceled {
-            if dragging {out.append(.button(false,2))}
-            dragging = false
-            if count == 0 {self = Self()}
-            return out
+        if cancel || canceled {
+            let release = cancelActive()
+            canceled = count > 0
+            return release
         }
         if count == 0 {
-            if dragging {out.append(.button(false,2))}
-            else if now-start < 0.32 && travel < 7 {
-                if peak == 1 {
-                    out = [.button(true,1),.button(false,1)]
-                    lastTap = now
-                } else if peak == 2 {out = [.secondary]; lastTap = -10}
-            }
-            let tap = lastTap
-            self = Self()
-            lastTap = tap
-            return out
+            guard ids != 0 else { return [] }
+            var nextTap: Double?
+            defer { self = Self(); lastTap = nextTap }
+            if dragging { return [.button(false, clicks)] }
+            guard canTap, now - start < Self.tapInterval else { return [] }
+            if peak == 2 { return [.secondary] }
+            guard peak == 1 else { return [] }
+            if clicks == 1 { nextTap = now }
+            return [.button(true, clicks), .button(false, clicks)]
         }
-        defer { prior=count; ids=mask; last=p; lastFrame=now }
-        if prior == 0 { start=now; travel=0 }
-        if count != prior || mask != ids {
-            origin=p
-            if count > 1 {
-                if dragging {out.append(.button(false,2)); dragging=false}
-                lastTap = -10
-            } else if prior == 0 && now-lastTap < 0.32 {
-                dragging=true
-                lastTap = -10
-                out.append(.button(true,2))
+
+        if mask != ids {
+            // A new centroid is not motion. A replacement finger, a fourth
+            // contact or another finger during a drag invalidates this chord.
+            let common = mask & ids
+            if dragging || count > 3 || ids.nonzeroBitCount < peak || (common != ids && common != mask) {
+                ids = mask
+                return cancelActive()
             }
-            peak=max(peak,count)
-            return out
+            if ids == 0 {
+                start = now
+                if let lastTap, now - lastTap < Self.tapInterval { clicks = 2 }
+                lastTap = nil
+            }
+            ids = mask
+            peak = max(peak, count)
+            moving = false
+            origin = p
+            last = p
+            lastFrame = now
+            initialSpan = span
+            return []
         }
-        guard count == peak else {return []}
-        let dx=p.x-last.x, dy=p.y-last.y
-        let ax=p.x-origin.x, ay=p.y-origin.y
-        let oldTravel=travel
-        travel=max(travel,hypot(ax,ay))
-        guard travel >= 3, dx != 0 || dy != 0 else {return []}
-        let pScale = max(0.25, min(3.0, pointerScale))
-        let sScale = max(0.25, min(3.0, scrollScale))
+        let ax = p.x - origin.x, ay = p.y - origin.y
+        let travel = hypot(ax, ay)
+        if count < peak {
+            if travel >= 7 { canTap = false }
+            return []
+        }
+        if count == 2 && !moving && travel < 7 &&
+            hypot(span.x - initialSpan.x, span.y - initialSpan.y) >= 14 {
+            return cancelActive() // Pinching around a stationary centroid is not a tap.
+        }
+        guard moving || travel >= (count == 1 ? 3 : 7) else { return [] }
+        let dx = p.x - last.x, dy = p.y - last.y
+        guard dx != 0 || dy != 0 else { return [] }
+        defer { last = p; lastFrame = now; moving = true; canTap = false }
+
         if count == 1 {
-            let v=hypot(dx,dy)/max(0.004,now-lastFrame)
-            let gain=(0.85+min(1.85,v/470))*pScale
-            out.append(.move(CGPoint(x:dx*gain,y:dy*gain)))
-        } else if count == 2 && travel >= 7 {
-            let k = 1.6 * sScale
-            out.append(.scroll(CGPoint(x:(oldTravel < 7 ? ax : dx)*k,y:(oldTravel < 7 ? ay : dy)*k)))
-        } else if count == 3 && !swiped && travel > 95 {
-            swiped=true
-            out.append(.swipe(abs(ax)>abs(ay) ? (ax<0 ? 124:123) : (ay<0 ? 126:125)))
+            var out = hold(now: now)
+            // Wait for motion before committing a second tap: a staggered
+            // two-finger tap must not send a double-click on its first contact.
+            if clicks == 2 && !dragging {
+                dragging = true
+                out.append(.button(true, clicks))
+            }
+            let speed = hypot(dx, dy) / max(0.004, CGFloat(now - lastFrame))
+            let gain = (0.85 + min(1.85, speed / 470)) * max(0.25, min(3, pointerScale))
+            out.append(.move(CGPoint(x: dx * gain, y: dy * gain)))
+            return out
         }
-        return out
+        if count == 2 {
+            // Positive wheel values move content down/right. Keep fractional
+            // pixels between reports so slow scrolling still reaches Quartz.
+            let gain = (natural ? 1.6 : -1.6) * max(0.25, min(3, scrollScale))
+            scrollRemainder.x += dx * gain
+            scrollRemainder.y += dy * gain
+            let x = scrollRemainder.x.rounded(), y = scrollRemainder.y.rounded()
+            scrollRemainder.x -= x
+            scrollRemainder.y -= y
+            if x == 0 && y == 0 { return [] }
+            return [.scroll(vertical: Int32(y), horizontal: Int32(x))]
+        }
+        if !swiped && travel > 95 {
+            swiped = true
+            return [.swipe(abs(ax) > abs(ay) ? (ax < 0 ? 124 : 123) : (ay < 0 ? 126 : 125))]
+        }
+        return []
     }
 }
 
@@ -215,16 +294,18 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         return nil
     }
 
-    private func startDesktop() -> Bool {
+    private func builtInDisplay() -> CGDirectDisplayID? {
         var displays = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0
-        guard CGGetOnlineDisplayList(16, &displays, &count) == .success else { return false }
+        guard CGGetOnlineDisplayList(16, &displays, &count) == .success else { return nil }
         let online = displays.prefix(Int(count))
-        guard let internalID = online.first(where: { CGDisplayIsBuiltin($0) != 0 ||
-            (CGDisplayVendorNumber($0) == 0x0610 && CGDisplayModelNumber($0) == 0x8750) }),
-              let externalID = externalDisplay(), externalID != internalID, online.contains(externalID)
-        else { return false }
-        panel = internalID
+        return online.first { CGDisplayIsBuiltin($0) != 0 } ?? online.first {
+            CGDisplayVendorNumber($0) == 0x0610 && CGDisplayModelNumber($0) == 0x8750
+        }
+    }
+
+    private func startDesktop() -> Bool {
+        guard let externalID = externalDisplay(), externalID != panel else { return false }
         monitor = externalID
         backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBacklight"))
         guard backlight != 0 else { return false }
@@ -262,18 +343,23 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     private var device: IOHIDDevice?
     private var manager: IOHIDManager?
     private let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity:64)
-    var gesture=PadGesture()
-    private var timer:Timer?
-    private var hasContact=false
-    private var down=false
-    private var rotation=0
-    private var bounds=CGRect.zero
+    private var gesture = PadGesture()
+    private var timer: Timer?
+    private var holdTimer: Timer?
+    private var hasContact = false
+    private var surface = PadSurface(size: .zero, rotation: 0)
+    private var bounds = CGRect.zero
+    private var displays: [CGRect] = []
+    private var natural = true
     private var pointerScale: CGFloat = 1.0
     private var scrollScale: CGFloat = 1.0
     private var lastSpeedRefreshAt: TimeInterval = -.infinity
     private static let speedRefreshIntervalSec: TimeInterval = 15.0
     private let source=CGEventSource(stateID:.hidSystemState)
-    private var pos:CGPoint { CGEvent(source:nil)?.location ?? CGPoint(x:bounds.midX,y:bounds.midY) }
+    private var pos: CGPoint {
+        let point = CGEvent(source: nil)?.location ?? CGPoint(x: bounds.midX, y: bounds.midY)
+        return PadGesture.clampPointer(point, displays: displays)
+    }
 
     private func allowed() -> Bool {
         guard let s=CGSessionCopyCurrentDictionary() as? [String:Any] else {return false}
@@ -284,7 +370,8 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n:Notification) {
         // XNU AMP 2P+6E placement: elevate HID forwarding thread QoS without hard-pinning onto 2 Prime cores.
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
-        guard allowed() else { stop(); return }
+        guard allowed(), let internalID = builtInDisplay() else { stop(); return }
+        panel = internalID
         guard externalOnly || padCanPostEvents(requestIfNeeded: true) else {
             permissionLost()
             return
@@ -300,6 +387,7 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         if desktop && !startDesktop() { stop(); return }
         refreshSpeedScales(force: true)
         rotate()
+        guard device != nil else { return }
         IOHIDDeviceRegisterRemovalCallback(d, { context, _, _ in
             guard let context else { return }
             Unmanaged<PadDriver>.fromOpaque(context).takeUnretainedValue().stop()
@@ -317,17 +405,8 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         }
         DistributedNotificationCenter.default().addObserver(self,selector:#selector(stop),name:.init("com.apple.screenIsLocked"),object:nil)
         NotificationCenter.default.addObserver(self,selector:#selector(rotate),name:NSApplication.didChangeScreenParametersNotification,object:nil)
-        timer=Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in
-            guard let self else {return}
-            self.refreshSpeedScales(force: false)
-            guard self.allowed(),
-                  !NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenStatus").isEmpty,
-                  !self.desktop || self.refreshDesktop() else {
-                self.stop()
-                return
-            }
-            if !self.externalOnly && !padCanPostEvents(requestIfNeeded: false) { self.permissionLost() }
-        }
+        timer = Timer.scheduledTimer(timeInterval: 1, target: self, selector: #selector(checkSession(_:)),
+                                     userInfo: nil, repeats: true)
         // An external mouse may be used for the entire desktop session.
         if desktop { return }
         // Never keep a panel that isn't delivering contact reports.
@@ -335,7 +414,28 @@ final class PadDriver: NSObject, NSApplicationDelegate {
             if self?.hasContact == false {self?.stop()}
         }
         NSCursor.setHiddenUntilMouseMoves(false)
-        move(CGPoint(x:bounds.midX,y:bounds.midY))
+        if panelOnly { move(CGPoint(x: bounds.midX, y: bounds.midY)) }
+    }
+
+    private var panelOnly: Bool {
+        !desktop && !bounds.isEmpty && CGMainDisplayID() == panel &&
+            CGDisplayIsInMirrorSet(panel) == 0 && NSScreen.screens.count == 1
+    }
+
+    @objc private func checkSession(_ timer: Timer) {
+        guard allowed(),
+              !NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenStatus").isEmpty,
+              !desktop || refreshDesktop() else {
+            stop()
+            return
+        }
+        if !externalOnly && !padCanPostEvents(requestIfNeeded: false) {
+            permissionLost()
+            return
+        }
+        refreshSpeedScales(force: false)
+        // A half-turn changes neither width nor height.
+        if surface.rotation != panelRotation { rotate() }
     }
 
     private func permissionLost() {
@@ -348,6 +448,7 @@ final class PadDriver: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ n:Notification) { releaseDevice() }
     func releaseDevice() {
+        cancelGesture()
         if let desktopActivity {
             ProcessInfo.processInfo.endActivity(desktopActivity)
             self.desktopActivity = nil
@@ -360,10 +461,9 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         guard let d=device else {return}
         device=nil
         timer?.invalidate()
-        if down {click(.leftMouseUp,.left,1)}
         IOHIDDeviceUnscheduleFromRunLoop(d,CFRunLoopGetMain(),CFRunLoopMode.commonModes.rawValue)
         IOHIDDeviceClose(d,IOOptionBits(kIOHIDOptionsTypeSeizeDevice))
-        if !desktop && allowed() && NSScreen.screens.count == 1 {
+        if panelOnly && allowed() {
             CGWarpMouseCursorPosition(CGPoint(x:bounds.maxX-1,y:bounds.maxY-1))
             NSCursor.setHiddenUntilMouseMoves(true)
         }
@@ -375,19 +475,34 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         let m = PadSpeedCurve.currentMultipliers()
         pointerScale = m.pointer
         scrollScale = m.scroll
+        natural = UserDefaults.standard.object(forKey: "com.apple.swipescrolldirection") as? Bool ?? true
     }
+
+    private var panelRotation: Int { Int(CGDisplayRotation(panel).rounded()) }
+
     @objc func rotate() {
-        if down {click(.leftMouseUp,.left,1); down=false}
-        gesture.cancelActive()
-        let d=CGMainDisplayID()
-        bounds=CGDisplayBounds(d)
-        rotation=(Int(CGDisplayRotation(desktop ? panel : d).rounded())+360)%360
+        guard device != nil else { return }
+        cancelGesture()
+        bounds = CGDisplayBounds(panel)
+        guard CGDisplayIsOnline(panel) != 0, !bounds.isEmpty, !desktop || mirrored else {
+            stop()
+            return
+        }
+        surface = PadSurface(size: bounds.size, rotation: panelRotation)
+        // Only the black-screen modes own a single, temporary mirrored desktop.
+        if desktop {
+            let primary = CGDisplayMirrorsDisplay(monitor)
+            displays = [CGDisplayBounds(primary == 0 ? monitor : primary)]
+        } else {
+            displays = activeDisplayBounds()
+        }
     }
     private func activeDisplayBounds() -> [CGRect] {
         var count: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [bounds] }
         var list = Array(repeating: CGDirectDisplayID(0), count: Int(count))
-        guard CGGetActiveDisplayList(count, &list, &count) == .success, count > 0 else { return [bounds] }
+        let capacity = count
+        guard CGGetActiveDisplayList(capacity, &list, &count) == .success, count > 0 else { return [bounds] }
         let rects = list.prefix(Int(count)).map { CGDisplayBounds($0) }.filter { $0.width > 0 && $0.height > 0 }
         return rects.isEmpty ? [bounds] : rects
     }
@@ -396,41 +511,65 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         e?.setIntegerValueField(.mouseEventClickState,value:Int64(count))
         e?.post(tap:.cghidEventTap)
     }
-    private func move(_ point:CGPoint) {
-        let location=PadGesture.clampPointer(point, displays: activeDisplayBounds())
-        let old=pos
-        let e=CGEvent(mouseEventSource:source,mouseType:down ? .leftMouseDragged : .mouseMoved,mouseCursorPosition:location,mouseButton:.left)
+    private func move(_ point: CGPoint, from old: CGPoint? = nil) {
+        let location = PadGesture.clampPointer(point, displays: displays)
+        let old = old ?? pos
+        let e = CGEvent(mouseEventSource: source, mouseType: gesture.dragging ? .leftMouseDragged : .mouseMoved,
+                        mouseCursorPosition: location, mouseButton: .left)
         e?.setDoubleValueField(.mouseEventDeltaX,value:location.x-old.x)
         e?.setDoubleValueField(.mouseEventDeltaY,value:location.y-old.y)
         e?.post(tap:.cghidEventTap)
     }
-    func report(_ p:UnsafePointer<UInt8>,n:Int) {
-        guard device != nil && !externalOnly else {return}
-        var x=0,y=0,mask=0,cancel=false
-        for i in 0..<8 {
-            let j=n-48+6*i
-            if p[j]&8 != 0 {cancel=true}
-            if p[j]&5 != 5 {continue}
-            mask |= 1<<i
-            x += Int(p[j+2])+Int(p[j+3])*256
-            y += Int(p[j+4])+Int(p[j+5])*256
+
+    private func cancelGesture() {
+        holdTimer?.invalidate()
+        holdTimer = nil
+        post(gesture.cancelActive())
+    }
+
+    private func updateHoldTimer() {
+        guard let deadline = gesture.holdDeadline else {
+            holdTimer?.invalidate()
+            holdTimer = nil
+            return
         }
-        if mask != 0 {hasContact=true}
-        let div=CGFloat(max(1,mask.nonzeroBitCount)*32767)
-        let a=PadGesture.contact(CGFloat(x)/div,CGFloat(y)/div,rotation)
-        let point=CGPoint(x:a.x*bounds.width,y:a.y*bounds.height)
-        for action in gesture.frame(point,ids:mask,now:ProcessInfo.processInfo.systemUptime,cancel:cancel,
-                                    pointerScale:pointerScale,scrollScale:scrollScale) {
+        guard holdTimer == nil else { return }
+        holdTimer = Timer.scheduledTimer(timeInterval: max(0, deadline - ProcessInfo.processInfo.systemUptime),
+                                         target: self, selector: #selector(held(_:)), userInfo: nil, repeats: false)
+    }
+
+    @objc private func held(_ timer: Timer) {
+        holdTimer = nil
+        post(gesture.hold(now: ProcessInfo.processInfo.systemUptime))
+        updateHoldTimer()
+    }
+
+    func report(_ p: UnsafePointer<UInt8>, n: Int) {
+        guard device != nil && !externalOnly else { return }
+        let sample = surface.sample(UnsafeBufferPointer(start: p, count: n))
+        if sample.ids != 0 { hasContact = true }
+        post(gesture.frame(sample.center, ids: sample.ids, now: ProcessInfo.processInfo.systemUptime,
+                           cancel: sample.cancel, span: sample.span, natural: natural,
+                           pointerScale: pointerScale, scrollScale: scrollScale))
+        updateHoldTimer()
+    }
+
+    private func post(_ actions: [PadGesture.Output]) {
+        for action in actions {
             switch action {
-            case .button(let held,let count): down=held; click(held ? .leftMouseDown : .leftMouseUp,.left,count)
-            case .secondary: click(.rightMouseDown,.right,1);click(.rightMouseUp,.right,1)
+            case .button(let held, let count):
+                click(held ? .leftMouseDown : .leftMouseUp, .left, count)
+            case .secondary:
+                click(.rightMouseDown, .right, 1)
+                click(.rightMouseUp, .right, 1)
             case .move(let delta):
-                let old=pos
-                move(CGPoint(x:old.x+delta.x,y:old.y+delta.y))
-            case .scroll(let d):
-                let natural=(UserDefaults.standard.object(forKey:"com.apple.swipescrolldirection") as? Bool ?? true)
-                let k:CGFloat=natural ? 1 : -1
-                CGEvent(scrollWheelEvent2Source:source,units:.pixel,wheelCount:2,wheel1:Int32((k*d.y).rounded()),wheel2:Int32((k*d.x).rounded()),wheel3:0)?.post(tap:.cghidEventTap)
+                let old = pos
+                move(CGPoint(x: old.x + delta.x, y: old.y + delta.y), from: old)
+            case .scroll(let vertical, let horizontal):
+                let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
+                                    wheel1: vertical, wheel2: horizontal, wheel3: 0)
+                event?.location = pos
+                event?.post(tap: .cghidEventTap)
             case .swipe(let key):
                 for pressed in [true,false] {
                     let e=CGEvent(keyboardEventSource:source,virtualKey:key,keyDown:pressed)

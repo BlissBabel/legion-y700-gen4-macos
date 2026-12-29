@@ -13,39 +13,178 @@ assert(!padCanPostEvents(requestIfNeeded:true, check:{false}, request:{false}))
 assert(!padCanPostEvents(requestIfNeeded:false, check:{false}, request:{fatalError()}))
 assert(padCanPostEvents(requestIfNeeded:false, check:{true}, request:{fatalError()}))
 print("pad permission checks passed")
-var g=PadGesture()
-func go(_ x:Int,_ count:Int,_ t:Double) -> [PadGesture.Output] {
-    g.frame(CGPoint(x:x,y:10),ids:(1<<count)-1,now:t)
+typealias Event = PadGesture.Output
+let click: [Event] = [.button(true, 1), .button(false, 1)]
+
+// Exercise the report decoder and the same transform used by both gestures.
+func sample(_ surface: PadSurface, _ dx: Int, _ dy: Int, fingers: Int, withID: Bool) -> PadSurface.Sample {
+    var bytes = [UInt8](repeating: 0, count: withID ? 49 : 48)
+    if withID { bytes[0] = 1 }
+    for slot in [0, 7].prefix(fingers) {
+        let j = (withID ? 1 : 0) + slot * 6
+        let x = 12000 + slot * 1000 + dx, y = 18000 + dy
+        bytes[j] = 7
+        bytes[j+1] = UInt8(slot + 1)
+        bytes[j+2] = UInt8(x & 255)
+        bytes[j+3] = UInt8(x >> 8)
+        bytes[j+4] = UInt8(y & 255)
+        bytes[j+5] = UInt8(y >> 8)
+    }
+    return bytes.withUnsafeBufferPointer { surface.sample($0) }
 }
-assert(go(2,1,0)==[])
-assert(go(2,0,0.12)==[.button(true,1),.button(false,1)])
-assert(go(2,1,0.28)==[.button(true,2)])
-assert(go(30,1,0.35).count==1)
-assert(go(30,0,0.5)==[.button(false,2)])
-assert(go(30,2,1)==[])
-assert(go(30,0,1.1)==[.secondary])
-assert(go(20,2,2)==[])
-assert(go(40,2,2.2).count==1)
-assert(go(40,0,2.3)==[])
-assert(go(20,3,3)==[])
-assert(go(140,3,3.2)==[.swipe(123)])
-assert(go(150,0,3.4)==[])
-for r in [0,90,180,270] {
-    let p=PadGesture.contact(0.25,0.75,r)
-    assert(PadGesture.contact(p.x,p.y,360-r)==CGPoint(x:0.25,y:0.75))
+
+// Angle, raw HID step for physical right, raw HID step for physical up.
+let axes = [(0, 512, 0, 0, -512), (90, 0, -512, -512, 0),
+            (180, -512, 0, 0, 512), (270, 0, 512, 512, 0)]
+for (angle, rx, ry, ux, uy) in axes {
+    let portrait = angle == 0 || angle == 180
+    let size = portrait ? CGSize(width: 640, height: 1024) : CGSize(width: 1024, height: 640)
+    let surface = PadSurface(size: size, rotation: angle)
+    let horizontal: Int32 = portrait ? 16 : 26
+    let vertical: Int32 = portrait ? 26 : 16
+    for sign in [Int32(1), -1] {
+        for (x, y, h, v) in [(rx, ry, horizontal, Int32(0)), (ux, uy, Int32(0), -vertical)] {
+            let a = sample(surface, 0, 0, fingers: 1, withID: true)
+            let b = sample(surface, Int(sign)*x, Int(sign)*y, fingers: 1, withID: false)
+            assert(a.ids == 1 && b.ids == 1)
+            for drag in 0...2 {
+                var pad = PadGesture()
+                if drag == 2 {
+                    assert(pad.frame(a.center, ids: a.ids, now: 0).isEmpty)
+                    assert(pad.frame(.zero, ids: 0, now: 0.1) == click)
+                }
+                assert(pad.frame(a.center, ids: a.ids, now: 0.2).isEmpty)
+                if drag == 1 {
+                    assert(pad.hold(now: 0.5).isEmpty)
+                    assert(pad.hold(now: 0.6) == [.button(true, 1)])
+                }
+                let events = pad.frame(b.center, ids: b.ids, now: drag == 1 ? 0.7 : 0.3)
+                assert(events.count == (drag == 2 ? 2 : 1))
+                if drag == 2 { assert(events.first == .button(true, 2)) }
+                guard case let .move(delta) = events.last else { fatalError("missing move at \(angle)") }
+                assert(h == 0 ? delta.x == 0 : delta.x * CGFloat(h * sign) > 0)
+                assert(v == 0 ? delta.y == 0 : delta.y * CGFloat(v * sign) > 0)
+                assert(pad.dragging == (drag != 0))
+                assert(pad.frame(.zero, ids: 0, now: drag == 1 ? 0.8 : 0.4) ==
+                       (drag == 0 ? [] : [.button(false, drag)]))
+                assert(!pad.dragging)
+            }
+
+            let first = sample(surface, 0, 0, fingers: 2, withID: false)
+            let next = sample(surface, Int(sign)*x, Int(sign)*y, fingers: 2, withID: true)
+            assert(first.ids == 129 && next.ids == 129)
+            for natural in [true, false] {
+                var pad = PadGesture()
+                let direction = natural ? sign : -sign
+                assert(pad.frame(first.center, ids: first.ids, now: 0, span: first.span).isEmpty)
+                assert(pad.frame(next.center, ids: next.ids, now: 0.1, span: next.span, natural: natural) ==
+                       [.scroll(vertical: v * direction, horizontal: h * direction)])
+                assert(pad.frame(.zero, ids: 0, now: 0.2).isEmpty)
+            }
+        }
+    }
+    var taps = PadGesture()
+    let a = sample(surface, 0, 0, fingers: 1, withID: false)
+    let b = sample(surface, 0, 0, fingers: 2, withID: true)
+    assert(taps.frame(a.center, ids: a.ids, now: 0).isEmpty)
+    assert(taps.frame(.zero, ids: 0, now: 0.1) == click)
+    assert(taps.frame(a.center, ids: a.ids, now: 0.2).isEmpty)
+    assert(taps.frame(b.center, ids: b.ids, now: 0.23, span: b.span).isEmpty)
+    assert(taps.frame(a.center, ids: a.ids, now: 0.27).isEmpty)
+    assert(taps.frame(.zero, ids: 0, now: 0.3) == [.secondary])
 }
-// Rotation while a finger is down must suppress contacts until all fingers lift (no stray click).
-assert(go(10,1,4.0)==[])
-g.cancelActive()
-g.cancelActive() // More than one display notification can arrive before lift.
-assert(go(10,1,4.05)==[])
-assert(go(10,0,4.10)==[])
-assert(go(10,1,4.20)==[])
-assert(go(10,0,4.30)==[.button(true,1),.button(false,1)])
-// Multi-display pointer clamping must allow entering secondary displays.
-let displays = [CGRect(x:0,y:0,width:1000,height:600), CGRect(x:1000,y:0,width:1920,height:1080)]
-assert(PadGesture.clampPointer(CGPoint(x:1500,y:500), displays: displays) == CGPoint(x:1500,y:500))
-assert(PadGesture.clampPointer(CGPoint(x:3200,y:500), displays: displays) == CGPoint(x:2919,y:500))
+print("four rotations, HID layouts, pointer, drag, taps and both scroll axes passed")
+
+var g = PadGesture()
+func go(_ x: CGFloat, _ count: Int, _ t: Double) -> [Event] {
+    g.frame(CGPoint(x: x, y: 10), ids: (1 << count) - 1, now: t)
+}
+assert(go(2, 1, 0).isEmpty)
+assert(go(4, 1, 0.1).isEmpty)
+assert(go(4, 0, 0.12) == click)
+assert(go(4, 1, 0.2).isEmpty)
+assert(go(4, 0, 0.3) == [.button(true, 2), .button(false, 2)])
+assert(go(10, 1, 1).isEmpty)
+assert(go(14, 1, 1.1).count == 1)
+assert(go(14, 0, 1.2).isEmpty) // Short motion must not also click.
+assert(go(20, 2, 2).isEmpty)
+assert(go(26, 2, 2.05).isEmpty)
+assert(go(30, 2, 2.1) == [.scroll(vertical: 0, horizontal: 16)])
+assert(go(30.2, 2, 2.12).isEmpty)
+assert(go(30.4, 2, 2.14) == [.scroll(vertical: 0, horizontal: 1)])
+assert(go(30, 1, 2.16).isEmpty)
+assert(go(30, 0, 2.2).isEmpty)
+assert(go(20, 3, 3).isEmpty)
+assert(go(140, 3, 3.2) == [.swipe(123)])
+assert(go(160, 3, 3.3).isEmpty)
+assert(go(150, 0, 3.4).isEmpty)
+assert(go(10, 1, 4).isEmpty)
+assert(g.cancelActive().isEmpty && g.cancelActive().isEmpty)
+assert(go(10, 1, 4.05).isEmpty && go(10, 0, 4.1).isEmpty)
+assert(go(10, 1, 4.2).isEmpty && go(10, 0, 4.3) == click)
+assert(g.frame(.zero, ids: 3, now: 5).isEmpty)
+assert(g.frame(.zero, ids: 3, now: 5.1, span: CGPoint(x: 20, y: 0)).isEmpty)
+assert(go(0, 0, 5.2).isEmpty)
+assert(go(0, 1, 6).isEmpty)
+assert(go(0, 2, 6.1).isEmpty && g.hold(now: 6.4).isEmpty)
+assert(g.frame(CGPoint(x: 10, y: 5), ids: 3, now: 6.5) == [.scroll(vertical: -8, horizontal: 16)])
+assert(go(0, 0, 6.6).isEmpty)
+assert(go(0, 4, 7).isEmpty && go(0, 2, 7.05).isEmpty && go(0, 0, 7.1).isEmpty)
+
+// Interrupt both types of drag, including cancellation before a separate lift report.
+for clicks in 1...2 {
+    for reason in ["rotation/exit", "untouch", "second finger", "replaced slot"] {
+        var pad = PadGesture()
+        if clicks == 2 {
+            assert(pad.frame(.zero, ids: 1, now: 0).isEmpty)
+            assert(pad.frame(.zero, ids: 0, now: 0.1) == click)
+        }
+        assert(pad.frame(.zero, ids: 1, now: 0.2).isEmpty)
+        assert(pad.hold(now: 0.6) == [.button(true, clicks)])
+        assert(pad.hold(now: 0.61).isEmpty)
+        let release: [Event]
+        switch reason {
+        case "rotation/exit": release = pad.cancelActive()
+        case "untouch":
+            var bytes = [UInt8](repeating: 0, count: 48)
+            bytes[0] = 15
+            let s = bytes.withUnsafeBufferPointer { PadSurface(size: .zero, rotation: 0).sample($0) }
+            assert(s.cancel && s.ids == 1)
+            release = pad.frame(s.center, ids: s.ids, now: 0.7, cancel: s.cancel)
+        case "second finger": release = pad.frame(.zero, ids: 3, now: 0.7)
+        default: release = pad.frame(.zero, ids: 2, now: 0.7)
+        }
+        assert(release == [.button(false, clicks)])
+        assert(!pad.dragging && pad.cancelActive().isEmpty)
+        assert(pad.frame(.zero, ids: 1, now: 0.8).isEmpty)
+        assert(pad.frame(.zero, ids: 0, now: 0.9).isEmpty)
+        assert(pad.frame(.zero, ids: 1, now: 1).isEmpty)
+        assert(pad.frame(.zero, ids: 0, now: 1.1) == click)
+    }
+}
+
+// Clamp to the nearest real display, not the bounding box of the whole layout.
+let main = CGRect(x: 0, y: 0, width: 1000, height: 600)
+let right = CGRect(x: 1000, y: 0, width: 1920, height: 1080)
+let left = CGRect(x: -800, y: -100, width: 800, height: 600)
+let above = CGRect(x: 200, y: -900, width: 700, height: 900)
+let displays = [main, right, left, above]
+func clamp(_ x: Int, _ y: Int, _ screens: [CGRect] = displays) -> CGPoint {
+    PadGesture.clampPointer(CGPoint(x: x, y: y), displays: screens)
+}
+assert(clamp(1500, 500) == CGPoint(x: 1500, y: 500))
+assert(clamp(3200, 500) == CGPoint(x: 2919, y: 500))
+assert(clamp(-20, 0) == CGPoint(x: -20, y: 0))
+let seam = CGPoint(x: -0.25, y: 20)
+assert(PadGesture.clampPointer(seam, displays: displays) == seam)
+assert(clamp(-850, -150) == CGPoint(x: -800, y: -100))
+assert(clamp(300, -500) == CGPoint(x: 300, y: -500))
+assert(clamp(300, -950) == CGPoint(x: 300, y: -900))
+assert(clamp(150, -500) == CGPoint(x: 200, y: -500))
+assert(clamp(-20, -10, [main]) == .zero)
+assert(clamp(1200, 800, [main]) == CGPoint(x: 999, y: 599))
+assert(clamp(50, 30, [left]) == CGPoint(x: -1, y: 30))
+print("gesture cancellation, debounce and multi-display clamping passed")
 // System Settings trackpad & scroll speed curve (iDroid #4665 adaptation).
 assert(abs(PadSpeedCurve.pointerMultiplier(for: nil) - 1.0) < 0.001)
 assert(abs(PadSpeedCurve.pointerMultiplier(for: .nan) - 1.0) < 0.001)
@@ -71,16 +210,13 @@ if case let (.move(fastPt), .move(normPt)) = (fastMove.first, normMove.first) {
 }
 var gsFast = PadGesture()
 _ = gsFast.frame(CGPoint(x: 0, y: 0), ids: 3, now: 11.0, scrollScale: 1.5)
-let fastScroll = gsFast.frame(CGPoint(x: 0, y: 12), ids: 3, now: 11.1, scrollScale: 1.5)
+let fastScroll = gsFast.frame(CGPoint(x: 0, y: 10), ids: 3, now: 11.1, scrollScale: 1.5)
 var gsNorm = PadGesture()
 _ = gsNorm.frame(CGPoint(x: 0, y: 0), ids: 3, now: 11.0, scrollScale: 1.0)
-let normScroll = gsNorm.frame(CGPoint(x: 0, y: 12), ids: 3, now: 11.1, scrollScale: 1.0)
-if case let (.scroll(fs), .scroll(ns)) = (fastScroll.first, normScroll.first) {
-    assert(abs(fs.y - ns.y * 1.5) < 0.01)
-} else {
-    assertionFailure("expected scroll events")
-}
+let normScroll = gsNorm.frame(CGPoint(x: 0, y: 10), ids: 3, now: 11.1, scrollScale: 1.0)
+assert(fastScroll == [.scroll(vertical: 24, horizontal: 0)])
+assert(normScroll == [.scroll(vertical: 16, horizontal: 0)])
 print("gestures and speed scaling passed")
 TESTS
-swiftc "$tmp/main.swift" -o "$tmp/test"
+swiftc -warnings-as-errors "$tmp/main.swift" -o "$tmp/test"
 "$tmp/test"
