@@ -126,6 +126,29 @@ def ubwc_safe_hidpi_backing(width: int, height: int) -> tuple[int, int]:
     return width, height
 
 
+def build_display_override_dict(board_cfg: dict, *, hidpi_portrait: bool) -> dict:
+    """Build macOS DisplayProductID override plist dict from boards/elden/board.toml."""
+    display = board_cfg["display"]
+    hidpi = display["hidpi"]
+    vendor, product = hidpi["vendor_id"], hidpi["product_id"]
+    if "logical_sizes" in hidpi:
+        sizes = [(h, w) for w, h in hidpi["logical_sizes"]] if hidpi_portrait else [tuple(s) for s in hidpi["logical_sizes"]]
+        low_res = [(h, w) for w, h in hidpi.get("low_res_sizes", [])] if hidpi_portrait else [tuple(s) for s in hidpi.get("low_res_sizes", [])]
+        modes = [struct.pack(">II", *ubwc_safe_hidpi_backing(2 * w, 2 * h)) for w, h in sizes]
+        modes += [struct.pack(">III", *ubwc_safe_hidpi_backing(w, h), 1) for w, h in low_res]
+    else:
+        width, height = display["panel"]["active"] if hidpi_portrait else (hidpi.get("native_active") or display["panel"]["active"])
+        modes = build_hidpi_scale_resolutions(width, height, hidpi["scales_percent"])
+    return {
+        "DisplayVendorID": vendor,
+        "DisplayProductID": product,
+        "DisplayProductName": board_cfg["adt"]["product"]["string"]["product-name"],
+        "IOGFlags": 4,
+        "display-refresh-rate-policy": b"\x00\x00\x00\x00\x00\x00\x00\x01",
+        "scale-resolutions": modes,
+    }
+
+
 def build_hidpi_scale_resolutions(width: int, height: int, scales_percent: list[int] | tuple[int, ...]) -> list[bytes]:
     modes: list[bytes] = []
     for pct in scales_percent:
@@ -1127,28 +1150,10 @@ def build_elden_recipe_files(
 
     # 5. Board HiDPI display override (boards/elden/board.toml, UBWC 5.0-safe per Pitfall #87)
     board_cfg = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
-    display = board_cfg["display"]
-    hidpi = display["hidpi"]
+    hidpi = board_cfg["display"]["hidpi"]
     vendor, product = hidpi["vendor_id"], hidpi["product_id"]
-    if "logical_sizes" in hidpi:
-        sizes = [(h, w) for w, h in hidpi["logical_sizes"]] if hidpi_portrait else [tuple(s) for s in hidpi["logical_sizes"]]
-        low_res = [(h, w) for w, h in hidpi.get("low_res_sizes", [])] if hidpi_portrait else [tuple(s) for s in hidpi.get("low_res_sizes", [])]
-        modes = [struct.pack(">II", *ubwc_safe_hidpi_backing(2 * w, 2 * h)) for w, h in sizes]
-        modes += [struct.pack(">III", *ubwc_safe_hidpi_backing(w, h), 1) for w, h in low_res]
-    else:
-        width, height = display["panel"]["active"] if hidpi_portrait else (hidpi.get("native_active") or display["panel"]["active"])
-        modes = build_hidpi_scale_resolutions(width, height, hidpi["scales_percent"])
     override_p = work / "display-override.plist"
-    override_p.write_bytes(
-        plistlib.dumps({
-            "DisplayVendorID": vendor,
-            "DisplayProductID": product,
-            "DisplayProductName": board_cfg["adt"]["product"]["string"]["product-name"],
-            "IOGFlags": 4,
-            "display-refresh-rate-policy": b"\x00\x00\x00\x00\x00\x00\x00\x01",
-            "scale-resolutions": modes,
-        })
-    )
+    override_p.write_bytes(plistlib.dumps(build_display_override_dict(board_cfg, hidpi_portrait=hidpi_portrait)))
     add(override_p, f"Library/Displays/Contents/Resources/Overrides/DisplayVendorID-{vendor:x}/DisplayProductID-{product:x}")
     stage_optional_initial_rotation(work, initial_rotation, add)
 

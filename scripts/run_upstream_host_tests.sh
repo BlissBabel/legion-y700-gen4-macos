@@ -260,10 +260,24 @@ if ".usage = usageOf(descriptor)" not in texture:
 hidpi = tomllib.loads(Path("boards/elden/board.toml").read_text())["display"]["hidpi"]
 logical = hidpi["logical_sizes"]
 low_res = hidpi.get("low_res_sizes", [])
-if not logical or any(w <= 0 or h <= 0 or (w & 1) or (h & 1) or 2 * w > 4096 or 2 * h > 4096 for w, h in logical):
-    sys.exit("Elden HiDPI logical_sizes must be non-empty, even, and <= 4096 backing (Pitfall #87)")
-if any(w <= 0 or h <= 0 or (w & 1) or (h & 1) or w > 4096 or h > 4096 for w, h in low_res):
-    sys.exit("Elden HiDPI low_res_sizes must be even and <= 4096 backing (Pitfall #87)")
+def _ubwc_ok(w, h):
+    au = lambda v, a: (v + a - 1) // a * a
+    flags = au(au(au(w, 16) // 16, 64) * au(au(h, 4) // 4, 16), 4096)
+    row = au(w * 4, 256)
+    tiles = au(row * au(h, 16), 4096)
+    return flags + tiles <= row * au(h, 64) + 65536
+if not logical or any(
+    w <= 0 or h <= 0 or (w & 1) or (h & 1) or 2 * w > 4096 or 2 * h > 4096
+    or not _ubwc_ok(2 * h, 2 * w) or not _ubwc_ok(2 * w, 2 * h)
+    for w, h in logical
+):
+    sys.exit("Elden HiDPI logical_sizes must be non-empty, even, <= 4096, and UBWC 5.0-safe in both orientations (Pitfall #87)")
+if any(
+    w <= 0 or h <= 0 or (w & 1) or (h & 1) or w > 4096 or h > 4096
+    or not _ubwc_ok(h, w) or not _ubwc_ok(w, h)
+    for w, h in low_res
+):
+    sys.exit("Elden HiDPI low_res_sizes must be even, <= 4096, and UBWC 5.0-safe in both orientations (Pitfall #87)")
 PYTM
 
 # Board headers generated directly from boards/elden/board.toml

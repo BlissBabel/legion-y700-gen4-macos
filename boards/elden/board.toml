@@ -74,7 +74,7 @@ logical_sizes = [
     [1904, 1192],
     [1800, 1128],
     [1744, 1092],
-    [1680, 1052],
+    [1674, 1048],
     [1520, 952],
     [1456, 912],
     [1360, 852],
@@ -85,7 +85,7 @@ logical_sizes = [
 ]
 # Clean standard 1x (non-HiDPI) modes for games, streaming, and remote desktop (all UBWC 5.0-safe).
 low_res_sizes = [
-    [2544, 1592],
+    [2530, 1584],
     [2280, 1428],
     [1920, 1200],
     [1680, 1050],
