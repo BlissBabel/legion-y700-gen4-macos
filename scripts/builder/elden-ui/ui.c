@@ -1305,7 +1305,7 @@ static void update_progress(const cJSON *m)
 
 static void stop_sharing(lv_event_t *e)
 {
-    lv_obj_set_hidden(lv_event_get_target(e), true);
+    lv_obj_set_hidden(lv_event_get_target_obj(e), true);
     send_action("diagnostic_stop", NULL, NULL, NULL, NULL);
 }
 

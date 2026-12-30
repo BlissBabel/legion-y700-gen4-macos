@@ -250,7 +250,7 @@ struct TestEldenToolbox {
     }
 
     @MainActor
-    static func testDeviceConnect() throws {
+    static func testDeviceConnect() async throws {
         let digestInput = Data("elden.0v0.live/hardware/sm8750/v1/".utf8) + Data([0x78,0x56,0x34,0x12])
         let hardware = try EldenHardware.format(Array(SHA256.hash(data: digestInput)))
         precondition(hardware == "sm8750-v1-24952f8f98f4a97b3b5f2a34859aaf4a0308d5b180b57f499181f5c486ca1544")
@@ -258,12 +258,45 @@ struct TestEldenToolbox {
 
         let drivers = TabletInspection.drivers("org.erhai.driver.Sm8750Gpu (1.2.3) org.apple.Foo (9)")
         precondition(drivers == ["Sm8750Gpu": "1.2.3"])
-        print("PASS: hardware digest and loaded driver versions")
+        precondition(TabletInspection.capacityGB(512_000_000_000) == 512)
+        precondition(TabletInspection.capacityGB(1_000_000_000_000) == 1024)
+        precondition(TabletInspection.capacityGB(0) == nil)
+
+        let original = LinkSecret(token: "fixture", region: "east-asia", sharing: true, bound: true)
+        var stored: LinkSecret? = original
+        let session = DeviceSession(load: { stored }, save: { stored = $0 })
+        do {
+            _ = try await session.confirm(original, transfer: true) {
+                precondition(stored?.sharing == false && stored?.pendingStop == true && stored?.region == "")
+                throw UpdateError("offline")
+            }
+            fatalError("confirmation should fail")
+        } catch {
+            precondition(error.localizedDescription == "offline" && stored?.pendingStop == true)
+        }
+        // A late disconnect must only change the binding. A later transfer must preserve the pending stop.
+        try session.update(original) { $0.bound = false }
+        precondition(stored?.sharing == false && stored?.bound == false && stored?.pendingStop == true)
+        let retry = try await session.confirm(original, transfer: true) {}
+        precondition(retry.bound && !retry.sharing && retry.pendingStop)
+        stored = original
+        let transferred = try await session.confirm(original, transfer: true) {}
+        precondition(transferred.bound && !transferred.sharing && !transferred.pendingStop)
+        stored = original
+        let paired = try await session.confirm(original, transfer: false) {
+            stored?.sharing = false
+            stored?.pendingStop = true
+        }
+        precondition(!paired.sharing && paired.pendingStop)
+        stored = LinkSecret(token: "replacement")
+        precondition((try? session.update(original) { $0.sharing = true }) == nil)
+        precondition(stored == LinkSecret(token: "replacement"))
+        print("PASS: hardware digest, capacity, drivers, pairing and transfer consent")
     }
 
     @MainActor
     static func main() async throws {
-        try testDeviceConnect()
+        try await testDeviceConnect()
         try await testDownloads()
         try await testComponentUpdates()
         try testAlignment()

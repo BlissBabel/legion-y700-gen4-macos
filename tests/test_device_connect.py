@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Offline device tests. Never inspect a host disk or contact a server."""
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -42,12 +43,95 @@ class DeviceConnect(unittest.TestCase):
             server.handle({"action": "diagnostic_stop"})
             self.assertFalse(server.consent)
 
+    def test_only_confirm_prompts_and_background_refresh_cannot_replace_it(self):
+        messages = []
+        server = EldenSetupServer(lambda line: messages.append(json.loads(line)), async_net=False,
+                                  clock_sync_fn=lambda force: None, power_sysfs=None)
+        server.mark = lambda: None
+        server.ask_diagnostics = True
+        server.wifi_ip = "192.0.2.1"
+        server.device = {"installed": {"layout": "android-macos"}, "battery": 75}
+        server.send(server._welcome_msg())
+        with patch.object(server, "_refresh_net_status_quick"), patch.object(server, "_erhai_net", return_value=""), \
+             patch("elden_setup_server.time.sleep"), patch.dict(os.environ):
+            server._prewarm_wifi()
+            self.assertEqual(messages[-1]["screen"], "welcome")
+            server.handle({"action": "open_wifi"})
+            server.handle({"action": "wifi_connect", "ssid": "test"})
+            self.assertEqual(messages[-1]["screen"], "wifi")
+            self.assertIsNone(server.after_consent)
+            server.handle({"action": "back"})
+            server.handle({"action": "mode", "value": "update"})
+            self.assertEqual(messages[-1]["screen"], "diagnostics")
+            server._await_power_ready()
+            server._prewarm_wifi()
+            server._after_wifi({"screen": "welcome"})
+            server.send(server._wifi_msg(error="timeout"))
+            server.handle({"action": "open_wifi"})
+            self.assertEqual(messages[-1]["screen"], "diagnostics")
+            server.handle({"action": "diagnostic_skip"})
+            self.assertEqual(messages[-1]["screen"], "confirm")
+            self.assertFalse(server.consent)
+
+    def test_power_actions_during_consent(self):
+        for action in ("reboot", "poweroff"):
+            calls = []
+            server = EldenSetupServer(lambda line: None, reboot_fn=calls.append)
+            server.mark = lambda: None
+            server.ask_diagnostics = True
+            server._after_wifi({"screen": "confirm"})
+            server.handle({"action": "confirm"})
+            self.assertIsNone(server.worker)
+            server.handle({"action": action})
+            self.assertEqual(calls, [action])
+            self.assertFalse(server.consent)
+
+    def test_cancel_pending_upload_and_isolate_later_attempt(self):
+        queued = []
+        server = EldenSetupServer(lambda line: None)
+        server.mark = lambda: None
+        with patch.object(diagnostics, "snapshot", return_value={"partitions": []}), \
+             patch.object(diagnostics.http.client, "HTTPSConnection") as https, \
+             patch.object(diagnostics.threading.Thread, "start", lambda thread: queued.append(thread.run)), \
+             patch.object(diagnostics.threading.Thread, "join"), \
+             patch.dict(os.environ, {"https_proxy": "http://proxy.example:8080"}):
+            def finish():
+                server.consent = True
+                server.report = diagnostics.Report("synthetic", "install", "macos", 0, 0)
+                queued.pop(0)()  # Initial probe
+                server._finish_report("completed")
+                self.assertIsNone(server.report)
+                return server.pending_report, queued.pop(0)
+
+            first, send_first = finish()
+            server.handle({"action": "diagnostic_stop"})
+            self.assertTrue(first.cancel.is_set())
+            second, send_second = finish()
+            send_first()
+            https.assert_not_called()
+            self.assertIs(server.pending_report, second)
+            self.assertFalse(second.cancel.is_set())
+            https.return_value.connect.side_effect = lambda: server.handle({"action": "diagnostic_stop"})
+            send_second()
+            https.assert_called_once_with("proxy.example", 8080, timeout=5)
+            https.return_value.set_tunnel.assert_called_once_with("elden.0v0.live", 443)
+            https.return_value.request.assert_not_called()
+            self.assertIsNone(server.pending_report)
+
+            https.return_value.connect.side_effect = None
+            _, send_third = finish()
+            send_third()
+            https.return_value.request.assert_called_once()
+            self.assertNotIn(b"proxy.example", https.return_value.request.call_args.args[2])
+            self.assertIsNone(server.pending_report)
+
     def test_redaction_and_cancellation(self):
         with patch.object(diagnostics, "snapshot", return_value={"partitions": []}), \
              patch.object(diagnostics.http.client, "HTTPSConnection") as https, \
              patch.object(diagnostics.threading.Thread, "start", lambda thread: thread.run()), \
              patch.object(diagnostics.threading.Thread, "join"), \
-             patch.object(diagnostics.threading.Thread, "is_alive", return_value=False):
+             patch.object(diagnostics.threading.Thread, "is_alive", return_value=False), \
+             patch.dict(os.environ, {"https_proxy": ""}):
             report = diagnostics.Report("synthetic", "install", "macos", 0, 0)
             report.mark("check")
             report.mark("download")

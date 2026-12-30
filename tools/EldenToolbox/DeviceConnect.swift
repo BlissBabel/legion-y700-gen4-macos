@@ -4,6 +4,12 @@ import Security
 import SwiftUI
 
 enum TabletInspection {
+    static func capacityGB(_ bytes: Int) -> Int? {
+        let gb = Double(bytes) / 1_000_000_000
+        let tiers = [256, 512, 1024]
+        return tiers.first { abs(gb - Double($0)) < Double($0) * 0.15 }
+    }
+
     static func drivers(_ text: String) -> [String: String] {
         var result = [String: String]()
         for m in text.matches(of: #/org\.erhai\.driver\.([A-Za-z0-9]{1,40})\s+\(([0-9]+(?:\.[0-9]+){0,5})\)/#) {
@@ -13,7 +19,7 @@ enum TabletInspection {
     }
 }
 
-private struct LinkSecret: Codable {
+struct LinkSecret: Codable, Equatable {
     let token: String
     var region = ""
     var sharing = false
@@ -34,22 +40,40 @@ private struct LinkSecret: Codable {
             kSecAttrAccount as String: "device-v1",
         ]
     }
-    static func load() -> Self? {
+    static func load() throws -> Self? {
         var q = query
         q[kSecReturnData as String] = true
         var result: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess, let data = result as? Data else {
-            return nil
-        }
-        return try? JSONDecoder().decode(Self.self, from: data)
+        let status = SecItemCopyMatching(q as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data,
+            let value = try? JSONDecoder().decode(Self.self, from: data)
+        else { throw UpdateError("无法读取设备授权，请检查钥匙串访问权限。") }
+        return value
     }
-    static func remove() { SecItemDelete(query as CFDictionary) }
+    @MainActor static func remove(ifMatching token: String) {
+        if (try? load())?.token == token { SecItemDelete(query as CFDictionary) }
+    }
     func save() throws {
-        var q = Self.query
-        q[kSecValueData as String] = try JSONEncoder().encode(self)
-        q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        Self.remove()
-        guard SecItemAdd(q as CFDictionary, nil) == errSecSuccess else { throw UpdateError("无法保存授权，请检查钥匙串。") }
+        let data = try JSONEncoder().encode(self)
+        let changes = [kSecValueData as String: data]
+        var status = SecItemUpdate(Self.query as CFDictionary, changes as CFDictionary)
+        if status == errSecItemNotFound {
+            var q = Self.query
+            q[kSecValueData as String] = data
+            q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            status = SecItemAdd(q as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw UpdateError("无法保存授权，请检查钥匙串。") }
+    }
+
+    // Only a successful transfer can retire the removal it initiated.
+    mutating func prepareTransfer() -> Bool {
+        let created = sharing && !pendingStop
+        pendingStop = pendingStop || sharing
+        sharing = false
+        region = ""
+        return created
     }
 }
 
@@ -91,7 +115,8 @@ private enum Connection {
         guard let http = response as? HTTPURLResponse, data.count < 8192,
             let reply = try? JSONDecoder().decode(Response.self, from: data)
         else { throw UpdateError("官网暂不可用。") }
-        if http.statusCode == 401, token != nil { LinkSecret.remove() }
+        // A rejected pairing challenge also returns 401. Keep the credential for a pending stop.
+        if http.statusCode == 401, route != "confirm", let token { await LinkSecret.remove(ifMatching: token) }
         guard http.statusCode == 200 else { throw UpdateError(reply.error ?? "连接失败，请稍后再试。") }
         return reply
     }
@@ -116,12 +141,16 @@ private enum Connection {
         }
         return try EldenHardware.format(hash)
     }
-    @MainActor static func report(_ snap: ToolboxSnapshot, _ link: LinkSecret) async throws -> [String: Any] {
+    @MainActor static func desktop(_ snap: ToolboxSnapshot) throws -> (tag: String, kernel: String?) {
         guard let installed = manifest(), snap.system.espLeaseReady,
             !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").isEmpty
         else {
             throw UpdateError("未核实 Elden 系统、ESP 服务或桌面状态，本次不同步。")
         }
+        return installed
+    }
+    @MainActor static func report(_ snap: ToolboxSnapshot, _ link: LinkSecret) async throws -> [String: Any] {
+        let installed = try desktop(snap)
         let os = ProcessInfo.processInfo.operatingSystemVersion
         var revisions: [String: String] = [:]
         revisions["kernel"] = installed.kernel
@@ -145,10 +174,8 @@ private enum Connection {
                 fields["receiptVersion"] = target
             }
         }
-        if let bytes = receipt?["capacity"] as? Int {
-            fields["capacity"] =
-                [256, 512, 1024].first { abs(Double(bytes) / 1e9 - Double($0)) < Double($0) * 0.15 } as Any?
-                ?? NSNull()
+        if let bytes = receipt?["capacity"] as? Int, let tier = TabletInspection.capacityGB(bytes) {
+            fields["capacity"] = tier
         }
         let (status, loaded) = await Task.detached {
             ToolboxScanner.runCapture("/usr/sbin/kextstat", ["-l"])
@@ -167,71 +194,97 @@ private enum Connection {
 
 struct DeviceConnect: View {
     let snap: ToolboxSnapshot
-    @State private var link: LinkSecret?
-    @State private var code = ""
-    @State private var cancelled = false
-    @State private var status = ""
-    @State private var region = ""
-    @State private var busy = false
+    @ObservedObject private var session = DeviceSession.shared
     private let areas = [
         ("east-asia", "东亚"), ("south-asia", "南亚"), ("se-asia", "东南亚"), ("west-asia", "西亚与中亚"),
         ("north-asia", "北亚"), ("europe", "欧洲"), ("africa", "非洲"), ("north-america", "北美洲"),
         ("south-america", "南美洲"), ("oceania", "大洋洲"),
     ]
     var body: some View {
+        let link = session.link
+        let busy = session.busy
         Form {
             Section("设备数据") {
                 Text("Y700 四代 · " + (Connection.manifest()?.tag ?? "尚未核实系统版本"))
                 Text("自愿分享站点专用硬件摘要、容量、系统和驱动包版本、组件修订及安装或升级事件（含目标版本）。匿名汇总长期保留，可与已同意上传的本次安装诊断关联。原始硬件 ID 不离开设备。")
                     .foregroundStyle(.secondary)
                 if link?.sharing == true {
-                    Text("已参与统计 · " + (areas.first { $0.0 == region }?.1 ?? "未提供大区"))
-                    Button("停止分享") { run { try await share(false) } }.disabled(busy)
+                    Text("已参与统计 · " + (areas.first { $0.0 == session.region }?.1 ?? "未提供大区"))
+                    Button("停止分享") { session.run { try await session.share(false, snap) } }.disabled(busy)
                 } else {
-                    Picker("大区（选填）", selection: $region) {
+                    Picker("大区（选填）", selection: $session.region) {
                         Text("不提供").tag("")
                         ForEach(areas, id: \.0) { Text($0.1).tag($0.0) }
                     }.disabled(busy)
                     if link?.pendingStop == true {
-                        Button("重试移除统计记录") { run { try await share(false) } }.disabled(busy)
+                        Button("重试移除统计记录") { session.run { try await session.share(false, snap) } }.disabled(busy)
                     }
-                    Button("同意参与统计（无需登录）") { run { try await share(true) } }.disabled(busy)
+                    Button("同意参与统计（无需登录）") { session.run { try await session.share(true, snap) } }.disabled(busy)
                 }
             }
             Section("我的设备") {
                 Text("绑定后另向个人账户同步设备与版本信息。打开此页时同步，授权有效期 90 天。")
-                if var current = link, current.bound {
+                if let current = link, current.bound {
                     Button("解除账户绑定") {
-                        run {
+                        session.run {
                             _ = try await Connection.send("disconnect", [:], token: current.token)
-                            current.bound = false
-                            try save(current)
-                            status = "已解绑，统计偏好未更改。"
+                            try session.update(current) { $0.bound = false }
+                            session.status = "已解绑，统计偏好未更改。"
                         }
                     }.disabled(busy)
                 }
-                Button(link?.bound == true ? "切换账户" : "连接 Elden 账户") { run { try await pair() } }.disabled(busy)
+                Button(link?.bound == true ? "切换账户" : "连接 Elden 账户") { session.run { try await session.pair(snap) } }.disabled(busy)
                 if let link, link.bound || link.sharing {
-                    Button("立即同步") { run { try await sync(link) } }.disabled(busy)
+                    Button("立即同步") { session.run { try await session.sync(link, snap) } }.disabled(busy)
                 }
-                if !code.isEmpty {
-                    Text(code).font(.title.monospaced()).textSelection(.enabled)
+                if !session.code.isEmpty {
+                    Text(session.code).font(.title.monospaced()).textSelection(.enabled)
                     Link("在官网输入配对码", destination: URL(string: "https://elden.0v0.live/account/hardware")!)
                     Button("取消配对") {
-                        cancelled = true
-                        code = ""
+                        session.cancelled = true
+                        session.code = ""
                     }
                 }
-                if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
+                if !session.status.isEmpty { Text(session.status).foregroundStyle(.secondary) }
             }
         }.formStyle(.grouped).navigationTitle("我的设备")
-            .task {
-                link = LinkSecret.load()
-                region = link?.region ?? ""
-                if let link, !busy, link.bound || link.sharing { run { try await sync(link) } }
-            }
+            .task { session.open(snap) }
     }
-    @MainActor private func run(_ task: @escaping @MainActor () async throws -> Void) {
+}
+
+// Navigation can recreate the view while a request is still in flight.
+@MainActor
+final class DeviceSession: ObservableObject {
+    static let shared = DeviceSession(load: LinkSecret.load, save: { try $0.save() })
+    private let load: () throws -> LinkSecret?
+    private let save: (LinkSecret) throws -> Void
+
+    init(load: @escaping () throws -> LinkSecret?, save: @escaping (LinkSecret) throws -> Void) {
+        self.load = load
+        self.save = save
+    }
+
+    @Published private(set) var link: LinkSecret?
+    @Published var code = ""
+    @Published var status = ""
+    @Published var region = ""
+    @Published private(set) var busy = false
+    var cancelled = false
+
+    func open(_ snap: ToolboxSnapshot) {
+        guard !busy else { return }
+        do {
+            link = try load()
+            region = link?.region ?? ""
+            if let link, link.bound || link.sharing { run { try await self.sync(link, snap) } }
+        } catch {
+            link = nil
+            status = error.localizedDescription
+        }
+    }
+
+    func run(_ task: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
         busy = true
         Task {
             defer {
@@ -239,55 +292,94 @@ struct DeviceConnect: View {
                 code = ""
             }
             do { try await task() } catch {
-                link = LinkSecret.load()
+                link = try? load()
+                region = link?.region ?? ""
                 status = error.localizedDescription
             }
         }
     }
-    @MainActor private func save(_ value: LinkSecret) throws {
-        try value.save()
-        link = value
-        region = value.region
-    }
-    @MainActor private func credential() async throws -> LinkSecret {
-        let value = try link ?? LinkSecret.make()
-        let facts = try await Connection.report(snap, value)
-        try value.save()
-        link = value
-        _ = try await Connection.send("enroll", ["hardware": facts["hardware"]!], token: value.token)
+
+    private func current(_ expected: LinkSecret) throws -> LinkSecret {
+        guard let value = try load(), value.token == expected.token else {
+            throw UpdateError("设备凭证已更改，请重新打开此页。")
+        }
         return value
     }
-    @MainActor private func share(_ enabled: Bool) async throws {
+
+    @discardableResult
+    func update(_ expected: LinkSecret, _ change: (inout LinkSecret) -> Void) throws -> LinkSecret {
+        let latest = try current(expected)
+        var value = latest
+        change(&value)
+        if value != latest { try save(value) }
+        link = value
+        region = value.region
+        return value
+    }
+
+    private func credential(_ snap: ToolboxSnapshot) async throws -> LinkSecret {
+        _ = try Connection.desktop(snap)
+        let hardware = try Connection.hardware()
+        let value: LinkSecret
+        if let stored = try load() {
+            value = stored
+        } else {
+            value = try LinkSecret.make()
+            try save(value)
+        }
+        link = value
+        _ = try await Connection.send("enroll", ["hardware": hardware], token: value.token)
+        return value
+    }
+
+    func share(_ enabled: Bool, _ snap: ToolboxSnapshot) async throws {
         if enabled {
-            var value = try await credential()
+            let value = try await credential(snap)
             _ = try await Connection.send("start", [:], token: value.token)
-            value.sharing = true
-            value.pendingStop = false
-            value.region = region
-            try save(value)
-            try await sync(value)
-        } else if var value = link {
-            value.sharing = false
-            value.pendingStop = true
-            value.region = ""
-            try save(value)
+            let saved = try update(value) {
+                $0.sharing = true
+                $0.pendingStop = false
+                $0.region = region
+            }
+            try await sync(saved, snap)
+        } else if let value = link {
+            try update(value) {
+                $0.sharing = false
+                $0.pendingStop = true
+                $0.region = ""
+            }
             _ = try await Connection.send("stop", [:], token: value.token)
-            value.pendingStop = false
-            try save(value)
+            try update(value) { $0.pendingStop = false }
             status = "已停止分享。"
         }
     }
-    @MainActor private func sync(_ value: LinkSecret) async throws {
-        let result = try await Connection.send("sync", Connection.report(snap, value), token: value.token)
+
+    func sync(_ value: LinkSecret, _ snap: ToolboxSnapshot) async throws {
+        let fields = try await Connection.report(snap, value)
+        guard try current(value) == value else { throw UpdateError("设备授权已更改，请重新同步。") }
+        let result = try await Connection.send("sync", fields, token: value.token)
         guard result.ok == true else { throw UpdateError("同步未完成。") }
-        var saved = value
-        saved.bound = result.bound == true
-        if saved.bound != value.bound { try save(saved) }
+        let saved = try update(value) {
+            if $0.bound == value.bound { $0.bound = result.bound == true }
+        }
         status = value.bound && !saved.bound ? "账户授权已过期或已撤销。" : "已同步。"
     }
-    @MainActor private func pair() async throws {
+
+    func confirm(_ value: LinkSecret, transfer: Bool, send: () async throws -> Void) async throws -> LinkSecret {
+        var createdStop = false
+        if transfer {
+            try update(value) { createdStop = $0.prepareTransfer() }
+        }
+        try await send()
+        return try update(value) {
+            $0.bound = true
+            if createdStop { $0.pendingStop = false }
+        }
+    }
+
+    func pair(_ snap: ToolboxSnapshot) async throws {
         cancelled = false
-        var value = try await credential()
+        let value = try await credential(snap)
         let request = try await Connection.send("pair", [:], token: value.token)
         guard let pin = request.code, let handle = request.handle else { throw UpdateError("无法获取配对码。") }
         code = pin
@@ -315,16 +407,12 @@ struct DeviceConnect: View {
                 status = "已取消。"
                 return
             }
-            if transfer {
-                value.sharing = false
-                value.region = ""
-                try save(value)
+            let saved = try await confirm(value, transfer: transfer) {
+                let reply = try await Connection.send("confirm", ["handle": handle, "challenge": challenge], token: value.token)
+                guard reply.ok == true else { throw UpdateError("配对尚未确认，请重试。") }
             }
-            _ = try await Connection.send("confirm", ["handle": handle, "challenge": challenge], token: value.token)
-            value.bound = true
-            try save(value)
             code = ""
-            try await sync(value)
+            try await sync(saved, snap)
             return
         }
         throw UpdateError("配对已过期，请重试。")

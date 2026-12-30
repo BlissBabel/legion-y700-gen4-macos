@@ -3,9 +3,11 @@
 import hashlib
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import threading
+from urllib.parse import urlsplit
 import uuid
 import time
 
@@ -100,6 +102,7 @@ def versions(release):
 class Report:
     def __init__(self, session, mode, layout, android, linux, installer=None, target=None):
         self.cancel = threading.Event()
+        self.proxy = os.environ.get("https_proxy")
         self.fields = dict(model="TB322FC", consent=True, session=session, event=str(uuid.uuid4()),
                            mode=mode, layout=layout, android=android, linux=linux)
         self.fields.update(installer=installer, target=target)
@@ -126,8 +129,10 @@ class Report:
         self.steps.append(stage)
         self.offsets.append(int((time.monotonic() - self.started) * 1000))
 
-    def finish(self, result, exc=None):
+    def finish(self, result, exc=None, *, settled=None):
         if self.cancel.is_set():
+            if settled:
+                settled()
             return
         error = None
         if exc is not None:
@@ -155,10 +160,20 @@ class Report:
                 data = json.dumps(dict(self.fields, steps=self.steps, result=result, error=error, code=code,
                                        timeline=timeline, initial="before" if self.before else "during",
                                        after=after), separators=(",", ":")).encode()
-                if len(data) > 16384:
+                if self.cancel.is_set() or len(data) > 16384:
                     return
-                conn = http.client.HTTPSConnection("elden.0v0.live", timeout=5)
+                host = "elden.0v0.live"
+                if self.proxy:
+                    proxy = urlsplit(self.proxy)
+                    if proxy.scheme != "http" or not proxy.hostname or not proxy.port or proxy.username is not None:
+                        return
+                    conn = http.client.HTTPSConnection(proxy.hostname, proxy.port, timeout=5)
+                    conn.set_tunnel(host, 443)
+                else:
+                    conn = http.client.HTTPSConnection(host, timeout=5)
                 try:
+                    if self.cancel.is_set():
+                        return
                     conn.connect()
                     if not self.cancel.is_set():
                         conn.request("POST", "/api/v1/toolbox/diagnostics", data, {"Content-Type": "application/json"})
@@ -167,4 +182,7 @@ class Report:
                     conn.close()
             except Exception:
                 pass  # Never retry, print, or block installation.
+            finally:
+                if settled:
+                    settled()
         threading.Thread(target=send, daemon=True).start()

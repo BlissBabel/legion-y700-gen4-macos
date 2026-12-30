@@ -266,14 +266,14 @@ index 3483082..f109b0a 100644
  Sm8750SocInfoStatus Sm8750SocInfoRead(const Sm8750SocInfoIo *smem, Sm8750SocInfo *info);
 
 diff --git a/drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp b/drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp
-index 71e22dc..5666a4d 100644
+index 71e22dc..9f00bc2 100644
 --- a/drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp
 +++ b/drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp
 @@ -12,6 +12,9 @@
  //    read first (the same two SMEM ranges S0 reads) and taken when it is one of the DT's SoCs, so S0's identity check stays a check;
  //  - started from the native kext's thread (Sm8750Gpu.cpp), not from Stage7Probe; pagani-gpu-async has no meaning here.
  #include <IOKit/IOLib.h>
-+#include <libkern/crypto/sha2.h>
++#include "NativeAdrenoSha256.h"
 +#include <sys/sysctl.h>
 +SYSCTL_DECL(_machdep);
  #include <IOKit/IODeviceMemory.h>
@@ -284,7 +284,7 @@ index 71e22dc..5666a4d 100644
  }
 
 +// Site-scoped pseudonym, not an authentication credential. No raw serial in IORegistry or logs.
-+static unsigned char eldenDevice[SHA256_DIGEST_LENGTH];
++static unsigned char eldenDevice[32];
 +static int readEldenDevice(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 +{
 +  return SYSCTL_OUT(req, eldenDevice, sizeof eldenDevice);
@@ -294,14 +294,14 @@ index 71e22dc..5666a4d 100644
 +{
 +  uint32_t serial = 0;
 +  if (!EldenSocSerial(&io, &info, &serial)) return;
++  static bool claimed = false;
++  if (__atomic_exchange_n(&claimed, true, __ATOMIC_ACQ_REL)) return;
 +  static const char domain[] = "elden.0v0.live/hardware/sm8750/v1/";
-+  SHA256_CTX ctx;
-+  SHA256_Init(&ctx);
-+  SHA256_Update(&ctx, domain, sizeof domain - 1);
-+  const unsigned char le[4] = { (unsigned char)serial, (unsigned char)(serial >> 8),
-+                                (unsigned char)(serial >> 16), (unsigned char)(serial >> 24) };
-+  SHA256_Update(&ctx, le, sizeof le);
-+  SHA256_Final(eldenDevice, &ctx);
++  constexpr size_t prefix = sizeof domain - 1;
++  uint8_t input[prefix + 4];
++  memcpy(input, domain, prefix);
++  for (unsigned i = 0; i < 4; ++i) input[prefix + i] = uint8_t(serial >> (8 * i));
++  NativeAdrenoSha256::hash(input, sizeof input, eldenDevice);
 +  static struct sysctl_oid oid;
 +  oid.oid_parent=&sysctl__machdep_children; oid.oid_number=OID_AUTO;
 +  oid.oid_kind=int(CTLTYPE_OPAQUE|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
