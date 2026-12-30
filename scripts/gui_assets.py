@@ -1565,6 +1565,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             <details class="card">
               <summary>导入官网安装方案</summary>
               <p>仅导入空间预览。请先选择本机原厂备份，向导会重新检查布局。</p>
+              <button type="button" id="export-storage">复制本机布局到规划器</button>
+              <textarea hidden readonly id="storage-json" aria-label="仅含容量的布局摘要"></textarea>
               <input type="file" id="website-plan" accept=".json,application/json">
               <p id="website-result" role="status"></p>
             </details>
@@ -2938,6 +2940,26 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       }}
     }});
 
+    $('export-storage').addEventListener('click', async () => {{
+      const output = $('storage-json'), status = $('website-result');
+      output.hidden = true;
+      output.value = '';
+      try {{
+        const {{gpt}} = await apiPost('/api/inspect', {{
+          gpt_main0:$('inp-gpt0').value.trim(), gpt_backup0:$('inp-gpt0-bak').value.trim()
+        }});
+        if (!gpt?.ok || !gpt.backup_checked || !gpt.storage) throw Error();
+        output.value = JSON.stringify(gpt.storage);
+        try {{
+          await navigator.clipboard.writeText(output.value);
+          status.textContent = '已复制容量摘要。请在官网规划器的空间步骤粘贴。';
+        }} catch {{
+          output.hidden = false;
+          output.select();
+          status.textContent = '请复制上方容量摘要，在官网规划器的空间步骤粘贴。';
+        }}
+      }} catch {{ status.textContent = '请先选取并核对本机主、备分区表。'; }}
+    }});
     $('website-plan').addEventListener('change', async (event) => {{
       const file = event.target.files[0];
       event.target.value = '';
@@ -2971,6 +2993,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           gpt_main0:$('inp-gpt0').value.trim(), gpt_backup0:$('inp-gpt0-bak').value.trim()
         }});
         if (!gpt?.ok || !gpt.backup_checked || gpt.sku_gb !== p.size || gpt.already_carved ||
+            !gpt.storage || gpt.storage.pool / 1073741824 < p.android + p.linux + 64 ||
             gpt.shared || gpt.legacy_shared_data || gpt.unknown_partitions?.length ||
             gpt.existing_systems?.join(',') !== 'android') {{
           result.textContent += '备份未通过检查，或已有其他布局。未更改选项。'; return;

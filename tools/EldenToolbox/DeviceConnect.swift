@@ -34,6 +34,48 @@ struct InstallIntent: Decodable {
     }
 }
 
+enum TabletInspection {
+    static func drivers(_ text: String) -> [String: String] {
+        var result = [String: String]()
+        for m in text.matches(of: #/org\.erhai\.driver\.([A-Za-z0-9]{1,40})\s+\(([0-9]+(?:\.[0-9]+){0,5})\)/#) {
+            if result.count < 48 && m.2.count <= 32 { result[String(m.1)] = String(m.2) }
+        }
+        return result
+    }
+
+    static func compare(_ p: InstallIntent, release: String?, plist: Data) -> String {
+        guard release == p.release, release != nil else { return "系统发行版本不同或未知，不能套用这份方案。" }
+        guard let info = try? PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any],
+            let disks = info["AllDisksAndPartitions"] as? [[String: Any]]
+        else { return "无法读取真实分区，请返回电脑向导核对备份。" }
+        let candidates = disks.filter { disk in
+            guard let parts = disk["Partitions"] as? [[String: Any]] else { return false }
+            let names = parts.compactMap { ($0["VolumeName"] as? String)?.lowercased() }
+            return names.contains("userdata") && names.contains("macos")
+        }
+        guard candidates.count == 1, let disk = candidates.first, let bytes = disk["Size"] as? Int,
+            let parts = disk["Partitions"] as? [[String: Any]]
+        else { return "未识别唯一的平板系统盘。请在电脑向导核对主备分区表。" }
+        guard abs(Double(bytes) / 1e9 - Double(p.size)) < Double(p.size) * 0.15 else { return "实机容量与方案不同，请重新规划。" }
+        var sizes = [String: Int]()
+        for part in parts {
+            guard let label = (part["VolumeName"] as? String)?.lowercased(), let size = part["Size"] as? Int else {
+                continue
+            }
+            if sizes[label] != nil { return "分区名称重复，请手动核对。" }
+            sizes[label] = size
+        }
+        let gib = 1 << 30
+        guard let mac = sizes["macos"], mac >= 64 * gib, let android = sizes["userdata"],
+            p.mode == 1 ? android <= gib : android == p.android * gib,
+            (sizes["linux_rootfs"] ?? 0) == p.linux * gib, sizes["shared_data"] == nil
+        else {
+            return "当前布局与目标不同。请先核实备份，再到电脑向导重新确认。"
+        }
+        return "系统版本、容量及目标分区已核对。原厂备份和固件仍须在电脑向导中核实。"
+    }
+}
+
 private struct LinkSecret: Codable {
     let token: String
     var region = ""
@@ -137,7 +179,7 @@ private enum Connection {
         }
         return try EldenHardware.format(hash)
     }
-    @MainActor static func report(_ snap: ToolboxSnapshot, _ link: LinkSecret) throws -> [String: Any] {
+    @MainActor static func report(_ snap: ToolboxSnapshot, _ link: LinkSecret) async throws -> [String: Any] {
         guard let installed = manifest(), snap.system.espLeaseReady,
             !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").isEmpty
         else {
@@ -155,7 +197,8 @@ private enum Connection {
         }
         var fields: [String: Any] = ["installation": NSNull(), "mode": NSNull(), "capacity": NSNull()]
         if let id = receipt?["session"] as? String, UUID(uuidString: id) != nil,
-            let mode = receipt?["mode"] as? String, ["install", "update", "reinstall-macos"].contains(mode)
+            let mode = receipt?["mode"] as? String,
+            ["install", "update", "reinstall-macos", "deep-clean-install"].contains(mode)
         {
             fields["installation"] = id.lowercased()
             fields["mode"] = mode
@@ -165,6 +208,10 @@ private enum Connection {
                 [256, 512, 1024].first { abs(Double(bytes) / 1e9 - Double($0)) < Double($0) * 0.15 } as Any?
                 ?? NSNull()
         }
+        let (status, loaded) = await Task.detached {
+            ToolboxScanner.runCapture("/usr/sbin/kextstat", ["-l"])
+        }.value
+        if status == 0 { fields["drivers"] = TabletInspection.drivers(loaded) }
         fields.merge([
             "hardware": try hardware(), "model": "TB322FC", "version": installed.tag, "desktop": true,
             "macos": "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
@@ -184,6 +231,7 @@ struct DeviceConnect: View {
     @State private var status = ""
     @State private var region = ""
     @State private var busy = false
+    @State private var inspection = ""
     @State private var intent: InstallIntent?
     private let areas = [
         ("east-asia", "东亚"), ("south-asia", "南亚"), ("se-asia", "东南亚"), ("west-asia", "西亚与中亚"),
@@ -255,7 +303,16 @@ struct DeviceConnect: View {
                     Text("\(p.model) · \(p.size) GB · \(p.mode) 个系统 · \(p.release)")
                     Text("Android \(p.android) GiB · Linux \(p.linux) GiB · 剩余计划用于 macOS")
                     Text(p.keepData ? "要求保留个人数据，须另行核实备份与分区。" : "操作前请检查本机备份。")
-                    Text(Connection.manifest()?.tag == p.release ? "系统版本一致。请在「组件与自启」核对组件。" : "系统版本不符或未识别，请先核对设备。")
+                    Text(inspection)
+                        .task(id: "\(p.release)-\(p.size)-\(p.mode)-\(p.android)-\(p.linux)") {
+                            inspection = "正在只读核对系统盘…"
+                            let (status, text) = await Task.detached {
+                                ToolboxScanner.runCapture("/usr/sbin/diskutil", ["list", "-plist", "physical"])
+                            }.value
+                            guard !Task.isCancelled else { return }
+                            inspection = TabletInspection.compare(
+                                p, release: Connection.manifest()?.tag, plist: status == 0 ? Data(text.utf8) : Data())
+                        }
                     Text("仅对照计划，不执行分区或刷写。").foregroundStyle(.secondary)
                 }
             }
@@ -286,7 +343,7 @@ struct DeviceConnect: View {
     }
     @MainActor private func credential() async throws -> LinkSecret {
         let value = try link ?? LinkSecret.make()
-        let facts = try Connection.report(snap, value)
+        let facts = try await Connection.report(snap, value)
         try value.save()
         link = value
         _ = try await Connection.send("enroll", ["hardware": facts["hardware"]!], token: value.token)
