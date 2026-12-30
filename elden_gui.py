@@ -1053,12 +1053,10 @@ class WizardController:
 
         if not dry_run and (not unlocked or use_9008_unlocked):
             backup.check_install_backups(slot, gpt4)
-        seed_inactive = (
-            not dry_run and fh is not None
-            and backup.inactive_slot_is_blank(stock_boot, gpt4, slot)
-        )
-        if seed_inactive:
-            job.log("已核实备用槽位为空，将同时把原厂安卓内核写入备用槽位。")
+        if not dry_run and stock_boot is not None and stock_boot.is_file():
+            boot_kind = backup.classify_boot_image_content(stock_boot)["kind"]
+            if boot_kind in ("stock_android", "multiboot_with_android"):
+                job.log(f"将把已核验的当前 {slot.upper()} 槽安卓内核压缩随身打包进活动槽安装器镜像（不写入备用槽）。")
 
         job.set_progress(20, "步骤 1/4：获取并校验平板 3K 触控安装器镜像…")
         installer_img = releases.ensure_on_device_installer_image(self.state, dry_run=dry_run)
@@ -1137,26 +1135,6 @@ class WizardController:
                     f"[警告] 未在备份目录找到原厂 stock_abl_{slot}.elf，如需通过 restore_stock_lun4.xml 回滚请确保另行留存原厂 abl。"
                 )
             xml_name = manifest["qdl_xml"]["flash_xml"]
-            # If inactive slot was blank, also seed stock Android kernel into inactive slot before abl_{slot}
-            if seed_inactive:
-                other_slot = "b" if slot == "a" else "a"
-                from elden_gpt_carve import resolve_lun4_boot_geometry
-                other = resolve_lun4_boot_geometry(slot=other_slot, gpt4_path=gpt4)
-                other_start = other["start_sector"]
-                if other["num_sectors"] == 24576:
-                    seed_fn = f"stock_boot_{other_slot}_seed.img"
-                    shutil.copyfile(stock_boot, prep_dir / seed_fn)
-                    xml_p = prep_dir / xml_name
-                    seed_line = (
-                        f'  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" '
-                        f'filename="{seed_fn}" label="boot_{other_slot}" num_partition_sectors="24576" '
-                        f'physical_partition_number="4" sparse="false" start_sector="{other_start}"/>\n'
-                    )
-                    txt = xml_p.read_text(encoding="utf-8")
-                    idx = txt.find(f'label="abl_{slot}"')
-                    if idx > 0:
-                        line_start = txt.rfind("\n", 0, idx) + 1
-                        xml_p.write_text(txt[:line_start] + seed_line + txt[line_start:], encoding="utf-8")
             job.log(f"免降级三分区绿锁替换链生成并通过核验（含回退清单 restore_stock_lun4.xml）：{prep_dir}")
             job.out_dir = str(prep_dir)
         else:
@@ -1175,7 +1153,7 @@ class WizardController:
                 flash_via_9008=use_9008_unlocked,
                 slot=slot,
                 gpt4=gpt4,
-                seed_inactive_boot=seed_inactive,
+                seed_inactive_boot=False,
             )
             job.run_subproc(prep_cmd, dry_run=dry_run)
 

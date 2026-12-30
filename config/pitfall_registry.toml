@@ -2020,3 +2020,19 @@ guards = [
   "scripts/builder/elden-installer-build.py::token:assert Path('/opt/erhai/keys/aosp_testkey_rsa4096.pem').is_file()",
   "test_on_device_installer.py::test_pitfall149_installer_builder_defaults_and_requires_public_aosp_testkey",
 ]
+
+[[pitfalls]]
+id = 150
+workspace_ids = []
+severity = "P0"
+subsystem = "installer_embedded_android_seed"
+summary = "Flashing elden-installer onto the active LUN4 boot_{a,b} slot via 9008 overwrites the active Android kernel; when the inactive standby slot is marked unbootable (0x80, typical on never-OTA'd tablets, stock 9008 flashes, or post-slot-cleanup devices) and no verified ESP backup exists (e.g. Clean Install), resolve_android_boot_source() aborted preflight with '当前槽位缺少可核验的安卓内核'. Fix: pack the compressed current-slot stock Android GKI v4 kernel into an ELDENSD1 container inside [vbmeta_end .. EOF - 64] of the active-slot 96 MiB installer image (zero writes to the inactive slot or LUN4 GPT), bind its slot/offset/length/SHA-256 into the AVB-signed GKI v4 header cmdline across elden-installer-prep.py and elden_resign_testkey_chain.py, and verify/extract it fail-closed in elden_boot_source.py."
+enforcement = "automated_guard"
+guards = [
+  "scripts/elden_boot_image.py::prepare_installer_with_embedded_android_seed",
+  "scripts/elden_boot_image.py::embed_android_seed_into_signed_boot",
+  "scripts/elden_boot_image.py::extract_embedded_android_seed",
+  "scripts/installer/elden_boot_source.py::token:extract_embedded_android_seed(",
+  "test_on_device_installer.py::test_pitfall150_embedded_android_seed_end_to_end_and_fail_closed",
+]
+

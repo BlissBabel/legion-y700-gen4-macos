@@ -627,7 +627,6 @@ def flow_tablet_installer(state: WizardState, env_info: dict[str, Any], *, dry_r
     installer_img = ensure_on_device_installer_image(state, dry_run=dry_run)
     avb_key = ensure_aosp_testkey(state, dry_run=dry_run)
     prep_dir = Path(state.work_dir) / f"installer-prep-{slot}"
-    seed_inactive = not dry_run and use_9008 and inactive_slot_is_blank(stock_boot, gpt_main4, slot)
     prep_cmd = build_installer_prep_cmd(
         installer_img=installer_img,
         out_dir=prep_dir,
@@ -637,7 +636,7 @@ def flow_tablet_installer(state: WizardState, env_info: dict[str, Any], *, dry_r
         flash_via_9008=use_9008,
         slot=slot,
         gpt4=gpt_main4,
-        seed_inactive_boot=seed_inactive,
+        seed_inactive_boot=False,
     )
     run_cmd(prep_cmd, dry_run=dry_run)
 

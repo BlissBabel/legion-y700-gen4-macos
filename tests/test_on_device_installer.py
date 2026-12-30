@@ -2515,6 +2515,153 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
         self.assertIn("/opt/erhai/keys/aosp_testkey_rsa4096.pem", BLD.PYTHON_SMOKE)
         compile(BLD.PYTHON_SMOKE, "installer-smoke", "exec")
 
+    def test_pitfall150_embedded_android_seed_end_to_end_and_fail_closed(self) -> None:
+        """Pitfall #150: Active-slot ELDENSD1 embedded Android kernel seed works on unbootable standby slots
+        across Route 1 locked-BL, Route 2 unlocked-9008, and .259/.358 testkey-chain resign, and fails closed
+        on slot mismatch, tamper, or 96 MiB overflow without touching the inactive boot slot."""
+        import elden_boot_image as BI
+
+        cfg = tomllib.loads((REPO_ROOT / "config/elden_config.toml").read_text(encoding="utf-8"))
+        testkey_pem = REPO_ROOT / "keys/aosp_testkey_rsa4096.pem"
+        self.assertTrue(testkey_pem.is_file())
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Build synthetic GKI v4 installer image (tagged with erhai.installer=1)
+            inst_kern = bytearray(65536)
+            inst_kern[56:60] = b"ARMd"
+            inst_kern[128:150] = b"Linux 7.4-elden-inst\x00\x00"
+            inst_raw_ba = bytearray(BLD.write_gki_v4_boot(bytes(inst_kern)))
+            inst_raw_ba[44:61] = b"erhai.installer=1"
+            inst_raw_bytes = bytes(inst_raw_ba)
+            inst_img = root / "elden-installer-gki-v4.img"
+            inst_img.write_bytes(inst_raw_bytes)
+
+            # Build signed synthetic stock Android GKI v4 boot_b image
+            stock_raw, _ = make_synthetic_android_v4_boot()
+            stock_raw_p = root / "stock_raw.img"
+            stock_raw_p.write_bytes(stock_raw)
+            stock_boot = root / "boot_b.img"
+            SIGN.sign_boot(stock_raw_p, stock_boot, testkey_pem, None, allow_unlocked=True)
+            expected_stock_payload = BI.extract_stock_android_gki_v4_payload(stock_boot)
+            self.assertIsNotNone(expected_stock_payload)
+            assert expected_stock_payload is not None
+            expected_stock_sha = hashlib.sha256(expected_stock_payload).hexdigest()
+
+            gpt4 = root / "gpt_main4.bin"
+            make_gpt4(gpt4, "b", unbootable=False)
+
+            # 1. Route 1 locked-BL prep embeds ELDENSD1 seed inside active slot boot_b (zero writes to boot_a)
+            out_r1 = root / "prep-r1"
+            res_r1 = PREP.prepare_locked_bl_installer(
+                inst_img, stock_boot, out_r1, cfg=cfg, key_path=testkey_pem, slot="b", gpt4=gpt4,
+            )
+            self.assertIsNone(res_r1["seeded_inactive_boot"])
+            self.assertIsNotNone(res_r1["embedded_android_seed"])
+            self.assertEqual(res_r1["embedded_android_seed"]["slot"], "b")
+            self.assertEqual(res_r1["embedded_android_seed"]["uncompressed_sha256"], expected_stock_sha)
+            signed_r1 = Path(res_r1["signed_image"])
+            self.assertEqual(BI.boot_image_kind(signed_r1), "elden_installer")
+            avb_r1 = SIGN.inspect_avb_boot(signed_r1, expected_rollback_index=0, check_shim_payload=False)
+            self.assertTrue(avb_r1["passed"], avb_r1["issues"])
+
+            # resolve_android_boot_source succeeds EVEN WHEN standby boot_a is unbootable and ESP is absent!
+            part_dir = root / "parts"
+            part_dir.mkdir()
+            (part_dir / "boot_a").write_bytes(bytes(4096))
+            resolved, src = ENG.resolve_android_boot_source(
+                active_slot="b",
+                active_boot_ref=signed_r1,
+                active_boot_dev=signed_r1,
+                partlabel_dir=part_dir,
+                ram_backup_dir=root / "ram1",
+                esp_backup_ref=None,
+                saved_state={},
+                standby_bootable=False,
+            )
+            self.assertEqual(src, "installer_embedded_boot_b")
+            self.assertIsNotNone(resolved)
+            assert resolved is not None
+            self.assertEqual(hashlib.sha256(resolved.read_bytes()).hexdigest(), expected_stock_sha)
+            self.assertEqual(BI.boot_image_kind(resolved), "stock_android")
+
+            # 2. Route 2 unlocked-9008 prep with stock_boot ALSO embeds verified seed cleanly
+            out_r2 = root / "prep-r2"
+            res_r2 = PREP.prepare_unlocked_bl_installer(
+                inst_img, out_r2, cfg=cfg, stock_boot=stock_boot, key_path=testkey_pem, slot="b", gpt4=gpt4,
+            )
+            self.assertIsNotNone(res_r2["embedded_android_seed"])
+            signed_r2 = Path(res_r2["signed_image"])
+            resolved2, src2 = ENG.resolve_android_boot_source(
+                active_slot="b",
+                active_boot_ref=None,
+                active_boot_dev=signed_r2,
+                partlabel_dir=part_dir,
+                ram_backup_dir=root / "ram2",
+                esp_backup_ref=None,
+                saved_state={},
+                standby_bootable=False,
+            )
+            self.assertEqual(src2, "installer_embedded_boot_b")
+            assert resolved2 is not None
+            self.assertEqual(hashlib.sha256(resolved2.read_bytes()).hexdigest(), expected_stock_sha)
+
+            # 3. Fail-closed: cross-slot mismatch (slot B seed booted on slot A) must raise ValueError
+            with self.assertRaisesRegex(ValueError, "不匹配"):
+                ENG.resolve_android_boot_source(
+                    active_slot="a",
+                    active_boot_ref=signed_r1,
+                    active_boot_dev=signed_r1,
+                    partlabel_dir=part_dir,
+                    ram_backup_dir=root / "ram3",
+                    esp_backup_ref=None,
+                    saved_state={},
+                    standby_bootable=False,
+                )
+
+            # 4. Fail-closed: tampered byte in ELDENSD1 container must raise ValueError
+            tampered = root / "tampered.img"
+            raw_t = bytearray(signed_r1.read_bytes())
+            seed_off = int(res_r1["embedded_android_seed"]["offset"])
+            raw_t[seed_off + 70] ^= 0xFF
+            tampered.write_bytes(raw_t)
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                ENG.resolve_android_boot_source(
+                    active_slot="b",
+                    active_boot_ref=tampered,
+                    active_boot_dev=tampered,
+                    partlabel_dir=part_dir,
+                    ram_backup_dir=root / "ram4",
+                    esp_backup_ref=None,
+                    saved_state={},
+                    standby_bootable=False,
+                )
+
+            # 5. Fail-closed: 96 MiB budget overflow is rejected on PC prep before flashing
+            huge_inst = bytearray(BI.BOOT_PARTITION_BYTES - 64 * 1024)
+            huge_inst[: len(inst_raw_bytes)] = inst_raw_bytes
+            with self.assertRaisesRegex(ValueError, "96 MiB"):
+                BI.prepare_installer_with_embedded_android_seed(bytes(huge_inst), stock_boot, "b")
+
+            # 6. .259/.358 testkey-chain builder embeds seed when raw_esp_boot is an elden_installer
+            resign_mod = _load("elden_resign_testkey_chain_p150", "scripts/elden_resign_testkey_chain.py")
+            stock_boot_info = SIGN.inspect_avb_boot(stock_boot, expected_rollback_index=None, check_shim_payload=False)
+            payload_b, seed_meta = BI.prepare_installer_with_embedded_android_seed(inst_raw_bytes, stock_boot, "b")
+            out_chain_boot = root / "boot_b_testkey.img"
+            resign_mod._sign_boot_inheriting_stock(
+                payload_bytes=payload_b,
+                out_boot_path=out_chain_boot,
+                avb_key_path=testkey_pem,
+                stock_boot_info=stock_boot_info,
+            )
+            BI.embed_android_seed_into_signed_boot(out_chain_boot, seed_meta)
+            verified_chain = SIGN.parse_avb_boot(out_chain_boot, expected_rollback_index=0)
+            self.assertTrue(verified_chain["signature_valid"])
+            self.assertTrue(verified_chain["payload_hash_valid"])
+            extracted_chain = BI.extract_embedded_android_seed(out_chain_boot, "b", root / "chain_seed.img")
+            assert extracted_chain is not None
+            self.assertEqual(hashlib.sha256(extracted_chain.read_bytes()).hexdigest(), expected_stock_sha)
+
 
 if __name__ == "__main__":
     unittest.main()
