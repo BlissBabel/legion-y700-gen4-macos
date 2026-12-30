@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import threading
 import uuid
+import time
 
 
 def soc_digest(root=None):
@@ -58,6 +59,7 @@ def firmware(active):
 
 def partitions():
     rows = []
+    incomplete = False
     for path in Path("/sys/block/sda").glob("sda[0-9]*"):
         try:
             data = dict(line.split("=", 1) for line in (path / "uevent").read_text().splitlines() if "=" in line)
@@ -66,8 +68,8 @@ def partitions():
                 name = "other"
             rows.append(dict(kind=name, start=int((path / "start").read_text()), sectors=int((path / "size").read_text())))
         except (ValueError, OSError):
-            continue
-    return sorted(rows, key=lambda r: r["start"])[:64]
+            incomplete = True
+    return sorted(rows, key=lambda r: r["start"])[:64], incomplete or len(rows) > 64
 
 
 def snapshot():
@@ -82,16 +84,29 @@ def snapshot():
     def flags(key):
         if key in slots:
             return {k: slots[key][k] for k in ("active", "successful", "unbootable")}
+    rows, partial = partitions()
     return dict(capacity=capacity(), hardware=soc_digest(), active=slot, a=flags("boot_a"), b=flags("boot_b"),
-                firmware=firmware(slot), partitions=partitions())
+                firmware=firmware(slot), partitions=rows, partial=partial)
+
+
+def versions(release):
+    def tag(value):
+        if isinstance(value, str) and re.fullmatch(r"v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}-elden", value):
+            return value
+    source = str(release.get("assets") or "").rstrip("/")
+    return tag(release.get("version")), tag(source.rsplit("/", 1)[-1])
 
 
 class Report:
-    def __init__(self, session, mode, layout, android, linux):
+    def __init__(self, session, mode, layout, android, linux, installer=None, target=None):
         self.cancel = threading.Event()
         self.fields = dict(model="TB322FC", consent=True, session=session, event=str(uuid.uuid4()),
                            mode=mode, layout=layout, android=android, linux=linux)
+        self.fields.update(installer=installer, target=target)
+        self.started = time.monotonic()
         self.steps = []
+        self.offsets = []
+        self.before = False
         self.probe = threading.Thread(target=self._read, daemon=True)
         self.probe.start()
 
@@ -102,6 +117,15 @@ class Report:
         except Exception:
             pass
 
+    def mark(self, stage):
+        if stage in self.steps:
+            return
+        if stage == "download":
+            # Only call it a pre-partition snapshot if the probe finished during checks.
+            self.before = not self.probe.is_alive()
+        self.steps.append(stage)
+        self.offsets.append(int((time.monotonic() - self.started) * 1000))
+
     def finish(self, result, exc=None):
         if self.cancel.is_set():
             return
@@ -110,13 +134,28 @@ class Report:
             error = next((name for cls, name in ((TimeoutError, "timeout"), (ValueError, "validation"),
                           (OSError, "io"), (RuntimeError, "runtime")) if isinstance(exc, cls)), "other")
 
+        end = int((time.monotonic() - self.started) * 1000)
+        timeline = [dict(stage=stage, start=start, end=stop, duration=stop-start)
+                    for stage, start, stop in zip(self.steps, self.offsets, self.offsets[1:] + [end])]
+        code = "slot-warning" if result == "slot-warning" else error
+        if code and self.steps:
+            code = self.steps[-1] + "." + code
+
         def send():
             try:
                 self.probe.join(2)
                 if self.probe.is_alive() or self.cancel.is_set() or "partitions" not in self.fields:
                     return
-                data = json.dumps(dict(self.fields, steps=self.steps, result=result, error=error)).encode()
-                if len(data) > 8192:
+                after = None
+                try:
+                    final = snapshot()
+                    after = {k: final[k] for k in ("partitions", "partial", "active", "a", "b")}
+                except Exception:
+                    pass
+                data = json.dumps(dict(self.fields, steps=self.steps, result=result, error=error, code=code,
+                                       timeline=timeline, initial="before" if self.before else "during",
+                                       after=after), separators=(",", ":")).encode()
+                if len(data) > 16384:
                     return
                 conn = http.client.HTTPSConnection("elden.0v0.live", timeout=5)
                 try:

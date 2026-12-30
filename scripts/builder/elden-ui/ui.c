@@ -1176,10 +1176,10 @@ static void build_diagnostics(const cJSON *m)
     lv_obj_set_style_pad_row(card, 34, 0);
     lv_obj_align(card, LV_ALIGN_CENTER, 0, 24);
     text(card, lang ? "Share this installation?" : "分享本次安装诊断？", F_TITLE_B, C_FG, 0);
-    text(card, lang ? "After this attempt, send steps, outcome, error category, partition types and sizes, offsets, A/B slot status, firmware, capacity and a site-specific hardware digest to elden.0v0.live."
-                    : "结束后向 elden.0v0.live 发送步骤、结果、错误类型、分区类型与起始位置、大小、A/B 槽状态、固件版本、存储容量和站点专用硬件摘要。", F_BODY, C_FG, 1650);
-    text(card, lang ? "Optional. No raw logs, serial numbers or passwords. Retained for 30 days. Desktop sharing is separate."
-                    : "可跳过，不影响安装。不发送原始日志、序列号和密码。诊断保留 30 天，桌面统计单独授权。", F_SM, C_MUTED, 1650);
+    text(card, lang ? "After this attempt, send stage timings, versions, outcome, error code, initial and final partition types, sizes, offsets and A/B flags, firmware, capacity and a site-specific hardware digest to elden.0v0.live."
+                    : "结束后向 elden.0v0.live 发送阶段耗时、版本、结果、错误码、操作前后分区类型、起点、大小和 A/B 槽状态、固件版本、存储容量和站点专用硬件摘要。", F_BODY, C_FG, 1650);
+    text(card, lang ? "Optional. No raw logs, serial numbers or passwords. Reports kept up to 30 days, anonymous totals longer. Desktop sharing is separate."
+                    : "可跳过，不影响安装。不发送原始日志、序列号和密码。诊断最多保留 30 天，匿名汇总长期保留，桌面统计单独授权。", F_SM, C_MUTED, 1650);
     const char *label = lang ? (checked ? "[✓]  Share once" : "[  ]  Share once")
                              : (checked ? "[✓]  我同意仅上传本次诊断" : "[  ]  我同意仅上传本次诊断");
     button(card, 1060, 112, label, checked ? 1 : 0, on_action, "diagnostic_toggle");

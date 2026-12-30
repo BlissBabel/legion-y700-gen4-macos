@@ -49,10 +49,16 @@ class DeviceConnect(unittest.TestCase):
              patch.object(diagnostics.threading.Thread, "join"), \
              patch.object(diagnostics.threading.Thread, "is_alive", return_value=False):
             report = diagnostics.Report("synthetic", "install", "macos", 0, 0)
-            report.steps.append("check")
+            report.mark("check")
+            report.mark("download")
             report.finish("failed", ValueError("/secret/raw"))
             data = json.loads(https.return_value.request.call_args.args[2])
             self.assertEqual(data["error"], "validation")
+            self.assertEqual(data["code"], "download.validation")
+            self.assertEqual(data["initial"], "before")
+            self.assertEqual(data["timeline"][0]["end"], data["timeline"][1]["start"])
+            self.assertEqual(diagnostics.versions({"version": "dev", "assets": "https://host/v1.0.4-elden/"}),
+                             (None, "v1.0.4-elden"))
             self.assertNotIn("secret", json.dumps(data))
             report.cancel.set()
             report.finish("failed")

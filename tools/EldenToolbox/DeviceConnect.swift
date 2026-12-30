@@ -139,6 +139,11 @@ private enum Connection {
         {
             fields["installation"] = id.lowercased()
             fields["mode"] = mode
+            if link.sharing, let target = receipt?["target"] as? String,
+                target.range(of: #"^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}-elden$"#, options: .regularExpression) != nil
+            {
+                fields["receiptVersion"] = target
+            }
         }
         if let bytes = receipt?["capacity"] as? Int {
             fields["capacity"] =
@@ -177,7 +182,7 @@ struct DeviceConnect: View {
         Form {
             Section("设备数据") {
                 Text("Y700 四代 · " + (Connection.manifest()?.tag ?? "尚未核实系统版本"))
-                Text("自愿分享站点专用硬件摘要、容量、系统和驱动包版本、组件修订及安装或升级事件。可与已同意上传的本次安装诊断关联。原始硬件 ID 不离开设备。")
+                Text("自愿分享站点专用硬件摘要、容量、系统和驱动包版本、组件修订及安装或升级事件（含目标版本）。匿名汇总长期保留，可与已同意上传的本次安装诊断关联。原始硬件 ID 不离开设备。")
                     .foregroundStyle(.secondary)
                 if link?.sharing == true {
                     Text("已参与统计 · " + (areas.first { $0.0 == region }?.1 ?? "未提供大区"))

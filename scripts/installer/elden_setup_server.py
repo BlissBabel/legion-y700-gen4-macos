@@ -518,8 +518,11 @@ class EldenSetupServer:
             self.mark()
             idx = max(0, min(active_idx, len(steps) - 1))
             last_step[0] = steps[idx]
-            if self.report and last_step[0] not in self.report.steps:
-                self.report.steps.append(last_step[0])
+            if self.report:
+                try:
+                    self.report.mark(last_step[0])
+                except Exception:
+                    self.report = None
             st_list = [
                 {"id": sid, "state": "done" if i < idx else ("active" if i == idx else "pending")}
                 for i, sid in enumerate(steps)
@@ -555,10 +558,13 @@ class EldenSetupServer:
                 try:
                     import elden_diagnostics as diag
                     receipt = dict(session=str(uuid.uuid4()), mode=self.mode or "install", capacity=diag.capacity())
+                    installer, target = diag.versions(self.release)
+                    if target:
+                        receipt["target"] = target
                     if self.consent:
                         self.report = diag.Report(receipt["session"], receipt["mode"], self.layout or "android-macos",
-                                                  a_gib, l_gib)
-                        self.report.steps.append("check")
+                                                  a_gib, l_gib, installer, target)
+                        self.report.mark("check")
                 except Exception:
                     self.report = None
             cfg = engine.EngineConfig(
