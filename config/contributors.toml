@@ -89,4 +89,5 @@ roles = ["code"]
 highlights = [
   { summary = "安装应用包时剥离构建机遗留的属主信息，并将属主设为目标用户", ref = "#56" },
   { summary = "perf(status,bench): admit eco touch boost floors, add Liquid Glass warmup stage, and fluidity benchmark", ref = "#73" },
+  { summary = "fix(screensharing,diag): add auto-login ScreensharingAgent check/heal helper and blackbox audit (#27)", ref = "#72" },
 ]
