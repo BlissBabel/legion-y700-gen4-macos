@@ -36,6 +36,7 @@ highlights = [
   { summary = "支持 TinyASR 离线语音输入、多语言模型下载及中英文自动识别", ref = "#66" },
   { summary = "feat(updates): 支持公益站镜像下载、失败换源确认及客户端并发限制", ref = "#68" },
   { summary = "test(tinyasr): 修复 macos-tools 中听写生命周期测试偶发失败", ref = "#89" },
+  { summary = "feat(device): 增加安装诊断、硬件标识与 Elden 设备管理", ref = "#75" },
 ]
 
 [[contributors]]
