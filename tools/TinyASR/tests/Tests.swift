@@ -20,6 +20,13 @@ private final class TestMic: SpeechCapture {
 }
 
 @main struct SpeechTests {
+    @MainActor private static func waitUntil(_ ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !ready() && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
     @MainActor static func lifecycle() async throws {
         let mic = TestMic(), field = TestField()
         let speech = Dictation(prepare: { _ in }, capture: { mic }, recognize: { _, _ in
@@ -33,13 +40,19 @@ private final class TestMic: SpeechCapture {
         precondition(!mic.listening && field.text.isEmpty)
         for action in ["cancel", "late", "lost", "commit"] {
             down()
-            try await Task.sleep(for: .milliseconds(230))
-            precondition(mic.listening)
+            try await waitUntil { mic.listening || !speech.active }
+            precondition(mic.listening, "\(action): expected microphone start, got \(speech.state)")
             if action == "cancel" { speech.cancel() } else { speech.release() }
             if action == "late" { speech.cancel() }
             field.focused = action != "lost"
-            try await Task.sleep(for: .milliseconds(180))
-            precondition(!mic.listening && !speech.active && field.text == (action == "commit" ? "hello" : ""))
+            if action == "late" {
+                // Cancellation is synchronous. Give the discarded result time to arrive.
+                try await Task.sleep(for: .milliseconds(180))
+            } else {
+                try await waitUntil { !speech.active }
+            }
+            precondition(!mic.listening && !speech.active && field.text == (action == "commit" ? "hello" : ""),
+                         "\(action): unexpected dictation result in \(speech.state)")
             field.focused = true
         }
         print("PASS short press, cancellation, stale result, focus loss and one commit")
