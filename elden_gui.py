@@ -1508,7 +1508,7 @@ class WizardController:
             job.summary += (
                 "安卓分区缩小后，首次进入安卓前请先在原厂 Recovery 执行 Wipe data/factory reset"
                 "（若卡安卓动画或盲按按键失败，可先开机进 macOS 执行 sudo /usr/local/bin/boot-switch next fastboot && sudo reboot 进入 Fastboot，"
-                "再用音量键选 Recovery mode 并按电源键确认）。"
+                "再用音量键选 Recovery mode 并按电源键确认；若旧版双系统引导将 Recovery 弹回开机菜单，参见手册 §7.6.1 保留 macOS 仅临时刷回原厂 boot 完成双清）。"
             )
 
     def _exec_update_macos(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:

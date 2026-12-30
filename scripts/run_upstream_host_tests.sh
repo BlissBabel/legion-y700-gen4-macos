@@ -665,6 +665,7 @@ run_cxx pmic_irq -Idrivers/common/irq drivers/common/irq/tests/pmic_irq.cpp
 run_cxx tlmm_timed_i2c -Idrivers/common/tlmm drivers/common/tlmm/tests/timed-i2c.cpp
 run_cxx common_log_line -Idrivers/common/log drivers/common/log/tests/log_line.cpp
 run_cxx boot_mailbox_inventory drivers/common/boot-mailbox/tests/inventory.cpp
+run_c   stage0_host tests/boot/test_stage0.c
 run_cxx caller_privilege -Idrivers/common/privilege/tests/host drivers/common/privilege/tests/caller.cpp
 if [ -n "$KEYSTORE_CRYPTO_LIBS" ]; then
   # shellcheck disable=SC2086

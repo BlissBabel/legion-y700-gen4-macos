@@ -2119,3 +2119,19 @@ guards = [
   "patches/v1.0.0-elden/06-wifi.patch::token:tx_max_mcs_nss",
   "test_prebuilt_and_macos_assembly.py::test_driver_check_distinguishes_current_build_from_legacy_archive",
 ]
+
+[[pitfalls]]
+id = 156
+workspace_ids = []
+severity = "P1"
+subsystem = "stage0_gki_v4_bootconfig_recovery_and_charger"
+summary = "Stock TB322FC GKI v4 ABL (HeaderVersion==4, IsRecoveryHasNoKernel==1) boots Recovery via boot_a (Booting into Recovery Mode via Boot), moves all androidboot.* parameters from /chosen/bootargs into initrd-tail bootconfig (#BOOTCONFIG\\n), never emits androidboot.mode=recovery, emits androidboot.force_normal_boot=0 on normal boot, and omits androidboot.force_normal_boot on recovery boot (while moving androidboot.mode=charger into bootconfig and emitting ufsffu.boot_mode=charger in bootargs). Legacy stage0.bin only checked /chosen/bootargs for androidboot.mode=recovery, misclassifying both misc wipe_data recovery and Fastboot Recovery mode as NORMAL and bouncing back into the UniXNU dual-boot menu. Fix: extend stage0_fdt_bootmode_ex to parse checksum-verified GKI v4 bootconfig (for charger/recovery tokens and missing androidboot.force_normal_boot gated by STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT with Vol-key / non-Android SDAM2 escape hatch for custom kernel-bearing recoveries), add ufsffu.boot_mode=charger and bootconfig_require_force_normal_boot=true to boards/elden/board.toml and boot_hook_elden.py, auto-detect recovery kernel_size in elden_on_device_engine.py, and document legacy stage0.bin Recovery recovery steps."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:stage0_host",
+  "patches/v1.0.0-elden/08-build-tools-and-signing.patch::token:STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT",
+  "patches/v1.0.0-elden/08-build-tools-and-signing.patch::token:stage0_fdt_bootmode_ex",
+  "scripts/multiboot/boot_hook_elden.py::token:STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT",
+  "scripts/installer/elden_on_device_engine.py::_recovery_has_no_kernel",
+  "test_multiboot_toolkit.py::test_pitfall156_stage0_bootconfig_flags_and_charger_tokens",
+]

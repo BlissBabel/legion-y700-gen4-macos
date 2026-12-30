@@ -1748,7 +1748,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               <span style="font-size:12px; color:var(--text-2); line-height:1.65;">
                 安卓数据区缩小后，首次进入安卓前需在原厂 Recovery 执行一次 <strong>Wipe data/factory reset</strong>（若直接切安卓卡在拯救者动画，或因插着线 VBUS 导致手按组合键失败，请按下面两步走）：<br>
                 1. 先开机进入 macOS（或在开机 UniXNU 菜单选 Fastboot），在 macOS 终端运行 <code>sudo /usr/local/bin/boot-switch next fastboot &amp;&amp; sudo reboot</code>（通过硬件寄存器 100% 稳定停在 Fastboot 界面）；<br>
-                2. 在 Fastboot 界面按音量键选 <strong>Recovery mode</strong>、按电源键确认，进入联想原厂 Recovery 执行 <strong>Wipe data/factory reset</strong> 后重启即可正常进入安卓！
+                2. 在 Fastboot 界面按音量键选 <strong>Recovery mode</strong>、按电源键确认，进入联想原厂 Recovery 执行 <strong>Wipe data/factory reset</strong> 后重启即可正常进入安卓（若旧版双系统引导将 Recovery 弹回开机菜单，可先在菜单点一次 Android 试探直通，或按手册 §7.6.1 仅临时刷回原厂 boot 完成双清后再刷回双系统 boot，保留 macOS）！
               </span>
             </div>
 
@@ -1805,7 +1805,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
   <!-- Native Modal Sheet: Safety Confirmation -->
   <dialog id="dlg-confirm" aria-labelledby="dlg-confirm-title">
     <h3 id="dlg-confirm-title">开始写入平板前，请确认 3 项安全条件</h3>
-    <p id="android-resize-note" class="hidden">安卓分区缩小后，首次进入安卓前需在原厂 Recovery 执行 Format data（Wipe data/factory reset），清空安卓个人数据，请先备份照片和文件。若后续卡安卓动画或盲按按键失败，可先开机进 macOS 执行 <code>sudo /usr/local/bin/boot-switch next fastboot &amp;&amp; sudo reboot</code> 进 Fastboot，再用音量键选 Recovery mode 电源键确认。</p>
+    <p id="android-resize-note" class="hidden">安卓分区缩小后，首次进入安卓前需在原厂 Recovery 执行 Format data（Wipe data/factory reset），清空安卓个人数据，请先备份照片和文件。若后续卡安卓动画或盲按按键失败，可先开机进 macOS 执行 <code>sudo /usr/local/bin/boot-switch next fastboot &amp;&amp; sudo reboot</code> 进 Fastboot，再用音量键选 Recovery mode 电源键确认（旧版引导若被弹回开机菜单，参见手册 §7.6.1 仅临时刷回原厂 boot 完成双清）。</p>
     <p id="clean-gpt-note" class="callout danger hidden"></p>
     <label class="check-label">
       <input type="checkbox" class="confirm-chk">

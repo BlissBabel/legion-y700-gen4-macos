@@ -43,6 +43,8 @@ STAGE0_META_MAGIC = b"STAGE0-META-V1\x00\x00"
 STAGE0_META_BYTES = 272
 STAGE0_BOOTARG_CAP = 64
 STAGE0_STACK_BYTES = 8192
+# Metadata flag bit in stage0_meta.flags (byte 133; matches boot/stage0/handoff.h)
+STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT = 0x01
 
 ERHAI_RAMOOPS_BASE_U64 = struct.pack("<Q", 0xAFFF00000)
 ERHAI_RAMOOPS_CONSOLE_U64 = struct.pack("<Q", 0xAFFFA0000)
@@ -53,7 +55,8 @@ SDAM_STOCK_DT_CELLS = {0x48, 0x58, *range(0x76, 0x7C), 0x9A, 0x9C, 0x9F, 0xA2}
 SDAM_RESERVED = SDAM_STOCK_DT_CELLS | {0x49, 0x4E, 0x55, *range(0x5A, 0x62), 0x67, 0x7C}
 
 # Exact struct stage0_meta tail layout from boot/stage0/handoff.h (256 B after 16 B magic = 272 B)
-META_TAIL = struct.Struct("<QII4Q7QHHH7B11x64s64s")
+# Byte 132 = sdam_stage_offset, Byte 133 = flags (STAGE0_META_FLAG_*), Bytes 134..143 = reserved0[10]
+META_TAIL = struct.Struct("<QII4Q7QHHH8B10x64s64s")
 assert 16 + META_TAIL.size == STAGE0_META_BYTES
 
 # Verified SM8750P / TB322FC defaults when omitted from boards/elden/board.toml [boot.stage0]
@@ -65,8 +68,9 @@ TB322FC_STAGE0_DEFAULTS = {
     "sdam_of_suffix": "pmic@0/nvram@7100",
     "sdam_header_offset": 0x44,
     "sdam_header_value": 0x04,
-    "charger_bootargs": ["androidboot.mode=charger"],
+    "charger_bootargs": ["androidboot.mode=charger", "ufsffu.boot_mode=charger"],
     "recovery_bootargs": ["androidboot.mode=recovery"],
+    "bootconfig_require_force_normal_boot": True,
 }
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -98,6 +102,7 @@ def load_elden_stage0_board(
     *,
     charger_bootargs: list[str] | None = None,
     recovery_bootargs: list[str] | None = None,
+    bootconfig_require_force_normal_boot: bool | None = None,
 ) -> dict:
     """Load and redline-validate TB322FC Stage 0 hardware parameters from boards/elden/board.toml."""
     raw = tomllib.loads(board_path.read_text(encoding="utf-8"))
@@ -144,6 +149,16 @@ def load_elden_stage0_board(
 
     chg_list = charger_bootargs if charger_bootargs is not None else stage0.get("charger_bootargs", TB322FC_STAGE0_DEFAULTS["charger_bootargs"])
     rec_list = recovery_bootargs if recovery_bootargs is not None else stage0.get("recovery_bootargs", TB322FC_STAGE0_DEFAULTS["recovery_bootargs"])
+    if bootconfig_require_force_normal_boot is None:
+        bc_req = bool(
+            stage0.get(
+                "bootconfig_require_force_normal_boot",
+                TB322FC_STAGE0_DEFAULTS["bootconfig_require_force_normal_boot"],
+            )
+        )
+    else:
+        bc_req = bool(bootconfig_require_force_normal_boot)
+    stage0_flags = STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT if bc_req else 0
 
     return {
         "kernel_load": int(stage0.get("kernel_load", TB322FC_STAGE0_DEFAULTS["kernel_load"])),
@@ -162,6 +177,7 @@ def load_elden_stage0_board(
         "sdam_ppid": int(stage0["sdam_ppid"]),
         "sdam_offset": sdam_offset,
         "sdam_stage_offset": sdam_stage_offset,
+        "stage0_flags": stage0_flags,
         "sdam_of_suffix": str(stage0.get("sdam_of_suffix", TB322FC_STAGE0_DEFAULTS["sdam_of_suffix"])),
         "sdam_header_offset": int(stage0.get("sdam_header_offset", TB322FC_STAGE0_DEFAULTS["sdam_header_offset"])),
         "sdam_header_value": int(stage0.get("sdam_header_value", TB322FC_STAGE0_DEFAULTS["sdam_header_value"])),
@@ -343,6 +359,7 @@ def try_unhook_kernel(kernel: bytes) -> dict | None:
         gpio_vol_up_bit,
         gpio_vol_down_bit,
         sdam_stage_offset,
+        stage0_flags,
         charger_args,
         recovery_args,
     ) = fields
@@ -388,6 +405,7 @@ def try_unhook_kernel(kernel: bytes) -> dict | None:
             "sdam_ppid": sdam_ppid,
             "sdam_offset": sdam_offset,
             "sdam_stage_offset": sdam_stage_offset,
+            "stage0_flags": stage0_flags,
             "pon_power_bit": pon_power_bit,
             "pon_vol_up_bit": pon_vol_up_bit,
             "pon_vol_down_bit": pon_vol_down_bit,
@@ -440,6 +458,7 @@ def _pack_stage0_meta(
         board["gpio_vol_up_bit"],
         board["gpio_vol_down_bit"],
         board["sdam_stage_offset"],
+        board.get("stage0_flags", 0),
         board["charger_args"],
         board["recovery_args"],
     )
@@ -539,13 +558,18 @@ def build_multiboot_boot_a(
     raw_only: bool = False,
     charger_bootargs: list[str] | None = None,
     recovery_bootargs: list[str] | None = None,
+    bootconfig_require_force_normal_boot: bool | None = None,
 ) -> dict:
     """Build TB322FC GKI v4 Stage 0 + BootShim/UEFI boot_a (with or without Android kernel)."""
     if sum(bool(x) for x in (avb_key_path is not None, unsigned_avb, raw_only)) != 1:
         raise ValueError("Specify exactly one sealing mode: avb_key_path (Route 1 locked BL), unsigned_avb (Route 2), or raw_only")
 
     board = load_elden_stage0_board(
-        board_toml, gop_toml, charger_bootargs=charger_bootargs, recovery_bootargs=recovery_bootargs
+        board_toml,
+        gop_toml,
+        charger_bootargs=charger_bootargs,
+        recovery_bootargs=recovery_bootargs,
+        bootconfig_require_force_normal_boot=bootconfig_require_force_normal_boot,
     )
     meta_pos = validate_stage0_template(stage0_bytes)
     shim = extract_bootshim_from_uefi_input(bootshim_uefi_bytes)

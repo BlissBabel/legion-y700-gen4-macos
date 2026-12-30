@@ -422,7 +422,7 @@ def build_ai_diagnostic_prompt(
         "【必须遵守的硬红线】",
         "- 严禁建议 9008 Erase All / Format All，或写入保护分区 sda1..sda15（含 misc/proinfo/persist）。",
         "- 若我要保留 macOS 或双系统，严禁建议「清理脏分区表」或用「恢复原厂安卓系统」覆盖现有引导与分区。",
-        "- 遇到旧版 0700 共享盘切安卓 CrashDump，请直接指导使用入口 5「修复旧版共享盘」；缩容后卡安卓动画进不去 Recovery 时，若能进 macOS 请指导执行 sudo /usr/local/bin/boot-switch next fastboot && sudo reboot 后在 Fastboot 选 Recovery mode 执行 Wipe data/factory reset。",
+        "- 遇到旧版 0700 共享盘切安卓 CrashDump，请直接指导使用入口 5「修复旧版共享盘」；若无 0700 共享盘但缩容后卡安卓动画或进 Recovery 弹回双系统菜单（Pitfall #156），新版引导可在 macOS 执行 sudo /usr/local/bin/boot-switch next fastboot && sudo reboot 后在 Fastboot 选 Recovery mode 执行 Wipe data/factory reset，若旧版 Stage 0 把 Recovery 弹回菜单则先确认备份后仅临时刷回同版本原厂 boot（不动 LUN0 分区表和 macOS）完成双清再刷回双系统 boot。",
     ]
     return {"report": report, "prompt_text": "\n".join(prompt_lines)}
 

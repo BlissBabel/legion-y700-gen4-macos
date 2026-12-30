@@ -565,6 +565,9 @@ sdam_header_value = 0x04
 kernel_load = 0x80008000
 initrd_top = 0xa0000000
 dtb_window = 0x00400000
+charger_bootargs = ["androidboot.mode=charger", "ufsffu.boot_mode=charger"]
+recovery_bootargs = ["androidboot.mode=recovery"]
+bootconfig_require_force_normal_boot = true
 
 [sleep]
 sdam_poll_offset = 0x68

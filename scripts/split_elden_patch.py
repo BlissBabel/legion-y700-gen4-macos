@@ -58,7 +58,7 @@ SUBSYSTEM_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("07-haptics.patch", ("drivers/board/erhai/input/", "drivers/soc/input/")),
     ("07-sdhc.patch", ("drivers/common/ramblock/",)),
     ("07-ufs.patch", ("drivers/soc/ufs/",)),
-    ("08-build-tools-and-signing.patch", ("firmware/", "tools/", "kernel/patches/", "tests/")),
+    ("08-build-tools-and-signing.patch", ("boot/", "firmware/", "tools/", "kernel/patches/", "tests/")),
 )
 
 

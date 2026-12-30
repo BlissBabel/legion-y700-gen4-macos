@@ -771,6 +771,56 @@ class TestBootHookAndDoctorE2E(unittest.TestCase):
             self.assertEqual((esp_root / "EFI/DARWIN/BOOT.PREV.BIN").read_bytes(), boot_bin.read_bytes())
             self.assertIn("/EFI/DARWIN/BOOT.PREV.BIN", manifest["esp_files"])
 
+    def test_pitfall156_stage0_bootconfig_flags_and_charger_tokens(self):
+        """Pitfall #156: TB322FC GKI v4 Stage 0 sets bootconfig force_normal_boot flag & charger token."""
+        from multiboot.boot_hook_elden import (
+            STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT,
+            load_elden_stage0_board,
+        )
+
+        board_def = load_elden_stage0_board(BOARD_TOML)
+        self.assertEqual(board_def["stage0_flags"], STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT)
+        chg_str = board_def["charger_args"].rstrip(b"\x00").decode("ascii")
+        self.assertIn("androidboot.mode=charger", chg_str)
+        self.assertIn("ufsffu.boot_mode=charger", chg_str)
+
+        stage0 = make_synthetic_stage0()
+        shim = make_synthetic_bootshim()
+        android_v4, _raw_kern = make_synthetic_android_v4_boot()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ab = root / "stock_boot.img"
+            ab.write_bytes(android_v4)
+            out_default = root / "hooked_default.img"
+            build_multiboot_boot_a(
+                stage0_bytes=stage0,
+                bootshim_uefi_bytes=shim,
+                out_path=out_default,
+                android_boot_path=ab,
+                board_toml=BOARD_TOML,
+                unsigned_avb=True,
+            )
+            insp = inspect_elden_boot_image(out_default.read_bytes())
+            self.assertEqual(
+                insp["stage0_meta"]["stage0_flags"],
+                STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT,
+            )
+            self.assertIn("ufsffu.boot_mode=charger", insp["stage0_meta"]["charger_args"])
+
+            # Custom recovery with its own kernel (kernel_size > 0) clears the flag cleanly.
+            out_custom_rec = root / "hooked_custom_rec.img"
+            build_multiboot_boot_a(
+                stage0_bytes=stage0,
+                bootshim_uefi_bytes=shim,
+                out_path=out_custom_rec,
+                android_boot_path=ab,
+                board_toml=BOARD_TOML,
+                unsigned_avb=True,
+                bootconfig_require_force_normal_boot=False,
+            )
+            insp_custom = inspect_elden_boot_image(out_custom_rec.read_bytes())
+            self.assertEqual(insp_custom["stage0_meta"]["stage0_flags"], 0)
+
     def test_privacy_and_spdx_compliance_on_multiboot_files(self):
         import re
         import check_docs_and_pitfalls as cdp

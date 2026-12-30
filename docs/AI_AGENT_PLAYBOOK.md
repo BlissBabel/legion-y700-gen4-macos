@@ -221,7 +221,9 @@ bash tools/install_elden_toolkit.sh --install all --autostart
    sudo reboot
    ```
    > `boot-switch` 支持目标：`macos` / `linux` / `android` / `menu` / `fastboot`（不支持直接跳 `recovery`）。
-2. 仅首次缩容后 Android Recovery 明确要求初始化数据时，核实备份、机型和用户清除数据的授权，再按对应系统的恢复流程处理。若切回安卓卡在拯救者开机动画、且插线时 VBUS 导致手按组合键失败，请采用**免盲按两步法进原厂 Recovery**：先进入 macOS（或开机 UniXNU 菜单选 Fastboot），在 macOS 运行 `sudo /usr/local/bin/boot-switch next fastboot && sudo reboot`（通过 PMK8550 SDAM `0x71` 硬件寄存器 100% 稳定停在 Fastboot），随后按音量键选 `Recovery mode`、按电源键确认，进入联想原厂 Recovery 执行 `Wipe data/factory reset`。常规更新和进入动画后重启按第 6 节排查。
+2. 仅首次缩容后 Android Recovery 明确要求初始化数据时，核实备份、机型和用户清除数据的授权，再按对应系统的恢复流程处理。若切回安卓卡在拯救者开机动画、且插线时 VBUS 导致手按组合键失败：
+   - **新版 `stage0.bin`（含 Pitfall #156 GKI v4 `bootconfig` 识别）**：先进入 macOS（或开机 UniXNU 菜单选 Fastboot），在 macOS 运行 `sudo /usr/local/bin/boot-switch next fastboot && sudo reboot` 稳定停在 Fastboot，再选 `Recovery mode` 即可直通联想原厂 Recovery 执行 `Wipe data/factory reset`。
+   - **旧版 `stage0.bin`（若选 `Recovery mode` 或 `misc` 含 `wipe_data` 时被 Stage 0 弹回 UniXNU 双系统菜单）**：根因是 TB322FC GKI v4 ABL 不发送 `androidboot.mode=recovery`，而是把 `androidboot.force_normal_boot=0` 写入 initrd 尾部 `bootconfig`（Recovery 时省略），旧版 Stage 0 仅查 `/chosen/bootargs` 会误判为正常启动。请先试在弹回的 UniXNU 菜单点一次 Android（借 SDAM2 直通放行给含 `misc` Recovery 的 `boot_a`）；若仍进不去，**在保留 LUN0 分区表和 `sda17..sda19` macOS 的前提下**，9008 仅临时刷回同版本原厂未 hook `boot`（先备份当前双系统 `boot`）→ 进原厂 Recovery 完成 `Wipe data/factory reset` 并确认安卓进桌面 → 再把双系统 `boot` 刷回活动槽。常规更新和进入动画后重启按第 6 节排查。
 
 **阶段 4 退出门禁**：macOS 桌面、工具箱与锁屏输入链路（`EldenUnlock` 或实体键盘/无密码策略）均验证正常；**若选择了含 Android 的双/三系统布局**，Android 缩容后顺利开机并可双向自由切换。
 
@@ -246,7 +248,7 @@ bash tools/install_elden_toolkit.sh --install all --autostart
 | **`qdl` 报 `Sahara Fail` 或无法握手** | 进 9008 超过握手超时窗口、经由 USB Hub、插了短边口或驱动冲突 | 确认长边口 + 主板原生 USB + 未叠装多套驱动；彻底拔线重进 9008 后**立刻**执行 `qdl` |
 | **首次开机停在 `NativeRamBlock: persistent store refused` 或 `rootvnode is not set`**（Pitfall #74 / #118） | `--disk-size-mib` 未扣除 store 头块与位图块；或 Windows QFIL/`fh_loader` 刷旧版含 `> 4 GiB` `DONT_CARE` 空洞的 `disk.sparse` 触发 32 位溢出 | 用最新版 `scripts/elden_gpt_carve.py` 与 `scripts/prepare_stage2b.py` 重新打包并通过 `verify_release.py`，优先改用 `qdl` 刷写 |
 | **macOS 正常，切回 Android 触发 `188101c.remoteproc-spss` CrashDump**（Pitfall #115） | LUN0 存在 `0700` GUID 分区，破坏了 `SPSSDxe` 全盘唯一 `0700`（`modem_a`）的硬校验 | 在电脑向导点击「修复旧版共享盘」（或命令行 `python3 elden.py repair-shared-data` / `scripts/elden_restore.py --repair-shared-data`）仅将 `shared_data` 的 16 字节 Type GUID 修正为 Linux FS 并写回 44 KiB LUN0 GPT、自动重启；或在平板触控安装器执行「更新 / 重装 macOS」顺带原地自愈，不动系统盘与双系统数据 |
-| **首次切回 Android 后循环重启 / 卡拯救者动画** | 核对是否已经进入安卓动画、是否首次缩容后未执行 `Wipe data/factory reset`，以及 ROM、槽位与恢复记录 | 先保留当前分区表和日志定位根因；若确认为首次缩容后未格式化且手按组合键因 VBUS 失败，可先进 macOS 执行 `sudo /usr/local/bin/boot-switch next fastboot && sudo reboot` 稳定进入 Fastboot，再用音量键选 `Recovery mode` 电源键确认进原厂 Recovery 执行 `Wipe data/factory reset`（循环重启本身不足以直接决定清除数据，请先核实备份） |
+| **首次切回 Android 后循环重启 / 卡拯救者动画 / Recovery 弹回双系统菜单**（Pitfall #156） | 缩容后首次未清 `userdata` 触发 `misc` 写 `wipe_data`；且旧版 `stage0.bin` 未识别 GKI v4 `bootconfig` 中 `androidboot.force_normal_boot` 缺失，把 Recovery 截回 UniXNU 菜单 | 先核实无 `0700` `shared_data` 且保留分区表与备份。新版 `stage0.bin` 可在 macOS 执行 `sudo /usr/local/bin/boot-switch next fastboot && sudo reboot` → Fastboot 选 `Recovery mode` 执行 `Wipe data/factory reset`；若旧版 `stage0.bin` 将 Recovery 弹回双系统菜单，可先在菜单点一次 Android 试探直通，或**仅刷回同版本原厂未 hook `boot`（绝不动 LUN0 分区表与 macOS）**进原厂 Recovery 清完并确认安卓进桌面后再刷回双系统 `boot`（循环重启本身不足以直接决定清除数据，请先核实备份） |
 
 ### 6.2 机内 3K 触控安装器类
 
