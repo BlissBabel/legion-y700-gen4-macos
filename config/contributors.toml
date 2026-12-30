@@ -91,3 +91,10 @@ highlights = [
   { summary = "perf(status,bench): admit eco touch boost floors, add Liquid Glass warmup stage, and fluidity benchmark", ref = "#73" },
   { summary = "fix(screensharing,diag): add auto-login ScreensharingAgent check/heal helper and blackbox audit (#27)", ref = "#72" },
 ]
+
+[[contributors]]
+github = "keanrain"
+roles = ["code"]
+highlights = [
+  { summary = "feat(picker,multiboot): support [ui] rotation = 90 | 270 for 3K touch boot picker", ref = "#61" },
+]
