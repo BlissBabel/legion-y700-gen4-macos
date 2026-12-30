@@ -1,6 +1,6 @@
 # 常见报错与排错指南（TB322FC / `elden`）
 
-面向首次上手（完整从零安装请先读 **[首次从零安装完整指南 `docs/FIRST_INSTALL.md`](FIRST_INSTALL.md)**，多系统请读 **[中文多系统安装教程 `docs/MULTI_OS_GUIDE.zh.md`](MULTI_OS_GUIDE.zh.md)**）、不同 ZUXOS 版本（`1.5.10.096` / `1.5.10.063` / `1.1.11.073` / `1.5.10.259` / `1.5.10.358`）或不同容量（12+256 vs 16+512）用户的速查手册。
+面向首次上手（完整从零安装请先读 **[首次从零安装完整指南 `docs/FIRST_INSTALL.md`](FIRST_INSTALL.md)**，多系统请读 **[中文多系统安装教程 `docs/MULTI_OS_GUIDE.zh.md`](MULTI_OS_GUIDE.zh.md)**）、不同 ZUXOS 版本（`1.5.10.096` / `1.5.10.063` / `1.1.11.073` / `1.5.10.138` / `1.5.10.259` / `1.5.10.358` / Android 17 `2.5.10.038` 等）或不同容量（12+256 vs 16+512 vs 1TB）用户的速查手册。
 
 ---
 
@@ -128,6 +128,11 @@ sudo sysctl -n machdep.sm8750_last_console > ~/Desktop/last-console.txt
      ```
      即可切换为睡眠期间彻底断电 `BT_EN`（唤醒后自动重传固件重连），无需禁用整机 `s2idle` 深睡（如需持久化可在 `boot-args` 加 `sm8750-bt-park=0`）。
    - **检查 4（`project.img` 未挂载 `Sm8750Video-elden` 导致 `V9c quarantine (power-held 1)` 锁屏硬重启，Pitfall #66）**：若 `dmesg` 出现 `Sm8750Video: V3 version error -12 stage 30` 与 `V9c quarantine (power-held 1, dma-held 1)`，说明 `scratch-project.img` 漏挂 `/Library/Firmware/Sm8750Video-elden`（壁纸 HEVC 硬解打开 VPU 电源域/GDSC/SMMU 后因 `ENOENT` 进入隔离但未下电，与 `s2idle` 撤回 `BCM MM1` 冲突触发 32 秒看门狗硬重启）。最新 `desktop.py`、`VideoBringup.h`（阶段 30..33 预加载失败先完整下电再回退软解）及 `verify_release.py`（直接解包校验 `BOOT.BIN` 内嵌 `DBRDISK1` 流与 `--project-img`）已双重闭环；确保放置联想 `vpu35_4v.mbn`（`.096`/`.073` 或 `.259` 底包均可，需与 `pins/vendor-firmware.lock.toml` 对应）并带 `--rebuild-project` 重打 `BOOT.BIN`。
+3. **仅息屏 / 自动熄屏后点亮只有背光、画面全黑无响应（Pitfall #152 / #113 / #114，Issue #53）**：
+   - **仅息屏模式触发内核 `DW forceIdle`（Pitfall #152，已修复）**：旧版 `Sm8750Policy` 在仅息屏模式（或插扩展坞降级为仅息屏）时，由 `kernel_task` 直接向 `IODisplayWrangler` 写入 `IORequestIdle=true`，绕过 SkyLight/`WindowServer` 并与 `elden-powerkey-sleep` 的 `pmset displaysleepnow` 竞争，导致再次唤醒时背光点亮但画面冻黑、直到重启。更新至包含 `v1.0.6-elden` 及以后修复的内核（`Sm8750Policy` 仅通过 `sm8750-policy-display-sleep-seq` 交由用户态桥接息屏）即可解决。
+   - **自动熄屏唤醒并发切登录会话 / 前摄超时（Pitfall #113 / #114）**：旧版 `EldenStatus` 与 `EldenUnlock` 在慢速会话交接时可能发起两次重叠切屏请求导致黑屏，或锁屏唤醒前摄超时遗留硬件锁；请通过独立 `EldenToolbox`「一键对齐」升级工具箱与配套内核。若仍偶发，重启后第一时间运行 `sudo bash scripts/collect_blackbox_logs.sh` 留存日志（重点看 `DW forceIdle` 与 `synchronize timed out`）。
+4. **BLE 蓝牙鼠标断连后无法自动回连、必须忽略设备重新配对（Pitfall #127，Issue #50）**：
+   - 旧版 `Sm8750Bluetooth` 提前更新扫描态标志且未正确区分扫描超时与增强连接事件，导致部分 BLE 鼠标（如雷蛇、英菲克等）休眠或断连后无法自动回连。升级至包含 Pitfall #127 修复的内核（`v1.0.3-elden` 及更新版本）即可；排查复现时执行 `sudo bash scripts/collect_blackbox_logs.sh` 即可自动采集 `le-reconnect` 相关状态。
 
 ---
 
@@ -173,6 +178,16 @@ scripts/restore_android_boot.sh --slot b --gpt4 <原厂gpt_main4.bin> --boot-img
 scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-oem [--restore-gpt <原厂gpt_main0.bin>]
 ```
 
+### 6.3 电脑端向导与 9008 握手常见报错（Pitfall #124 / #131 / #139 / #148） {#wizard-and-9008-errors}
+
+- **`Sahara 0x1` vs `Sahara 0x25`（Pitfall #139）**：
+  - **`Sahara 0x1`（超时 / 未应答）**：常见于进入 9008 后等待过久、经过 USB Hub 或插错短边口；请彻底拔线、长按「电源 + 音量减」关机后重新进入 9008，待向导提示已连接后**立即**重试。
+  - **`Sahara 0x25`（引导文件校验被拒）**：常见于误把改名的 `abl.elf` / `LinuxLoader` 当成 Firehose 引导文件传入（仅看文件大小无法辨别）；新版向导已自动校验 ELF 段、入口点与 Firehose 协议特征，请更换为对应 `SM8750` / `TB322FC` 的真实 Firehose 文件。
+- **Windows 设备管理器显示无驱动的 `QUSB_BULK_CID:...`，或装驱动时报 `pnputil /force` 退出码 1（Pitfall #131）**：
+  - 部分 Windows 10/11 环境拒绝高通官方安装包里的 `/force` 参数，且未装驱动的 `QUSB_BULK` 无法直接被 `qdl` 识别。**不要手动叠装多套第三方 9008 驱动**；请直接使用新版 `EldenWizard.exe` 内置的一键驱动安装（直接解包 WHQL 签名 `qcserlib.inf` 且免 `/force`）与一键 WinUSB 切换（退出时可一键还回 COM 口）。
+- **旧版向导报 `ModuleNotFoundError: No module named 'tomllib'` 或找不到同级脚本模块（Pitfall #124 / #148）**：
+  - macOS 系统自带 `/usr/bin/python3`（3.9.6）缺少 Python 3.11+ 的 `tomllib`，而 Windows 嵌入式 Python 默认处于隔离 `sys.path` 模式。请升级到新版 `EldenWizard.app` / `EldenWizard.exe`（已内置独立 Python 3.14 运行时与 `sys.path` 修正）。
+
 
 ---
 
@@ -202,6 +217,9 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
 - **症状**：ZUXOS `1.1.11.073`（或其它与 `.096` 触控固件不同的 ZUXOS 版本）已正常进入 macOS 桌面，串口中 `ErhaiTouch: trim 15 0e 00 23 65 03` 成功，但随后 SE-DMA 与 bit-bang 回退均报 `ErhaiTouch: boot state failed, raw RX 00` → `controller startup failed`，手指触摸完全无响应。
 - **根因**：旧版 `ErhaiTouch`（`Nt36536.cpp::download` 与 `Nt36536Protocol.h`）写死了 `.096` 固件的 ILM/DLM 长度与硬件 CRC32（`0x1fc2c`/`0xc9bbe411`、`0x158c0`/`0x47059e2f`），且 `loadImage()` 仅放行 `.096` 单一 SHA-256；而 `.073` 固件（`1f8c12e8...`）的 ILM 长度与 CRC32 为 `0x1f0a8`/`0xb4fdadf3`、DLM CRC32 为 `0x2d408d74`，导致 NT36536 硬件 CRC 校验失败拒绝启动。
 - **解决**：更新到 `v0.17.0-elden-toolkit5.2` 或更新版本的预编译内核包（`elden-prebuilt-kernel.tar.zst`）或补丁集（`Nt36536FwHeader.h`）：驱动已改为直接从 Novatek 二进制头部动态解析 ILM/DLM/INFO 分区表与 CRC，并支持三层联想触控固件鉴权（原生兼容 `.096`、`.073` 及未来任意 ZUXOS 版本，同时永久拦截一加 `nt36536-xn242.bin`）。重新组装 `BOOT.BIN` 并更新 `macos_esp` 即可恢复触控（无需重刷系统盘 `sda19` 或 `boot_a`）。
+- **补充场景（机内 3K 触控安装器亮屏且固件 `14/14` 全绿，但触控完全无响应，Pitfall #130 / Issue #55）**：
+  - 旧版安装器（如早期 `v1.0.2-elden`）里的 Linux 触控驱动 `novatek-nvt36xxx-spi.ko` 硬编码了单一 `PID 0x6097`，在较新批次的 ZUXOS（如 `.251` 固件 `PID 0x609f`）上会返回 `-19`（`-ENODEV`）拒载。
+  - **解决**：从 Releases 下载包含多批次 PID 修复的最新 `elden-installer-gki-v4.img`（按 SHA-256 核对，勿仅看旧版本号）重刷 6 秒安装器即可；临时也可通过长边口外接 USB 鼠标完成安装，或通过安装器 USB CDC ACM 诊断串口只读拉取 `dmesg` 与 `/run/erhai/setup.log` 确认报错。
 
 ### 7.4 登录后修改密码失败，日志报 `Access token exists and is already bound` / `Failed to add/update SEP credential`（Issue #13 / Pitfall #79）
 - **症状**：预置本地管理员账号已进入桌面、旧密码可正常解锁，但系统设置与 `passwd`/`dscl`/`sysadminctl` 改密全部失败；`sysadminctl -secureTokenStatus` 为 `DISABLED`，`diskutil apfs listUsers` 显示 `No cryptographic users`，`opendirectoryd` 报错 `Ownership not supported on this device.` → `Failed to create or bind access token: Access token exists and is already bound` → `Failed to add/update SEP credential` → `ODErrorCredentialsOperationFailed`。
@@ -260,15 +278,32 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
   2. **若当前仍为旧版 `stage0.bin`（出现「点 `Recovery mode` 或安卓请求 Recovery 后弹回 UniXNU 双系统菜单」）**：
      - **先试零刷机绕过**：若确认安卓已向 `misc` 写入 `boot-recovery` / `--wipe_data`，可在被弹回的 **UniXNU 双系统菜单里点选一次 Android**（写入 PMK8550 SDAM2 一次性直通标记并冷重启，使 Stage 0 直接放行给 `boot_a` 内核；若 `misc` 仍有效将直接进入原厂 Recovery）；
      - **100% 确定生效路径（完全保留 macOS 分区）**：先备份当前双系统 `boot`，再通过 9008 **仅将同版本原厂未 hook 的 `boot` 刷回活动槽**（**绝不要**还原 LUN0 分区表，`sda17..sda19` 的 macOS 原封不动）→ 重启即可直接进原厂 Recovery（或 Fastboot 选 `Recovery mode`）执行 `Wipe data/factory reset` 并确认安卓进入桌面 → 最后把双系统 `boot` 刷回活动槽即可。
+- **原厂 Recovery 清除范围提醒（Issue #87）**：不同 ZUXOS/Android 版本的原厂 Recovery 执行恢复出厂设置时，除格式化 `/data`（`sda16`）外，**还可能同时格式化 `/metadata`（实测 Android 17 `ZUXOS 2.5.10.038` 上对应 `sda13`）并重置 `memtag`**。请明确区分「本项目刷写脚本红线禁写 `sda1..sda15`」与「原厂 Recovery 自身执行的清数据操作」；该操作不会修改 LUN0 分区表，也不会触碰 `sda17..sda19` 上的 macOS 分区。
 
-### 7.7 开机菜单点 macOS 立即提示 `'macOS' returned: Not Found`（Boot Guard 触发 `BOOT.PREV.BIN` 缺失，Pitfall #151） {#boot-guard-not-found}
-- **症状**：开机菜单能正常显示 macOS / Android 卡片，安卓也能正常进入，但点 macOS 后**没有白色进度条**，顶部立即弹出 `'macOS' returned: Not Found`（即使底层故障已经修好也反复如此）。
-- **根因**：`macos_nvram` 分区前 8 KiB 保存着 Boot Guard 失败次数计数器。若新装机在首次成功进入 macOS 登录界面打卡之前连续启动失败或被强行断电 2 次（`boot_bin >= 2`），`DarwinLoader` 会触发防砖回退，改为加载 `\EFI\DARWIN\BOOT.PREV.BIN`。旧版首次装机 ESP 里只有 `BOOT.BIN` 没有 `BOOT.PREV.BIN`，因此直接返回 `EFI_NOT_FOUND` 并锁死在该提示。
+### 7.7 开机停在菜单报 `macOS failed twice in a row; automatic boot paused` 或点 macOS 提示 `'macOS' returned: Not Found`（Boot Guard 触发，Pitfall #151） {#boot-guard-not-found}
+- **症状**：
+  - **新版 3K 卡片菜单**：能看到 macOS / Android 卡片，顶部提示 `macOS failed twice in a row; automatic boot paused`（中文为「macOS 连续启动失败两次，已暂停自动启动」），点选 macOS 后没有白色进度条、立刻弹出 `'macOS' returned: Not Found`；
+  - **老版竖屏蓝条文字菜单（`version 0.1.0` / `Select an entry` / 不支持触控）**：说明 ESP 中的 `UniXNU.efi` 早于 `v1.0.1-elden`（不含 Y700 四代竖屏 `1904×3040` 软件 90° 旋转的 3K 触控选单）。平时单系统 `timeout = 0` 会直接跳过而看不见该界面，一旦触发 Boot Guard 就会停在该菜单并显示红字 `macOS failed twice in a row; automatic boot paused`。
+- **根因**：`macos_nvram` 分区前 8 KiB 保存着 Boot Guard 失败次数计数器。若新装机在首次成功进入 macOS 登录界面打卡（`boot-healthy`）之前连续启动失败或被强行断电 2 次（`boot_bin >= 2`），`DarwinLoader` 会触发防砖回退，改为加载 `\EFI\DARWIN\BOOT.PREV.BIN`。旧版首次装机 ESP 里只有 `BOOT.BIN` 没有 `BOOT.PREV.BIN`（或 `BOOT.PREV.BIN` 同样启动失败），就会暂停自动启动并报上述提示。
+- **先分清两类情况（用音量键/电源键或触控手动点一次 `macOS`）**：
+  1. **立刻闪出 `'macOS' returned: Not Found`** → 属于旧版缺 `BOOT.PREV.BIN` 导致的纯 Boot Guard 锁死，直接执行下方「一键无损修复」清零 `macos_nvram` 即可；
+  2. **能往下走但继续黑屏 / 卡进度条 / 反复重启** → 存在真实底层启动失败（若同时还是老版竖屏 `version 0.1.0` 菜单，说明整套镜像偏旧，重点对照上方 **§7.1 旧版 `disk.sparse`（Pitfall #74 / #118）** 或 **§12 OTA `disk.json` 种子失配（Pitfall #116）**，也可连长边口抓 `ERHAIDBG1` 串口日志），建议直接用最新版向导或 3K 触控安装器更新 `macos_esp`（会一并升级到新版 3K 触控菜单并补齐 `BOOT.PREV.BIN`）。
 - **小白一键无损修复（推荐，约 5 秒，绝不丢失任何系统与个人数据）**：
   1. 打开电脑端 **Elden 一键向导**（Windows 双击 `EldenWizard.exe` / macOS 双击 `EldenWizard.app`），在首页直接点 **「进不去 macOS / 提示 Not Found？一键修复」** 卡片；
   2. 跟着页面上的 2 步大白话提示操作：确认已选好 `prog_firehose_ddr.elf`（装过会自动填好）→ 平板彻底关机后只按住「音量加」插长边口连电脑 → 亮绿灯后点一次 **「一键自动检测并修复」**；向导会自动读取本机分区表定位 `macos_nvram`（适配 256G / 512G / 1TB 及任意多系统布局）、无损清零 8 MiB 启动保护分区、逐字节回读校验并**自动重启进入系统**。
   3. 命令行等价入口：`python3 elden.py reset-boot-guard`（或 `python3 scripts/elden_restore.py --reset-boot-guard --firehose <prog_firehose_ddr.elf>`）。
 - **源头防护**：最新版打包脚本（`prepare_stage2b.py`、`multiboot/esp_packager.py`）与平板机内安装器（`elden_on_device_engine.py`）已在首次装机时自动预置 `EFI/DARWIN/BOOT.PREV.BIN`（首次 OTA 时自动替换为旧版），并在机内「更新 macOS」后自动清零 `macos_nvram`，新装机用户不再触发此锁死。
+
+### 7.8 机内 3K 触控安装器下载卡死、HTTPS 证书报错与单槽安卓内核缺失（Pitfall #129 / #149 / #150 / #153） {#installer-network-and-seed}
+
+- **HTTPS 下载报 `SSL: CERTIFICATE_VERIFY_FAILED (certificate is not yet valid)`（Pitfall #129）**：
+  - 安装器启动时高通 PMIC RTC 时钟可能落后真实 UTC 时间，导致 TLS 证书被判尚未生效。新版安装器已内置多源 SNTP + 纯 HTTP `Date` 头自动校时，并在证书时间报错时自动重试；请先确认已连上可访问外网的 Wi-Fi 并使用最新版安装器镜像。
+- **下载 `elden-prebuilt-userland.tar.zst` 或 Linux 镜像卡死在 `0.0 MB/s` 不超时、不切源（Pitfall #153）**：
+  - 旧版安装器与向导使用阻塞式大块读取且缺少低速熔断，代理节点限速到 `1–2 KiB/s` 时会无限假死。新版已改用非累积 `read1` 滑动窗口低速检测（`< 32 KiB/s` 自动故障切换）、跨源 HTTP `Range` 断点续传，并为本仓库 Release 资源新增 `elden.0v0.live` 兜底；电脑端可在向导「网络下载加速与镜像设置 → 一键测速」切换线路，或在终端运行 `python3 elden.py --probe-mirrors` 测试可达性。
+- **未 OTA 过的单槽机或清槽后报「当前槽位缺少可核验的安卓内核」（Pitfall #150）**：
+  - 刷入安装器覆盖活动槽 `boot` 后，若备用槽为不可启动状态（`0x80`）且 ESP 尚无原厂内核备份，旧版会中止预检。新版向导与 `scripts/elden-installer-prep.py` 已在签名时自动把活动槽原厂安卓内核封装进 96 MiB 安装器尾部的 `ELDENSD1` 容器（不动备用槽与 LUN4 分区表），使用新版向导重刷安装器即可。
+- **锁 BL 预检提示缺少 AOSP `testkey`（Pitfall #149）**：
+  - 早期 `v1.0.4-elden` 安装器镜像曾漏打内置公开 `aosp_testkey_rsa4096.pem`，请从 Releases 下载最新版 `elden-installer-gki-v4.img` 并核对 SHA-256。
 
 ---
 
@@ -331,3 +366,54 @@ fi
 ```
 
 若 `runs` 未增加，检查禁用表、`com.apple.notifyd.matching` 和启动限流状态；若次数增加但连接仍卡住，检查日志中是否出现 `SSDaemon_Checkin success`。
+
+---
+
+## 10. Wi-Fi 连不上特定路由器或连上后假死断流（Pitfall #140 / #154 / #155） {#wifi-compat}
+
+- **症状**：部分 Wi-Fi 6 / HE160 路由器连不上、WPA2/WPA3 握手或重协商失败，或连接一段时间后图标仍显示已连接（仍在接收 beacon），但实际全部发包超时断流。
+- **近期已合入的三类修复**：
+  1. **TX 假死自动恢复与严格 AP/PMF 兼容（Pitfall #140）**：低 ACK 踢出后 beacon 存活可能掩盖站侧 TX 停滞；最新 `Sm8750Wifi` 已加入持续 WBM 发送进度检测、有冷却上限的自动恢复，并在主动重建链路前发送 Deauth（开启 PMF 时带 CCMP 保护），避免严格 AP 丢弃立即重连的 Auth 帧。
+  2. **握手帧与密钥下发顺序（Pitfall #154）**：修复高负载或同轮次下 EAPOL M4 被成对密钥（PTK）抢跑导致握手/重密钥失败的问题。
+  3. **HE160 / 5 GHz 信道表与 VHT/HT 能力协商（Pitfall #155）**：修正 HE160 误继承 `VHT80` 标志、按当前 RegDomain 上报完整 5 GHz 信道与 VHT/HT 能力，并在 AP 响应更窄频宽时安全回退至 HE80。
+- **处理与反馈**：通过机内 OTA 或电脑向导升级至包含最新 `Sm8750Wifi` 补丁的内核；若特定路由器仍复现，请第一时间执行 `sudo bash scripts/collect_blackbox_logs.sh` 并附上脱敏日志与路由器型号/频段/加密模式（WPA2/WPA3、PMF、是否开启 160 MHz）。
+
+---
+
+## 11. 外接显示器（DP / HDMI）分辨率、高刷与音频排障（Pitfall #112 / #125 / #126） {#external-display}
+
+- **切换外接显示器分辨率后画面冻结或黑屏（Pitfall #112）**：
+  - 切换到链路带宽不足或显示器不支持的分辨率时，旧版内核未回滚原时序且外屏 DMA 管线会无限重试。新版内核已加入模式切换失败自动回滚与重试上限保护；遇到旧版冻结时拔插一次 DP/扩展坞线缆并升级内核即可。
+- **HDMI 扩展坞接 1080p 120 Hz 显示器只能选 60 Hz（Pitfall #125，Issue #46）**：
+  - 部分 HDMI 扩展坞未在 EDID 中透传 CTA VIC 63（1080p120）时序。升级包含 Pitfall #125 修复的内核与 `EldenStatus` 后，可在确认链路兼容的前提下开启 `elden-dp-1080p120` 选项启用额外 1080p120 模式（拔线或带宽不足时自动撤回）。
+- **外接 DP / HDMI 显示器音频无法调节音量或静音（Pitfall #126，Issue #48）**：
+  - 旧版内核未给 DisplayPort 音频设备发布 CoreAudio 音量与静音控件；升级至 `v1.0.3-elden` 及更新版本内核后即可在系统音量滑块正常调节。
+
+---
+
+## 12. 机内 OTA 回滚、触控锁屏（`EldenUnlock`）与更新后权限失效（Pitfall #116 / #120 / #123） {#ota-unlock-tcc}
+
+- **机内 OTA 重启后卡进度条，随后自动回滚回旧版本（Pitfall #116 / #120）**：
+  - **原因**：机内无盘组装依赖 ESP 里的 `EFI/DARWIN/scan/disk.json` 计算持久化存储种子（`SHNGSEED2`）；若 `disk.json` 记录的逻辑容量与本机 `NativeRamBlock` 不一致（或早期 Linux 扫描漏计尾部 1 MiB 备 GPT 预留），新内核会拒绝挂载真实 Data 卷并触发 `BOOT.PREV.BIN` 自动回滚（数据无损）。
+  - **解决**：先用独立 `EldenToolbox`「一键对齐」把 `elden-ota` 与 `elden-self-update` 升级到最新版（已内置 `NativeRamBlock` 实时容量校验与自动校准）；若本机缺少历史装机扫描记录，请取回该平板本次装机产出的 `volumes` 扫描记录，或改用电脑向导执行「更新 macOS」。
+- **装完 `EldenUnlock` 设了 PIN/图案但锁屏还是原生界面，或锁屏冒出黑色无障碍键盘（Pitfall #123）**：
+  - 旧版 `EldenUnlock.app` 设完密码后不会自动切换 `system.login.console`（`AuthDB`），且未按 CFPreferences 正确抑制 LoginWindow 无障碍键盘。升级到最新版 `EldenUnlock` 后，首次设 PIN/图案会自动启用自绘锁屏并在应用内提供带密码校验的开关（也可随时运行 `/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh` 回退原生锁屏）。
+  - **安全红线**：**切勿在「未启用 `EldenUnlock` 且开启了锁屏密码」时关闭系统无障碍键盘**，否则锁屏时无法弹出任何软键盘输入密码。
+- **更新工具箱组件后，辅助功能 / 输入监控等权限突然失效**：
+  - 组件重新编译签名后若身份标识（`csreq`）变化，macOS 会认为其与原 TCC 授权记录不匹配。新版 `EldenToolbox` 与 `tools/install_elden_toolkit.sh` 已支持在更新时保留既有 TCC 签名标识并主动拉起系统原生权限弹窗；如遇旧版升级遗留权限异常，打开 `EldenToolbox` 自检权限，或在「系统设置 → 隐私与安全性 → 辅助功能 / 输入监控」中移除旧项后重新添加勾选即可。
+
+---
+
+## 13. 近期社区上报、尚在排查中的已知现象与临时规避 {#known-investigating}
+
+> 以下条目来自近期 GitHub 开放 Issue，**根因或修复尚未最终合入验证**，仅作现象对照与临时规避参考；复现时欢迎先运行 `sudo bash scripts/collect_blackbox_logs.sh` 附上脱敏日志协助定位。
+
+- **`EldenKeyboard` 后台驻留导致息屏无法进入自动休眠（Issue #83，主线 PR #84 已修复）**：
+  - 在 `v1.0.6-elden` 正式包上有实机反馈：`EldenKeyboard.app` 驻留后台时可能持续占用 `coreaudiod` 扬声器上下文（并连带触发 `elden-refreshd` 音频防休眠保护），导致息屏长时间不进入 `Idle Sleep` 并掉电。
+  - **处理与临时规避**：主线已通过 PR #84（`497b651`，空闲与睡眠时自动释放按键音音频会话）修复；尚在使用 `v1.0.6-elden` 旧版 `EldenKeyboard` 的用户，在升级到含该修复的版本前，长时间息屏待机前先退出 `EldenKeyboard.app` 即可规避。
+- **`s2idle state=3` 深睡期间纯 PD/PPS 充电异常（Issue #76，排查中）**：
+  - 实机反馈两类现象：① 先进入 `s2idle` 深睡再插充电器，可能锁死约 `14 V` 且 `IsCharging=0`，唤醒后仍净放电，**临时规避为重新拔插一次充电线**；② 亮屏正常 PPS 快充后再进入长时间深睡，可能几分钟后中途断充，唤醒后无需拔插约 8 秒自动恢复。
+- **连接 4K60 外接 DP 显示器时用 `EldenUnlock` 解锁瞬间仅剩背光假死（Issue #90，待对照验证）**：
+  - 社区报告在 `v1.0.3-elden` 下连接 4K60 DP 外屏后通过 `EldenUnlock` 解锁进入桌面瞬间可能内外屏假死；如遇到同类问题，建议先升级最新工具箱与内核并采集复现后的黑匣子日志反馈。
+- **`EldenKeyboard 3.4` 离线语音「按住说」按下无反应（Issue #88，排查中）**：
+  - 社区报告在 `v1.0.4-elden` 上模型已就位但按住「按住说」未触发录音；排查时请先确认麦克风权限与独立语音模型状态，并附带 `EldenKeyboard` 版本与系统日志反馈。

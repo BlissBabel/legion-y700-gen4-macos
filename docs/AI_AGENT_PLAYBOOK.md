@@ -12,7 +12,7 @@
 
 ## 老用户升级与下载排障
 
-已有 macOS 的机器先走本节。完整工具包和新版电脑向导附带 [安装器技能](../.agents/skills/elden-installer/SKILL.md)。在向导目录使用 `$elden-installer`，或让 AI 直接读本手册。先核对正在使用的包及命令帮助，v1.0.3 正式包早于监控与工具箱选源功能。
+已有 macOS 的机器先走本节。完整工具包和新版电脑向导附带 [安装器技能](../.agents/skills/elden-installer/SKILL.md)。在向导目录使用 `$elden-installer`，或让 AI 直接读本手册。先核对正在使用的包及命令帮助，`v1.0.3` 及更早正式包早于监控与工具箱选源功能。
 
 1. 在平板打开独立 EldenToolbox，选「组件与自启 → 检查组件更新 → 一键对齐」。工具箱、状态中心、悬浮键盘、触控锁屏、电源键桥接、机内 OTA 和震动工具独立记录版本。补齐工具箱及 OTA，更新或修复已装组件，保留本机较新版本、自启和锁屏设置，未装的可选组件按需选择。
 2. 对齐后单独确认系统更新。也可用工具箱或状态中心「检查系统更新」。缺少装机记录时取回这台平板本次装机的 volumes 目录，内核缺接口时走电脑向导。看到「已写入」后重启再核对当前实际运行版本。仅预装组件变化可以只更新组件。
@@ -49,7 +49,7 @@
 
 ### 1.1 宿主机体检
 
-在电脑仓库根目录启动新版图形向导 `python3 elden_gui.py`。另开终端运行 `python3 elden.py monitor` 获取一份 JSON，追加 `--watch` 可每轮间隔一秒持续输出，每行一份 JSON，按 Ctrl+C 结束。自定义工作目录时给两个命令传入相同的 `--work-dir`。已发布的 v1.0.3 向导缺少任务监控接口，请使用含本改动的源码启动。
+在电脑仓库根目录启动新版图形向导 `python3 elden_gui.py`。另开终端运行 `python3 elden.py monitor` 获取一份 JSON，追加 `--watch` 可每轮间隔一秒持续输出，每行一份 JSON，按 Ctrl+C 结束。自定义工作目录时给两个命令传入相同的 `--work-dir`。`v1.0.3` 及更早发布的向导缺少任务监控接口，请使用新版发布包或含本改动的源码启动。
 
 支持 stdio MCP 的客户端可使用下面的配置，把示例路径换成本机仓库内 `elden.py` 的绝对路径。电脑需装有 `uv`，首次运行会获取可选 MCP 依赖。普通 CLI 使用向导现有环境。
 
@@ -221,7 +221,7 @@ bash tools/install_elden_toolkit.sh --install all --autostart
    sudo reboot
    ```
    > `boot-switch` 支持目标：`macos` / `linux` / `android` / `menu` / `fastboot`（不支持直接跳 `recovery`）。
-2. 仅首次缩容后 Android Recovery 明确要求初始化数据时，核实备份、机型和用户清除数据的授权，再按对应系统的恢复流程处理。若切回安卓卡在拯救者开机动画、且插线时 VBUS 导致手按组合键失败：
+2. 仅首次缩容后 Android Recovery 明确要求初始化数据时，核实备份、机型和用户清除数据的授权，再按对应系统的恢复流程处理（注意：不同 ZUXOS/Android 版本的原厂 Recovery 执行恢复出厂设置时，除 `/data`（`sda16`）外还可能同时格式化 `/metadata`（`sda13`），详见 [Issue #87 / TROUBLESHOOTING.md §7.6.1](TROUBLESHOOTING.md#android-recovery-via-fastboot)，但不会动到 LUN0 分区表及 `sda17..sda19` 的 macOS）。若切回安卓卡在拯救者开机动画、且插线时 VBUS 导致手按组合键失败：
    - **新版 `stage0.bin`（含 Pitfall #156 GKI v4 `bootconfig` 识别）**：先进入 macOS（或开机 UniXNU 菜单选 Fastboot），在 macOS 运行 `sudo /usr/local/bin/boot-switch next fastboot && sudo reboot` 稳定停在 Fastboot，再选 `Recovery mode` 即可直通联想原厂 Recovery 执行 `Wipe data/factory reset`。
    - **旧版 `stage0.bin`（若选 `Recovery mode` 或 `misc` 含 `wipe_data` 时被 Stage 0 弹回 UniXNU 双系统菜单）**：根因是 TB322FC GKI v4 ABL 不发送 `androidboot.mode=recovery`，而是把 `androidboot.force_normal_boot=0` 写入 initrd 尾部 `bootconfig`（Recovery 时省略），旧版 Stage 0 仅查 `/chosen/bootargs` 会误判为正常启动。请先试在弹回的 UniXNU 菜单点一次 Android（借 SDAM2 直通放行给含 `misc` Recovery 的 `boot_a`）；若仍进不去，**在保留 LUN0 分区表和 `sda17..sda19` macOS 的前提下**，9008 仅临时刷回同版本原厂未 hook `boot`（先备份当前双系统 `boot`）→ 进原厂 Recovery 完成 `Wipe data/factory reset` 并确认安卓进桌面 → 再把双系统 `boot` 刷回活动槽。常规更新和进入动画后重启按第 6 节排查。
 
@@ -246,6 +246,7 @@ bash tools/install_elden_toolkit.sh --install all --autostart
 | --- | --- | --- |
 | **1–3 秒极速循环重启，长按电源键关不了机**（Pitfall #78） | 插着 USB 线时 VBUS 会把硬关机变成重启；或两条 `qdl` 命令未加 `-R` 中途复位；或电量欠压 | **立即拔掉双口全部 USB 线** → 长按「电源 + 音量减」10–12 秒 → **屏幕黑灭瞬间松手、只按住「音量加」**插长边口直连主板原生 USB 3–5 秒抢进 9008（或拔线按音量减卡 Fastboot 选 `Power off` 再进 9008）。详见 [`TROUBLESHOOTING.md §6.1`](TROUBLESHOOTING.md#recovery) |
 | **`qdl` 报 `Sahara Fail` 或无法握手** | 进 9008 超过握手超时窗口、经由 USB Hub、插了短边口或驱动冲突 | 确认长边口 + 主板原生 USB + 未叠装多套驱动；彻底拔线重进 9008 后**立刻**执行 `qdl` |
+| **开机停在菜单红字 `macOS failed twice in a row; automatic boot paused`（或老版竖屏 `version 0.1.0` 蓝条菜单），点 macOS 报 `'macOS' returned: Not Found`**（Pitfall #151） | `macos_nvram` Boot Guard 连续失败计数 ≥ 2，尝试回退 `BOOT.PREV.BIN` 缺失或同样失败；竖屏 `version 0.1.0` 菜单另表明 `UniXNU.efi` 早于 `v1.0.1-elden` | 先手动点一次 `macOS` 区分：① 立刻报 `Not Found` → 用电脑向导「重置 macOS 启动保护」（`python3 elden.py reset-boot-guard`）仅清零 8 MiB `macos_nvram` 无损脱困；② 能启动但仍黑屏/重启 → 连长边口查 `ERHAIDBG1` 并排查旧版 `disk.sparse`（#74/#118）或升级最新 `macos_esp`（一并更新新版 3K 触控 `UniXNU.efi` 与 `BOOT.PREV.BIN`）。详见 [`TROUBLESHOOTING.md §7.7`](TROUBLESHOOTING.md#boot-guard-not-found) |
 | **首次开机停在 `NativeRamBlock: persistent store refused` 或 `rootvnode is not set`**（Pitfall #74 / #118） | `--disk-size-mib` 未扣除 store 头块与位图块；或 Windows QFIL/`fh_loader` 刷旧版含 `> 4 GiB` `DONT_CARE` 空洞的 `disk.sparse` 触发 32 位溢出 | 用最新版 `scripts/elden_gpt_carve.py` 与 `scripts/prepare_stage2b.py` 重新打包并通过 `verify_release.py`，优先改用 `qdl` 刷写 |
 | **macOS 正常，切回 Android 触发 `188101c.remoteproc-spss` CrashDump**（Pitfall #115） | LUN0 存在 `0700` GUID 分区，破坏了 `SPSSDxe` 全盘唯一 `0700`（`modem_a`）的硬校验 | 在电脑向导点击「修复旧版共享盘」（或命令行 `python3 elden.py repair-shared-data` / `scripts/elden_restore.py --repair-shared-data`）仅将 `shared_data` 的 16 字节 Type GUID 修正为 Linux FS 并写回 44 KiB LUN0 GPT、自动重启；或在平板触控安装器执行「更新 / 重装 macOS」顺带原地自愈，不动系统盘与双系统数据 |
 | **首次切回 Android 后循环重启 / 卡拯救者动画 / Recovery 弹回双系统菜单**（Pitfall #156） | 缩容后首次未清 `userdata` 触发 `misc` 写 `wipe_data`；且旧版 `stage0.bin` 未识别 GKI v4 `bootconfig` 中 `androidboot.force_normal_boot` 缺失，把 Recovery 截回 UniXNU 菜单 | 先核实无 `0700` `shared_data` 且保留分区表与备份。新版 `stage0.bin` 可在 macOS 执行 `sudo /usr/local/bin/boot-switch next fastboot && sudo reboot` → Fastboot 选 `Recovery mode` 执行 `Wipe data/factory reset`；若旧版 `stage0.bin` 将 Recovery 弹回双系统菜单，可先在菜单点一次 Android 试探直通，或**仅刷回同版本原厂未 hook `boot`（绝不动 LUN0 分区表与 macOS）**进原厂 Recovery 清完并确认安卓进桌面后再刷回双系统 `boot`（循环重启本身不足以直接决定清除数据，请先核实备份） |
@@ -263,7 +264,8 @@ bash tools/install_elden_toolkit.sh --install all --autostart
 | --- | --- | --- |
 | **插着快充头依然充不进电甚至净放电** | 常见于**长边连着电脑 USB 口**（仅 5V / 500–900 mA）同时短边插快充头，高通 ADSP 强制「长边优先」取电导致短边不供电；或开启了固件 80% 限充 | 运行 `ioreg -rc ErhaiPower` 核查功率与 `FirmwareChargeCtrlEnable`；拔掉连电脑的 USB 线，单口直插 PD 快充（调试传文件改用 Wi-Fi SSH + 单口 PD 快充）。详见 [`TROUBLESHOOTING.md §8`](TROUBLESHOOTING.md#dual-usbc-charging) |
 | **锁屏后点密码框弹不出软键盘** | `EldenKeyboard` 是用户级进程，原生 LoginWindow 无法拉起它；常见于未安装/未启用 `EldenUnlock` 却提前关闭了原生无障碍键盘 | **不要直接强刷**：通过 SSH 连入平板安装并启用最新 `EldenUnlock`（`bash tools/install_elden_toolkit.sh --install unlock` 并在 `EldenUnlock.app` 设 PIN/图案），或临时关闭锁屏密码 / 外接 USB 键盘解锁；必要时可 `sudo /usr/local/bin/boot-switch next android && sudo reboot` 切回 Android |
-| **息屏/休眠唤醒有背光黑屏或异常硬重启** | 休眠唤醒链路、显示拓扑切换或外设睡眠状态异常 | 重新开机进桌面后**第一时间**跑 `sudo bash scripts/collect_blackbox_logs.sh` 导出三大硬件黑匣子（`sm8750_last_reset` / `sm8750_last_panic` / `sm8750_last_console`）；无法进桌面时通过长边口连接 `ERHAIDBG1` / `ERHAIDBG3` 实时硬件串口取日志（见 [`USB_HOST_DEBUG_SPEC.md`](USB_HOST_DEBUG_SPEC.md)） |
+| **息屏/休眠唤醒有背光黑屏或异常硬重启** | 休眠唤醒链路、显示拓扑切换、旧版内核仅息屏触发 `DW forceIdle`（Pitfall #152，已在 `v1.0.6` 修复）或外设睡眠状态异常 | 重新开机进桌面后**第一时间**跑 `sudo bash scripts/collect_blackbox_logs.sh` 导出三大硬件黑匣子（`sm8750_last_reset` / `sm8750_last_panic` / `sm8750_last_console`）；无法进桌面时通过长边口连接 `ERHAIDBG1` / `ERHAIDBG3` 实时硬件串口取日志（见 [`USB_HOST_DEBUG_SPEC.md`](USB_HOST_DEBUG_SPEC.md) 与 [`TROUBLESHOOTING.md §4`](TROUBLESHOOTING.md#sleep-powerkey-bt)） |
+| **Wi-Fi 连不上部分 Wi-Fi 6 / HE160 路由或连上后断流假死**（Pitfall #140 / #154 / #155） | 旧版驱动在低 ACK 踢出后 TX 停滞、EAPOL M4 与密钥乱序或 HE160 / 5 GHz 能力协商不兼容 | 升级至包含最新 `Sm8750Wifi` 修复的内核，复现时跑 `sudo bash scripts/collect_blackbox_logs.sh` 留存日志（详见 [`TROUBLESHOOTING.md §10`](TROUBLESHOOTING.md#wifi-compat)） |
 | **自动旋转与自动亮度失效**（Pitfall #82） | `macos_esp` 缺少 `EFI/DARWIN/erhai-sensors.pack` | 用 `ioreg -rc Sm8750Sensors -d 1` 确认 `sm8750-sensors-pack`；按 [`TROUBLESHOOTING.md §7.5`](TROUBLESHOOTING.md#fresh-install-sensors-pack) 在 macOS 机内原地补写（免 9008、不动系统盘） |
 | **系统设置改密码失败**（Pitfall #79） | 旧版 `board.toml` 缺 `no-effaceable-storage = 1` 遗留孤儿 `secureaccesstoken.plist` | 更新含修复的 `BOOT.BIN` 后按 [`TROUBLESHOOTING.md §7.4`](TROUBLESHOOTING.md#stage2b-store-and-uefi-fb) 无损清理孤儿 token 并重启 `opendirectoryd` |
 

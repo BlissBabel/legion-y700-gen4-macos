@@ -178,7 +178,7 @@ qdl -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml flash_stage2b_multib
 ### 7.1 Android 侧：缩容后格式化 `userdata` 一次
 - 如果已经进了安卓，且 `df -h /data` 仍显示旧容量，请先把个人数据备份到电脑，再进 Recovery 格式化。即使已用空间低于新容量，文件系统仍可能访问分区范围外的块。
 - 由于原厂加密的 `sda16`（`userdata`）尾部被缩容，**首次切回 Android 前必须进一次 Android Recovery 执行 `Format data / Wipe userdata`**，让文件级加密（FBE）尾元数据对齐新的 `sda16` 结束扇区。
-- Recovery 的 `Format data` **只格式化 `sda16`（`userdata`）**，不会动到 `sda17`（`macos_esp`）、`sda18`（`macos_nvram`）、`macos`、`linux_rootfs` 或 LUN4 `boot_a`。
+- 不同 ZUXOS/Android 版本的原厂 Recovery 菜单名称与清除范围略有差异：例如在 Android 17 `ZUXOS 2.5.10.038` 上执行恢复出厂设置时，原厂 Recovery 屏幕实测会同时格式化 `/data`（`sda16`）与 **`/metadata`（`sda13`）** 并重置 `memtag`（Issue #87）。请务必区分**本项目刷写脚本红线禁写 `sda1..sda15`** 与**原厂 Recovery 自身执行的清数据操作**，不可据此假设 `sda13` 内容不变。不过原厂 Recovery 的 `Format data` / `Wipe data/factory reset` 不会改动 LUN0 分区表，也不会动到 `sda17`（`macos_esp`）、`sda18`（`macos_nvram`）、`macos`、`linux_rootfs` 或 LUN4 `boot_a`。
 - 切回安卓后按正常首次开机走完 ZUXOS 向导即可，后续即可随时和 macOS / Linux 互切。
 
 ### 7.2 macOS 侧：首次开机与配套工具安装
