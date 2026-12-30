@@ -119,4 +119,4 @@ if ! launchctl print "$target" >/dev/null 2>&1; then
 fi
 repair kickstart -k "$target"
 if [ "$dry_run" -eq 1 ]; then exit 1; fi
-echo "已请求重启 $target，请确认客户端进入认证或显示桌面"
+echo "已请求重启 ${target}，请确认客户端进入认证或显示桌面"

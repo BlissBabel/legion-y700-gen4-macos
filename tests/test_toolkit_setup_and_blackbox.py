@@ -627,6 +627,14 @@ source "$0" --out report --skip-system-log --no-sanitize
             self.assertNotIn(value, report)
         self.assertTrue(report.rstrip().endswith("=== PID UID ELAPSED COMMAND ==="))
 
+    def test_no_unbraced_var_before_non_ascii_for_macos_bash32(self):
+        # macOS stock /bin/bash 3.2 treats high UTF-8 bytes immediately after $var as part of
+        # the variable name, causing `unbound variable` under `set -u` (e.g. `$target，`).
+        for rel in ("elden_screensharing_heal.sh", "collect_blackbox_logs.sh"):
+            text = (SCRIPTS_DIR / rel).read_text(encoding="utf-8")
+            bad = re.findall(r"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7f]", text)
+            self.assertEqual(bad, [], f"{rel}: unbraced $var before non-ASCII breaks macOS Bash 3.2: {bad}")
+
 
 if __name__ == "__main__":
     unittest.main()
