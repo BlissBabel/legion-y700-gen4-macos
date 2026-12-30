@@ -67,7 +67,11 @@ class TabletDownloads:
             raw = network._release_download_url(self.tag, name)
             return network.rewrite_github_url(raw, state.mirror_mode, state.custom_mirror_prefix), expected
         if self.assets is None:
-            with network._build_url_opener(state).open(network.OFFICIAL_INDEX, timeout=15) as response:
+            req = urllib.request.Request(
+                network.OFFICIAL_INDEX,
+                headers={"User-Agent": "elden-self-update/1.0"},
+            )
+            with network._build_url_opener(state).open(req, timeout=15) as response:
                 latest = json.loads(response.read(4 << 20))["releases"][0]
             tag = latest["tag"]
             if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*-elden", tag) or self.tag not in ("latest", tag):
@@ -94,7 +98,8 @@ class TabletDownloads:
         expected = releases.parse_prebuilt_sums(body.decode("utf-8"))
         manifest = "prebuilt-manifest.json"
         target, sha = self.resolve(state, manifest, expected[manifest])
-        with opener.open(target, timeout=15) as response:
+        req = urllib.request.Request(target, headers={"User-Agent": "elden-self-update/1.0"})
+        with opener.open(req, timeout=15) as response:
             data = response.read(65536)
         if hashlib.sha256(data).hexdigest() != sha:
             raise ValueError("系统更新清单与下载源不一致，请重试。")

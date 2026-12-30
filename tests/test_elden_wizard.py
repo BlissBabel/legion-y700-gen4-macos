@@ -1092,6 +1092,101 @@ class TestEldenWizardCore(unittest.TestCase):
             st_custom = wiz.WizardState(work_dir=str(wd), mirror_mode="custom", custom_mirror_prefix="https://my.mirror/")
             self.assertEqual(wiz.candidate_mirror_modes(st_custom), ["custom"])
 
+            # 5. P1-3: official mirror isolation on third-party URLs + Release fallback to elden.0v0.live
+            rel_url = (
+                "https://github.com/chenyuhao0628/legion-y700-gen4-macos/"
+                "releases/download/v1.0.6-elden/elden-installer-gki-v4.img"
+            )
+            third_party_url = "https://github.com/yzddmr6/onepluspad-2pro-macos/archive/deadbeef.tar.gz"
+            st_official = wiz.WizardState(work_dir=str(wd), mirror_mode="official")
+            self.assertEqual(
+                network.candidate_mirror_modes(st_official, third_party_url),
+                ["ghproxy_org", "wget_la", "hk_ghproxy", "direct"],
+            )
+            self.assertEqual(
+                network.candidate_mirror_modes(st_official, rel_url),
+                ["official", "ghproxy_org", "wget_la", "hk_ghproxy", "direct"],
+            )
+            st_ghp = wiz.WizardState(work_dir=str(wd), mirror_mode="ghproxy_org")
+            self.assertEqual(
+                network.candidate_mirror_modes(st_ghp, rel_url)[-1],
+                "official",
+            )
+            self.assertNotIn("official", network.candidate_mirror_modes(st_ghp, third_party_url))
+
+            # Third-party download under mirror_mode="official" uses ghproxy_org without degenerating to direct or clobbering official
+            tp_urls: list[str] = []
+
+            def fake_tp_dl(url, dst, **kw):
+                tp_urls.append(url)
+                dst.write_bytes(b"TARBALL")
+                return dst
+
+            with mock.patch.object(network, "_download_with_progress", side_effect=fake_tp_dl):
+                got_tp = network._download_github_with_fallback(
+                    third_party_url, wd / "upstream.tar.gz", state=st_official
+                )
+            self.assertEqual(got_tp.read_bytes(), b"TARBALL")
+            self.assertEqual(tp_urls, ["https://gh-proxy.org/" + third_party_url])
+            self.assertEqual(st_official.mirror_mode, "official")
+
+            # Desktop failover across all ghproxies + direct falls back to elden.0v0.live with User-Agent on manifest & Range
+            big_img = (b"IMG12345" * (512 * 1024)) + b"END"
+            big_sha = hashlib.sha256(big_img).hexdigest()
+            off_path = f"/downloads/v1.0.6-elden/{big_sha}/elden-installer-gki-v4.img"
+            manifest_bytes = json.dumps({
+                "releases": [{
+                    "tag": "v1.0.6-elden",
+                    "assets": [{
+                        "name": "elden-installer-gki-v4.img",
+                        "size": len(big_img),
+                        "sha256": big_sha,
+                        "path": off_path,
+                    }],
+                }],
+            }).encode("utf-8")
+            seen_uas: list[tuple[str, str | None]] = []
+
+            def fake_official_open(req, timeout=15.0):
+                u = req.full_url if hasattr(req, "full_url") else str(req)
+                ua = req.get_header("User-agent") if hasattr(req, "get_header") else None
+                seen_uas.append((u, ua))
+                if u == network.OFFICIAL_INDEX:
+                    r = io.BytesIO(manifest_bytes)
+                    r.status = 200
+                    r.headers = {"Content-Length": str(len(manifest_bytes))}
+                    return r
+                if u == network.OFFICIAL_SITE + off_path:
+                    rng = req.get_header("Range")
+                    s, e = map(int, rng.split("=")[1].split("-"))
+                    chunk = big_img[s : e + 1]
+                    r = io.BytesIO(chunk)
+                    r.status = 206
+                    r.headers = {
+                        "Content-Length": str(len(chunk)),
+                        "Content-Range": f"bytes {s}-{e}/{len(big_img)}",
+                    }
+                    return r
+                raise urllib.error.URLError("mirror down")
+
+            fake_opener = mock.Mock()
+            fake_opener.open.side_effect = fake_official_open
+            old_cache = network._OFFICIAL_MANIFEST_CACHE
+            try:
+                network._OFFICIAL_MANIFEST_CACHE = None
+                st_fail = wiz.WizardState(work_dir=str(wd), mirror_mode="ghproxy_org")
+                with mock.patch.object(network, "_build_url_opener", return_value=fake_opener):
+                    got_img = network._download_github_with_fallback(
+                        rel_url, wd / "elden-installer-gki-v4.img", state=st_fail, expected_sha256=big_sha
+                    )
+                self.assertEqual(got_img.read_bytes(), big_img)
+                self.assertEqual(st_fail.mirror_mode, "official")
+                off_reqs = [pair for pair in seen_uas if pair[0].startswith(network.OFFICIAL_SITE)]
+                self.assertEqual(len(off_reqs), 3)  # 1 manifest + 2 Range blocks
+                self.assertTrue(all(ua == "elden-wizard/1.0" for _, ua in off_reqs), off_reqs)
+            finally:
+                network._OFFICIAL_MANIFEST_CACHE = old_cache
+
     def test_monitor_boot_diagnosis_and_ai_report_privacy_redaction(self) -> None:
         """Module C: monitor.backup_status reports boot/diagnosis/shared_data_repair_ready, and
         GET /api/ai-report emits redacted diagnostics passing check_docs_and_pitfalls privacy regexes."""

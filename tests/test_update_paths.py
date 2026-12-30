@@ -44,7 +44,10 @@ class UpdatePaths(unittest.TestCase):
         self.work = self.root / "work"
 
     def remote(self, req, **kwargs):
-        return io.BytesIO(self.manifest if str(req).endswith(".json") else self.sums.encode())
+        url = getattr(req, "full_url", str(req))
+        if hasattr(req, "get_header"):
+            self.assertTrue(req.get_header("User-agent"), f"Missing User-Agent for {url}")
+        return io.BytesIO(self.manifest if url.endswith(".json") else self.sums.encode())
 
     def test_running_release_ignores_cache_stage_and_rollback(self):
         su = self.su
@@ -112,6 +115,8 @@ class UpdatePaths(unittest.TestCase):
             assets.append(dict(name=name, sha256=sha, path=f"/downloads/{tag}/{sha}/{name}"))
         def remote(req, **kwargs):
             url = getattr(req, "full_url", req)
+            if hasattr(req, "get_header"):
+                self.assertTrue(req.get_header("User-agent"), f"Missing User-Agent for {url}")
             if url == su.network.OFFICIAL_INDEX:
                 return io.BytesIO(json.dumps({"releases": [{"tag": tag, "assets": assets}]}).encode())
             return io.BytesIO(next(files[a["name"]] for a in assets if a["path"] and url == su.network.OFFICIAL_SITE + a["path"]))
@@ -251,6 +256,7 @@ class UpdatePaths(unittest.TestCase):
         dest.write_bytes(b"previous")
         ranges = []
         def get(req, **kwargs):
+            self.assertTrue(req.get_header("User-agent"), "Range request missing User-Agent")
             ranges.append(req.get_header("Range"))
             start, end = map(int, ranges[-1].split("=")[1].split("-"))
             response = io.BytesIO(body[start:end + 1])

@@ -2994,6 +2994,65 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             TAB._PREFERRED_GITHUB_MIRROR = old_pref
             TAB._OFFICIAL_MANIFEST_CACHE = old_cache
 
+    def test_recovery_has_no_kernel_detects_partlabel_and_custom_kernel(self) -> None:
+        """P1-1: _recovery_has_no_kernel reads partlabel_dir/recovery_{slot} and disables
+        STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT when custom recovery carries its own kernel."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pl = root / "by-partlabel"
+            pl.mkdir()
+
+            def _write_recovery_hdr(name: str, *, header_version: int, kernel_size: int) -> None:
+                hdr = bytearray(64)
+                hdr[0:8] = b"ANDROID!"
+                struct.pack_into("<I", hdr, 8, kernel_size)
+                struct.pack_into("<I", hdr, 40, header_version)
+                (pl / name).write_bytes(bytes(hdr))
+
+            # Missing recovery partition -> default True (stock GKI v4 assumption)
+            self.assertTrue(ENG._recovery_has_no_kernel("a", pl))
+
+            # Stock TB322FC GKI v4 ramdisk-only recovery (kernel_size == 0) -> True
+            _write_recovery_hdr("recovery_a", header_version=4, kernel_size=0)
+            self.assertTrue(ENG._recovery_has_no_kernel("a", pl))
+            self.assertTrue(ENG._recovery_has_no_kernel("_a", pl))
+
+            # Custom TWRP/kernel-bearing recovery (v4 or v3, kernel_size > 0) -> False
+            _write_recovery_hdr("recovery_a", header_version=4, kernel_size=0x100000)
+            self.assertFalse(ENG._recovery_has_no_kernel("a", pl))
+            _write_recovery_hdr("recovery_b", header_version=3, kernel_size=4096)
+            self.assertFalse(ENG._recovery_has_no_kernel("b", pl))
+
+            # Verify _prepare_multiboot threads cfg.partlabel_dir into _recovery_has_no_kernel
+            hydrated = root / "hydrated"
+            (hydrated / "boot-inputs").mkdir(parents=True)
+            for rel in ("stage0.bin", "boot-inputs/esp-shim.bin", "erhai-esp.fd", "UniXNU.efi"):
+                (hydrated / rel).write_bytes(b"X" * 64)
+            android_boot = root / "android_boot.img"
+            android_boot.write_bytes(b"A" * 64)
+            cfg = ENG.EngineConfig(
+                slot="a",
+                partlabel_dir=pl,
+                elden_repo=REPO_ROOT,
+                aosp_testkey=root / "missing.pem",
+            )
+            seen_flags: list[bool] = []
+
+            def fake_build(**kw):
+                seen_flags.append(bool(kw["bootconfig_require_force_normal_boot"]))
+                return {"have_android": True, "total_bytes": TAB.BOOT_PARTITION_BYTES}
+
+            import multiboot.boot_hook_elden as bhe
+
+            with (
+                mock.patch.object(bhe, "build_multiboot_boot_a", side_effect=fake_build),
+                mock.patch.object(bhe, "compose_bootshim_uefi", return_value=b"SHIM"),
+            ):
+                ENG._prepare_multiboot(cfg, hydrated, ("android", "macos"), android_boot, None, root / "out1.img", True)
+                _write_recovery_hdr("recovery_a", header_version=4, kernel_size=0)
+                ENG._prepare_multiboot(cfg, hydrated, ("android", "macos"), android_boot, None, root / "out2.img", True)
+            self.assertEqual(seen_flags, [False, True])
+
 
 if __name__ == "__main__":
     unittest.main()

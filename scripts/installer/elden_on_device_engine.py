@@ -826,19 +826,28 @@ def _atomic_write_esp_payload(esp_root: Path, assembled: dict) -> None:
         raise
 
 
-def _recovery_has_no_kernel(slot: str) -> bool:
+def _recovery_has_no_kernel(
+    slot: str,
+    partlabel_dir: Path = Path("/dev/disk/by-partlabel"),
+) -> bool:
     """Read-only check whether recovery_{a,b} is a GKI v3/v4 ramdisk-only partition (kernel_size==0).
 
     Returns True by default (stock TB322FC GKI v4), or False only when a readable
     recovery partition explicitly carries its own kernel (e.g. TWRP/custom recovery),
     so Stage 0 never mistakes normal boot for recovery when ABL omits force_normal_boot.
     """
-    dev = Path(f"/dev/block/by-name/recovery{slot}")
-    try:
-        with dev.open("rb") as fh:
-            hdr = fh.read(64)
-    except OSError:
-        return True
+    norm_slot = slot.lstrip("_")
+    hdr = b""
+    for dev in (
+        partlabel_dir / f"recovery_{norm_slot}",
+        Path(f"/dev/block/by-name/recovery_{norm_slot}"),
+    ):
+        try:
+            with dev.open("rb") as fh:
+                hdr = fh.read(64)
+            break
+        except OSError:
+            continue
     if len(hdr) >= 44 and hdr[:8] == b"ANDROID!":
         kernel_size = int.from_bytes(hdr[8:12], "little")
         header_version = int.from_bytes(hdr[40:44], "little")
@@ -883,7 +892,9 @@ def _prepare_multiboot(
         match_reference_rollback=True,
         unsigned_avb=(use_avb_key is None and unlocked),
         raw_only=False,
-        bootconfig_require_force_normal_boot=_recovery_has_no_kernel(cfg.resolved_slot()),
+        bootconfig_require_force_normal_boot=_recovery_has_no_kernel(
+            cfg.resolved_slot(), cfg.partlabel_dir
+        ),
     )
     if not mb_rep["have_android"] or mb_rep["total_bytes"] != ti.BOOT_PARTITION_BYTES:
         raise ValueError("多系统引导镜像未通过安卓内核或分区大小校验")

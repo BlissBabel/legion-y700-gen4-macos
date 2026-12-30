@@ -7,6 +7,7 @@ import concurrent.futures
 from contextvars import ContextVar
 from dataclasses import replace
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,11 @@ OFFICIAL_INDEX = OFFICIAL_SITE + "/api/v1/downloads/manifest"
 GITHUB_REPO = "chenyuhao0628/legion-y700-gen4-macos"
 DEFAULT_RELEASE_TAG = "v1.0.6-elden"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+_OFFICIAL_RELEASE_RE = re.compile(
+    rf"^https://github\.com/{re.escape(GITHUB_REPO)}/releases/"
+    r"(?:latest/download|download/(?P<tag>[^/]+))/(?P<name>[^/?#]+)$"
+)
+_OFFICIAL_MANIFEST_CACHE: dict[str, Any] | None = None
 
 
 MIRROR_PRESETS: dict[str, dict[str, str]] = {
@@ -204,15 +210,86 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def candidate_mirror_modes(state: WizardState) -> list[str]:
-    """Return ordered mirror modes to try (respecting explicit proxy/custom/offline)."""
+def _parse_official_release_asset(url: str) -> tuple[str, str] | None:
+    """Return (want_tag, filename) when url targets a Release asset of this repository."""
+    m = _OFFICIAL_RELEASE_RE.match(url)
+    if not m:
+        return None
+    return (m.group("tag") or "latest"), m.group("name")
+
+
+def _resolve_official_release_asset(
+    raw_url: str,
+    *,
+    state: WizardState | None,
+    expected_sha256: str | None = None,
+) -> tuple[str, str, int]:
+    """Resolve a repository Release asset URL against elden.0v0.live's signed manifest index."""
+    global _OFFICIAL_MANIFEST_CACHE
+    parsed = _parse_official_release_asset(raw_url)
+    if parsed is None:
+        raise ValueError("官网镜像仅支持本项目 Release 资产。")
+    want_tag, filename = parsed
+    if _OFFICIAL_MANIFEST_CACHE is None:
+        opener = _build_url_opener(state)
+        req = urllib.request.Request(OFFICIAL_INDEX, headers={"User-Agent": "elden-wizard/1.0"})
+        with opener.open(req, timeout=FAILOVER_SOCKET_TIMEOUT_S) as resp:
+            payload = json.loads(resp.read(4 << 20).decode("utf-8"))
+        releases = payload.get("releases") or []
+        if not releases or not isinstance(releases[0], dict):
+            raise ValueError("官网镜像清单格式异常（缺少 releases 条目）。")
+        latest = releases[0]
+        tag = str(latest.get("tag") or "")
+        if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*-elden", tag):
+            raise ValueError(f"官网镜像版本标签异常：{tag!r}")
+        assets = {
+            str(a["name"]): a
+            for a in (latest.get("assets") or [])
+            if isinstance(a, dict) and a.get("name")
+        }
+        _OFFICIAL_MANIFEST_CACHE = {"tag": tag, "assets": assets}
+
+    tag = _OFFICIAL_MANIFEST_CACHE["tag"]
+    if want_tag not in ("latest", tag):
+        raise ValueError(f"官网镜像尚未同步 {want_tag}（当前仅覆盖 {tag}）。")
+    asset = _OFFICIAL_MANIFEST_CACHE["assets"].get(filename)
+    if not isinstance(asset, dict):
+        raise ValueError(f"官网镜像缺少 {filename}。")
+    sha = str(asset.get("sha256") or "").lower()
+    path = f"/downloads/{tag}/{sha}/{filename}"
+    size = asset.get("size")
+    if (
+        not re.fullmatch(r"[0-9a-f]{64}", sha)
+        or asset.get("path") != path
+        or not isinstance(size, int)
+        or not (0 < size <= (2 << 30))
+    ):
+        raise ValueError(f"官网镜像条目 {filename} 校验元数据异常。")
+    if expected_sha256 and sha != expected_sha256.lower().strip():
+        raise ValueError(f"官网镜像 {filename} 摘要不匹配（{sha[:12]} != {expected_sha256[:12]}）。")
+    return f"{OFFICIAL_SITE}{path}", sha, size
+
+
+def candidate_mirror_modes(state: WizardState, raw_url: str = "") -> list[str]:
+    """Return ordered mirror modes to try (respecting explicit proxy/custom/offline).
+
+    When `raw_url` targets a Release asset of this repository, `official` (elden.0v0.live)
+    is honored as primary if configured and appended as a final failover source otherwise.
+    For third-party GitHub URLs (or omitted `raw_url`), `official` is skipped so a saved
+    `mirror_mode="official"` never degenerates into unaccelerated GitHub direct.
+    """
     cur = state.mirror_mode or "direct"
     if cur in ("proxy", "custom", "offline"):
         return [cur]
-    out: list[str] = [cur]
+    official_eligible = bool(raw_url and _parse_official_release_asset(raw_url) is not None)
+    out: list[str] = []
+    if cur != "official" or official_eligible:
+        out.append(cur)
     for m in MIRROR_FALLBACK_ORDER:
         if m not in out:
             out.append(m)
+    if official_eligible and "official" not in out:
+        out.append("official")
     return out
 
 
@@ -253,7 +330,10 @@ def _download_ranges(url: str, dst: Path, state: WizardState, size: int,
         for start in range(0, size, block):
             end = min(size, start + block) - 1
             want_len = end - start + 1
-            req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
+            req = urllib.request.Request(
+                url,
+                headers={"Range": f"bytes={start}-{end}", "User-Agent": "elden-wizard/1.0"},
+            )
             with opener.open(req, timeout=timeout_s) as resp:
                 if resp.status != 206 or resp.headers.get("Content-Range") != f"bytes {start}-{end}/{size}":
                     raise ValueError(f"{dst.name} 分段响应不匹配。")
@@ -313,17 +393,39 @@ def _download_github_with_fallback(
     """
     if state.mirror_mode == "offline":
         raise RuntimeError("离线模式下无法下载，请检查本地文件。")
-    modes = candidate_mirror_modes(state)
+    modes = candidate_mirror_modes(state, raw_url)
     last_err: Exception | None = None
     for idx, mode in enumerate(modes):
         has_fallback = idx + 1 < len(modes)
-        url = rewrite_github_url(raw_url, mode, state.custom_mirror_prefix)
         eff_state = replace(state, mirror_mode=mode)
         tok = _TRANSFER_OPTIONS.set((FAILOVER_SOCKET_TIMEOUT_S if has_fallback else 30.0, has_fallback))
         try:
-            download_verified(url, dst, state=eff_state, expected_sha256=expected_sha256,
-                              validator=validator, progress_cb=progress_cb)
-            if mode != state.mirror_mode:
+            if mode == "official":
+                url, resolved_sha, mirrored_size = _resolve_official_release_asset(
+                    raw_url,
+                    state=eff_state,
+                    expected_sha256=expected_sha256,
+                )
+                download_verified(
+                    url,
+                    dst,
+                    state=eff_state,
+                    expected_sha256=expected_sha256 or resolved_sha,
+                    validator=validator,
+                    progress_cb=progress_cb,
+                    mirrored_size=mirrored_size,
+                )
+            else:
+                url = rewrite_github_url(raw_url, mode, state.custom_mirror_prefix)
+                download_verified(
+                    url,
+                    dst,
+                    state=eff_state,
+                    expected_sha256=expected_sha256,
+                    validator=validator,
+                    progress_cb=progress_cb,
+                )
+            if mode != state.mirror_mode and state.mirror_mode in modes:
                 state.mirror_mode = mode
                 state.save()
                 print(c_yellow(f"  [自动切换镜像] 已自动切换并保存至 {mirror_status_label(state)}"))
@@ -331,7 +433,7 @@ def _download_github_with_fallback(
         except Exception as exc:
             last_err = exc
             if has_fallback:
-                label = MIRROR_PRESETS.get(mode, {}).get("label", mode)
+                label = mirror_status_label(eff_state)
                 print(c_yellow(f"  [镜像回退] {label} 下载 {dst.name} 失败（{exc}），自动尝试下一个源..."))
                 continue
         finally:
