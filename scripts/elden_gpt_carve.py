@@ -481,9 +481,13 @@ def remove_extra_partitions(primary: bytes, backup: bytes, numbers: set[int]) ->
     return result
 
 
-def export_shared_data_repair(primary: bytes, backup: bytes, output: Path, *,
-                              board_toml: Path = DEFAULT_BOARD_TOML) -> None:
-    """Issue #31. Export corrected copies of a matched GPT pair without regenerating the layout."""
+def repair_shared_data_gpt_pair(
+    primary: bytes,
+    backup: bytes,
+    *,
+    board_toml: Path = DEFAULT_BOARD_TOML,
+) -> tuple[bytes, bytes]:
+    """Issue #31. Repair legacy 0700 shared_data Type GUID in memory without regenerating layout."""
     info = inspect_lun0_gpt(primary, board_toml)
     validate_backup_gpt(primary, backup, info)
     parts = installed_partitions(info, allow_legacy_shared=True)
@@ -504,6 +508,13 @@ def export_shared_data_repair(primary: bytes, backup: bytes, output: Path, *,
     verified = inspect_lun0_gpt(main, board_toml)
     validate_backup_gpt(main, tail, verified)
     installed_partitions(verified)
+    return main, tail
+
+
+def export_shared_data_repair(primary: bytes, backup: bytes, output: Path, *,
+                              board_toml: Path = DEFAULT_BOARD_TOML) -> None:
+    """Issue #31. Export corrected copies of a matched GPT pair without regenerating the layout."""
+    main, tail = repair_shared_data_gpt_pair(primary, backup, board_toml=board_toml)
     if output.exists():
         raise FileExistsError(output)
     output.parent.mkdir(parents=True, exist_ok=True)

@@ -72,6 +72,16 @@ def stage_clean_gpt(stage: Path, primary: bytes, backup: bytes) -> Path:
     return xml
 
 
+def stage_repair_shared_data(stage: Path, primary: bytes, backup: bytes) -> Path:
+    """Stage BackupGPT + PrimaryGPT XML flipping ONLY legacy 0700 shared_data Type GUID to Linux FS."""
+    root = ET.Element("data")
+    _stage_gpt(root, stage, *gpt.repair_shared_data_gpt_pair(primary, backup))
+    xml = stage / "repair_shared_data.xml"
+    ET.indent(root)
+    ET.ElementTree(root).write(xml, encoding="utf-8", xml_declaration=True)
+    return xml
+
+
 def inspect_nvram_for_boot_guard_reset(primary: bytes, tail: bytes) -> dict:
     """Validate LUN0 Primary+Backup GPT and locate the exact 8 MiB macos_nvram partition (Pitfall #151)."""
     try:
@@ -191,7 +201,8 @@ def execute_plan(xml: Path, *, config: Path, qdl: str, firehose: Path | None,
                  serial: str, flash: bool, run, gpt4: Path | None = None,
                  clean_source: tuple[bytes, bytes] | None = None,
                  nvram_source: tuple[bytes, bytes] | None = None,
-                 recheck_slot: Callable[[], None] | None = None) -> None:
+                 recheck_slot: Callable[[], None] | None = None,
+                 keep_in_edl: bool = True) -> None:
     stage = xml.parent
     targets = ET.parse(xml).findall("program")
     verify = [sys.executable, str(SCRIPTS / "verify_release.py"), "--config", str(config),
@@ -221,7 +232,7 @@ def execute_plan(xml: Path, *, config: Path, qdl: str, firehose: Path | None,
 
     loader = stage_firehose_for_qdl(firehose, stage, dry_run=False)
     args = ["-s", "ufs"]
-    if clean_source is not None or recheck_slot is not None:
+    if (clean_source is not None and keep_in_edl) or recheck_slot is not None:
         args.append("-R")
     if serial:
         args.extend(["-S", serial])
@@ -270,6 +281,8 @@ def main() -> None:
     parser.add_argument("--serial", default=os.getenv("ELDEN_EDL_SERIAL", ""))
     parser.add_argument("--reset-boot-guard", action="store_true",
                         help="Reset ONLY 8 MiB macos_nvram Boot Guard counters (fixes 'macOS' returned: Not Found)")
+    parser.add_argument("--repair-shared-data", action="store_true",
+                        help="Repair ONLY legacy 0700 shared_data Type GUID in LUN0 GPT (fixes Android CrashDump)")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     config = Path(os.getenv("ELDEN_CONFIG", CONFIG))
@@ -289,6 +302,8 @@ def main() -> None:
         subprocess.run(cmd, check=True, **kwargs)
 
     if args.reset_boot_guard:
+        if (args.restore_gpt is None) != (args.gpt_backup is None):
+            raise ValueError("--restore-gpt 和 --gpt-backup 必须成对提供。")
         qdl = shutil.which("qdl")
         if not qdl and not args.dry_run:
             raise FileNotFoundError("qdl")
@@ -297,6 +312,15 @@ def main() -> None:
             if args.restore_gpt is not None and args.gpt_backup is not None:
                 primary = args.restore_gpt.read_bytes()
                 tail = args.gpt_backup.read_bytes()
+            elif args.dry_run:
+                if fh is None:
+                    raise ValueError("Missing Firehose loader")
+                stage_firehose_for_qdl(fh, tmp_dir, dry_run=True)
+                print(
+                    f"[DRY-RUN PASS] Boot Guard reset preview ready (loader: {fh.name}; "
+                    "will read LUN0 GPT, zero ONLY 8 MiB macos_nvram, verify SHA-256 readback, and reboot)"
+                )
+                return
             else:
                 if fh is None:
                     raise ValueError("Missing Firehose loader")
@@ -313,6 +337,46 @@ def main() -> None:
                 print(f"[DRY-RUN PASS] Boot Guard reset verified for macos_nvram LBA {meta['start_sector']} (8 MiB)")
             else:
                 print(f"PASS macos_nvram Boot Guard cleared (LBA {meta['start_sector']}, 8 MiB SHA-256 readback OK)")
+        return
+
+    if args.repair_shared_data:
+        if (args.restore_gpt is None) != (args.gpt_backup is None):
+            raise ValueError("--restore-gpt 和 --gpt-backup 必须成对提供。")
+        qdl = shutil.which("qdl")
+        if not qdl and not args.dry_run:
+            raise FileNotFoundError("qdl")
+        with tempfile.TemporaryDirectory(dir=work, prefix="repair-shared-") as tmp:
+            tmp_dir = Path(tmp)
+            if args.restore_gpt is not None and args.gpt_backup is not None:
+                primary = args.restore_gpt.read_bytes()
+                tail = args.gpt_backup.read_bytes()
+            elif args.dry_run:
+                if fh is None:
+                    raise ValueError("Missing Firehose loader")
+                stage_firehose_for_qdl(fh, tmp_dir, dry_run=True)
+                print(
+                    f"[DRY-RUN PASS] Legacy 0700 shared_data GPT repair preview ready (loader: {fh.name}; "
+                    "will read LUN0 GPT, flip ONLY shared_data 16 B Type GUID in BackupGPT+PrimaryGPT 44 KiB, "
+                    "verify SHA-256 readback, and reboot)"
+                )
+                return
+            else:
+                if fh is None:
+                    raise ValueError("Missing Firehose loader")
+                if not qdl:
+                    raise FileNotFoundError("qdl")
+                from elden_wizard.backup import read_lun0_pair
+                primary, tail = read_lun0_pair(tmp_dir, fh, qdl, run)
+            xml = stage_repair_shared_data(tmp_dir, primary, tail)
+            execute_plan(
+                xml, config=config, qdl=qdl or "qdl", firehose=fh if qdl else None,
+                serial=args.serial, flash=not args.dry_run, run=run,
+                clean_source=(primary, tail), keep_in_edl=False,
+            )
+            if args.dry_run:
+                print("[DRY-RUN PASS] Legacy 0700 shared_data GPT repair verified (BackupGPT + PrimaryGPT, 44 KiB)")
+            else:
+                print("PASS Legacy 0700 shared_data Type GUID repaired (44 KiB SHA-256 readback OK, rebooting)")
         return
 
     with tempfile.TemporaryDirectory(dir=work, prefix="restore-") as tmp:

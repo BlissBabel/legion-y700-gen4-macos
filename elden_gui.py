@@ -633,6 +633,7 @@ class JobRecord:
         self.out_dir = ""
         self.gpt_digest = ""
         self.slot_scan = None
+        self.shared_data_repair = False
         self.cancelled = False
         self.proc: subprocess.Popen | None = None
         self.lock = threading.Lock()
@@ -733,6 +734,7 @@ class WizardController:
                 self.state.firehose_path = str(fh)
         self.jobs: dict[str, JobRecord] = {}
         self.active_job_id: str | None = None
+        self.last_inspect: dict[str, Any] | None = None
         self.win_driver_switched_from_com: bool = False
         self.lock = threading.Lock()
 
@@ -845,12 +847,15 @@ class WizardController:
                     out["fw"] = {"ok": False, "error": msg[0]}
             else:
                 out["fw"] = {"ok": False, "error": f"找不到目录：{p}"}
+        with self.lock:
+            self.last_inspect = out
         return out
 
     def start_job(self, action: str, cfg: dict[str, Any]) -> str:
         uses_loader = action in ("backup_9008", "tablet_installer", "pc_install", "restore_android",
                                  "preview_clean_gpt", "clean_gpt", "preview_clean_slot", "clean_slot",
-                                 "preview_reset_boot_guard", "reset_boot_guard")
+                                 "preview_reset_boot_guard", "reset_boot_guard",
+                                 "preview_repair_shared_data", "repair_shared_data")
         if uses_loader and "firehose_path" in cfg:
             loader = str(cfg.get("firehose_path") or "").strip()
             if loader:
@@ -895,6 +900,8 @@ class WizardController:
                 self._exec_clean_gpt(job, cfg, dry_run=dry_run)
             elif job.action in ("preview_reset_boot_guard", "reset_boot_guard"):
                 self._exec_reset_boot_guard(job, cfg, dry_run=dry_run)
+            elif job.action in ("preview_repair_shared_data", "repair_shared_data"):
+                self._exec_repair_shared_data(job, cfg, dry_run=dry_run)
             elif job.action == "tablet_installer":
                 self._exec_tablet_installer(job, cfg, dry_run=dry_run)
             elif job.action == "pc_install":
@@ -945,7 +952,11 @@ class WizardController:
             job.summary = backup.OVERLAP_NOTICE
             job.log(job.summary)
         elif not dry_run and meta.get("shared_data_repair"):
-            job.summary = f"已备份当前 {self.state.slot.upper()} 槽和 GPT。检测到旧共享分区类型，修复副本位于 {meta['shared_data_repair']}，原备份未改动。"
+            job.shared_data_repair = True
+            job.summary = (
+                f"已备份当前 {self.state.slot.upper()} 槽和 GPT。检测到旧版 0700 共享分区类型（会导致切安卓崩溃），"
+                "可点击下方「一键无损修复旧版共享盘」5 秒修复（原备份未改动）。"
+            )
         else:
             job.summary = "已预览只读备份步骤。" if dry_run else f"已备份当前 {self.state.slot.upper()} 槽引导和分区表，文件已填入表单。{bdir}"
 
@@ -1091,6 +1102,60 @@ class WizardController:
         job.summary = (
             "已完成 macOS 启动保护重置并通过 8 MiB 全零回读校验，平板正在自动重启！"
             "现在开机菜单可直接点选 macOS 进入系统（所有系统与个人文件均完好保留）。"
+        )
+
+    def _exec_repair_shared_data(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
+        import elden_gpt_carve as gpt
+        import elden_restore
+
+        if dry_run:
+            job.summary = "预演流程：只读备份 LUN0 主尾表，核验是否存在旧版 0700 共享盘，仅改 16 字节类型 GUID 后写回 44 KiB GPT、逐字节回读并自动重启。"
+            job.log(job.summary)
+            return
+        fh = self._require_path(cfg.get("firehose_path", ""), "Firehose 引导文件", dry_run=False)
+        qdl = _resolve_qdl_executable()
+        if job.action == "preview_repair_shared_data":
+            folder = backup.new_backup_dir(self.work_dir)
+            job.out_dir = str(folder)
+            job.log(f"共享盘修复诊断备份：{folder}")
+            job.set_progress(25, "正在只读备份本机 LUN0 主表与尾表…")
+            primary, tail = backup.read_lun0_pair(folder, fh, qdl, job.run_subproc)
+            job.set_progress(70, "正在核验旧版 0700 shared_data 冲突与原厂保护区…")
+            gpt.repair_shared_data_gpt_pair(primary, tail)
+            info = gpt.inspect_lun0_gpt(primary)
+            shared = next(p for p in info["partitions"] if p["name"] == "shared_data")
+            shared_gib = shared["num_sectors"] * gpt.SECTOR_SIZE / (1 << 30)
+            job.gpt_digest = hashlib.sha256(primary + tail).hexdigest()
+            job.summary = (
+                f"本机 {info['sku_guess']}，检测到旧版 0700 共享分区 sda{shared['number']}（shared_data，{shared_gib:.1f} GiB）。"
+                "本次仅修正该分区 16 字节 Type GUID 并写回 44 KiB GPT，原厂保护区 sda1..sda15、boot 与双系统数据完全不动，完成后自动重启。"
+            )
+            return
+
+        preview = self.jobs.get(cfg.get("preview_id"))
+        if (cfg.get("confirm_flash") is not True
+                or not preview or preview.action != "preview_repair_shared_data" or preview.status != "done"
+                or not preview.gpt_digest):
+            raise ValueError("请先只读检测本机分区表，确认存在旧版 0700 共享盘后再修复。")
+        folder = Path(preview.out_dir)
+        job.out_dir = str(folder)
+        primary = (folder / "gpt_main0.bin").read_bytes()
+        tail = (folder / "gpt_backup0.bin").read_bytes()
+        if hashlib.sha256(primary + tail).hexdigest() != preview.gpt_digest:
+            raise ValueError("原始分区表备份已变化，请返回重新读取。")
+        job.log(f"共享盘修复诊断备份：{folder}")
+        job.set_progress(30, "正在生成 44 KiB 修复分区表并校验红线…")
+        with tempfile.TemporaryDirectory(dir=self.work_dir, prefix="repair-shared-") as tmp:
+            xml = elden_restore.stage_repair_shared_data(Path(tmp), primary, tail)
+            job.set_progress(60, "正在空跑校验、写前复核主尾表并写回 44 KiB 修复分区表…")
+            elden_restore.execute_plan(
+                xml, config=DEFAULT_CONFIG, qdl=qdl, firehose=fh, serial="", flash=True,
+                run=job.run_subproc, clean_source=(primary, tail), keep_in_edl=False,
+            )
+        self.update_state({"gpt_main0": "", "gpt_backup0": ""})
+        job.summary = (
+            "已完成旧版 0700 共享盘无损修复并通过 44 KiB SHA-256 回读校验，平板正在自动重启！"
+            "原厂保护区与双系统数据均完好保留，现在可正常切回安卓不再触发 remoteproc-spss CrashDump。"
         )
 
     def _exec_tablet_installer(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
@@ -1440,7 +1505,11 @@ class WizardController:
         job.run_subproc([qdl, "-s", "ufs", loader, *flash_xmls], cwd=bundle_dir, dry_run=False)
         job.summary = f"全部系统刷写完成！平板将自动重启进入新系统（刷机包留存于 {bundle_dir}）。"
         if is_mb:
-            job.summary += "安卓分区缩小后，首次进入安卓前请先在 Recovery 执行 Format data。"
+            job.summary += (
+                "安卓分区缩小后，首次进入安卓前请先在原厂 Recovery 执行 Wipe data/factory reset"
+                "（若卡安卓动画或盲按按键失败，可先开机进 macOS 执行 sudo /usr/local/bin/boot-switch next fastboot && sudo reboot 进入 Fastboot，"
+                "再用音量键选 Recovery mode 并按电源键确认）。"
+            )
 
     def _exec_update_macos(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
         fw_dir = self._require_path(cfg.get("fw_dir", ""), "本机固件目录", dry_run=dry_run, is_dir=True)
@@ -1635,6 +1704,23 @@ def create_gui_server(
                     since = 0
                 self._send_json(monitor.job_snapshot(job, since))
                 return
+            if parsed.path == "/api/ai-report":
+                if not self._check_csrf_and_origin():
+                    return
+                with ctrl.lock:
+                    job = ctrl.jobs.get(ctrl.active_job_id)
+                    last_inspect = ctrl.last_inspect
+                job_snap = monitor.job_snapshot(job, 0) if job is not None else {"source": "wizard", "status": "idle"}
+                self._send_json(
+                    monitor.build_ai_diagnostic_prompt(
+                        ctrl.work_dir,
+                        host_env=ctrl.env,
+                        job=job_snap,
+                        ui_inspect=last_inspect,
+                        release_tag=network.DEFAULT_RELEASE_TAG,
+                    )
+                )
+                return
             if parsed.path == "/api/job/status":
                 qs = parse_qs(parsed.query)
                 jid = (qs.get("id") or [""])[0]
@@ -1655,6 +1741,7 @@ def create_gui_server(
                         "next_idx": next_idx,
                         "summary": job.summary,
                         "slot_scan": job.slot_scan,
+                        "shared_data_repair": job.shared_data_repair,
                         "error": job.error,
                         "out_dir": job.out_dir,
                     }

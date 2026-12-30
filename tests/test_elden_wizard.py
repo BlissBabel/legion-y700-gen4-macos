@@ -1092,6 +1092,269 @@ class TestEldenWizardCore(unittest.TestCase):
             st_custom = wiz.WizardState(work_dir=str(wd), mirror_mode="custom", custom_mirror_prefix="https://my.mirror/")
             self.assertEqual(wiz.candidate_mirror_modes(st_custom), ["custom"])
 
+    def test_monitor_boot_diagnosis_and_ai_report_privacy_redaction(self) -> None:
+        """Module C: monitor.backup_status reports boot/diagnosis/shared_data_repair_ready, and
+        GET /api/ai-report emits redacted diagnostics passing check_docs_and_pitfalls privacy regexes."""
+        import http.client
+        import importlib.util
+        import threading
+        import elden_gpt_carve as gpt
+        import elden_gui as gui
+        from elden_wizard import backup as wiz_backup, monitor
+        from multiboot.gpt_planner import MultiBootSizing, carve_multiboot_gpt
+        from _gpt_fixtures import make_gpt4, make_synthetic_stock_lun0_gpt
+
+        cdp_spec = importlib.util.spec_from_file_location(
+            "check_docs_and_pitfalls_test_mod", REPO_ROOT / "scripts/check_docs_and_pitfalls.py"
+        )
+        assert cdp_spec and cdp_spec.loader
+        cdp = importlib.util.module_from_spec(cdp_spec)
+        cdp_spec.loader.exec_module(cdp)
+
+        sample_mac_home = "/" + "Users" + "/alice"
+        sample_win_home = "C:\\" + "Users" + "\\bob"
+        sample_lan_ip = ".".join(("192", "168", "1", "99"))
+        sample_hw_mac = ":".join(("aa", "bb", "cc", "dd", "ee", "ff"))
+
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            # 1. Diagnosis-only aborted backup run (active slot unbootable + path leak in raw diagnosis error)
+            diag_run = wd / "backups/20261201-000001-diag"
+            diag_run.mkdir(parents=True)
+            make_gpt4(diag_run / "gpt_main4.bin", "a", unbootable=True)
+            (diag_run / "diagnosis.json").write_text(
+                json.dumps(
+                    {
+                        "slots": {
+                            "boot_a": {"active": True, "unbootable": True, "successful": False, "retries": 0, "priority": 3},
+                            "boot_b": {"active": False, "unbootable": False, "successful": True, "retries": 0, "priority": 2},
+                        },
+                        "error": f"boot_a 为当前槽位但已标记为不可启动（unbootable）：{sample_mac_home}/secret/backup",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            st_diag = monitor.backup_status(wd)
+            self.assertEqual(st_diag["status"], "invalid")
+            self.assertEqual(st_diag["diagnosis"]["error_code"], "active_slot_unbootable")
+            self.assertTrue(st_diag["diagnosis"]["slots"]["boot_a"]["unbootable"])
+            self.assertNotIn(sample_mac_home, st_diag["diagnosis"]["error_summary"])
+            self.assertFalse(st_diag["shared_data_repair_ready"])
+
+            # 2. Complete backup run with legacy 0700 shared_data repair copy + OEM .259 boot_a.img
+            run2 = wd / "backups/20261201-000002-full"
+            run2.mkdir(parents=True)
+            stock = make_synthetic_stock_lun0_gpt()
+            mb = carve_multiboot_gpt(stock, ("android", "macos"), sizing=MultiBootSizing(android_gib=64, shared_gib=16))
+            info_mb = gpt.inspect_lun0_gpt(mb["primary_blob"])
+            shared_p = next(p for p in info_mb["partitions"] if p["name"] == "shared_data")
+            off = (shared_p["number"] - 1) * gpt.GPT_ENTRY_SIZE
+            esz = info_mb["num_entries"] * gpt.GPT_ENTRY_SIZE
+            lpri = bytearray(mb["primary_blob"])
+            lpri[2 * gpt.SECTOR_SIZE + off : 2 * gpt.SECTOR_SIZE + off + 16] = gpt.GUID_MS_BASIC_DATA.bytes_le
+            gpt._refresh_gpt_crc(lpri, 2 * gpt.SECTOR_SIZE, gpt.SECTOR_SIZE, esz)
+            lbak = bytearray(mb["backup_blob"])
+            lbak[off : off + 16] = gpt.GUID_MS_BASIC_DATA.bytes_le
+            gpt._refresh_gpt_crc(lbak, 0, gpt.BACKUP_GPT_BYTES - gpt.SECTOR_SIZE, esz)
+            (run2 / "gpt_main0.bin").write_bytes(bytes(lpri))
+            (run2 / "gpt_backup0.bin").write_bytes(bytes(lbak))
+            make_gpt4(run2 / "gpt_main4.bin", "a")
+            gpt.export_shared_data_repair(bytes(lpri), bytes(lbak), run2 / "shared-data-repair")
+            boot_a = run2 / "boot_a.img"
+            boot_a.write_bytes(b"ANDROID!" + b"\x00" * 4088)
+
+            oem_inspect_rep = {
+                "pubkey_sha1": "8fcb864f1234567890abcdef1234567890abcdef",
+                "rollback_index": 1738713600,
+                "signature_valid": True,
+                "passed": False,
+            }
+            monitor._BOOT_SUMMARY_CACHE.clear()
+            with (
+                mock.patch.object(wiz_backup, "classify_boot_image_content", return_value={"kind": "stock_android", "has_android_kernel": True}),
+                mock.patch.object(monitor, "_inspect_boot_avb_silent", return_value=oem_inspect_rep) as avb_spy,
+            ):
+                st_oem = monitor.backup_status(wd)
+                # Second call on unchanged boot_a.img hits LRU cache without re-running AVB inspection
+                st_oem_cached = monitor.backup_status(wd)
+            self.assertEqual(avb_spy.call_count, 1)
+            self.assertEqual(st_oem_cached["boot"], st_oem["boot"])
+            self.assertEqual(st_oem["status"], "complete")
+            self.assertTrue(st_oem["shared_data_repair_ready"])
+            self.assertTrue(st_oem["layout"]["legacy_shared_data"])
+            self.assertEqual(st_oem["boot"]["slot"], "a")
+            self.assertEqual(st_oem["boot"]["kind"], "stock_android")
+            self.assertTrue(st_oem["boot"]["has_android_kernel"])
+            self.assertEqual(st_oem["boot"]["avb_route"], "oem_key_259_or_358")
+            self.assertTrue(st_oem["boot"]["needs_oem_resign"])
+            self.assertEqual(st_oem["boot"]["rollback_index"], 1738713600)
+            self.assertTrue(st_oem["boot"]["signature_valid"])
+
+            # 2b. Verify multiboot_with_android recognition as well
+            monitor._BOOT_SUMMARY_CACHE.clear()
+            with (
+                mock.patch.object(
+                    wiz_backup,
+                    "classify_boot_image_content",
+                    return_value={"kind": "multiboot_with_android", "has_android_kernel": True},
+                ),
+                mock.patch.object(
+                    monitor,
+                    "_inspect_boot_avb_silent",
+                    return_value={
+                        "pubkey_sha1": wiz_backup.AOSP_TESTKEY_PUB_SHA1,
+                        "rollback_index": 0,
+                        "signature_valid": True,
+                        "passed": True,
+                    },
+                ),
+            ):
+                st_mb = monitor.backup_status(wd)
+            self.assertEqual(st_mb["boot"]["kind"], "multiboot_with_android")
+            self.assertEqual(st_mb["boot"]["avb_route"], "route1_aosp_rb0")
+            self.assertFalse(st_mb["boot"]["needs_oem_resign"])
+
+            # 2c. Narrow exception handling records redacted inspect_error instead of swallowing silently
+            monitor._BOOT_SUMMARY_CACHE.clear()
+            with mock.patch.object(
+                monitor,
+                "_inspect_boot_avb_silent",
+                side_effect=OSError(f"cannot read {sample_mac_home}/boot_a.img"),
+            ):
+                st_err = monitor.backup_status(wd)
+            self.assertIn("inspect_error", st_err["boot"])
+            self.assertNotIn(sample_mac_home, st_err["boot"]["inspect_error"])
+
+            # 2d. P0-1 regression: UNMOCKED real monitor.run() must emit clean JSON with zero stdout command/path leaks
+            from _gpt_fixtures import make_synthetic_android_v4_boot
+
+            monitor._BOOT_SUMMARY_CACHE.clear()
+            wd_real = Path(td) / "real-unmocked"
+            run_real = wd_real / "backups/20261201-000003-real"
+            run_real.mkdir(parents=True)
+            (run_real / "gpt_main0.bin").write_bytes(bytes(lpri))
+            (run_real / "gpt_backup0.bin").write_bytes(bytes(lbak))
+            make_gpt4(run_real / "gpt_main4.bin", "a")
+            boot_v4, _ = make_synthetic_android_v4_boot()
+            (run_real / "boot_a.img").write_bytes(boot_v4)
+            stdout_buf = io.StringIO()
+            with redirect_stdout(stdout_buf):
+                rc = monitor.run(wd_real, watch=False)
+            self.assertEqual(rc, 0)
+            raw_out = stdout_buf.getvalue()
+            self.assertNotIn("$ ", raw_out)
+            parsed_out = json.loads(raw_out)
+            self.assertEqual(parsed_out["backup"]["boot"]["slot"], "a")
+            self.assertIn(parsed_out["backup"]["boot"]["kind"], ("stock_android", "invalid"))
+            for pat, desc in cdp.PRIVACY_GENERIC_PATTERNS:
+                self.assertIsNone(pat.search(raw_out), f"Privacy leak ({desc}) in monitor.run stdout: {raw_out}")
+            self.assertNotIn(str(wd_real), raw_out)
+
+            # 3. Live /api/ai-report endpoint: auth check + oem_resign redaction + strict privacy scan
+            httpd, token, ctrl = gui.create_gui_server(work_dir=wd, port=0)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                job = gui.JobRecord("abcdef012345", "pc_install")
+                job.status = "error"
+                job.error = f"找不到文件：{sample_mac_home}/Downloads/prog_firehose_ddr.elf ({sample_lan_ip})"
+                job.log(f"$ qdl --secret {sample_mac_home}/private.elf")
+                job.log(f"serial=FAKE99887766 mac={sample_hw_mac}")
+                job.log(f"Failed reading {sample_win_home}\\Desktop\\boot_a.img")
+                job.log("Sahara error 0x25")
+                ctrl.jobs[job.job_id] = job
+                ctrl.active_job_id = job.job_id
+                ctrl.last_inspect = {
+                    "gpt": {"ok": True, "sku_gb": 512, "already_carved": True, "existing_systems": ["android", "macos"], "backup_checked": True, "shared": True, "legacy_shared_data": True, "unknown_partitions": []},
+                    "boot": {"ok": True, "route": {"route": "oem_key_259_or_358", "needs_oem_resign": True, "rollback_index": 1738713600}, "content": {"kind": "multiboot_with_android", "has_android_kernel": True}, "auto_found_stock_boot": f"{sample_mac_home}/secret/boot.img"},
+                    "fw": {"ok": True, "sensors_pack": f"{sample_mac_home}/fw/erhai-sensors.pack"},
+                    "oem_resign": {
+                        "needed": True,
+                        "stock_vbmeta": f"{sample_mac_home}/backups/vbmeta_a.img",
+                        "testkey_abl": f"{sample_mac_home}/Downloads/prog_firehose_ddr.elf",
+                        "abl_ok": False,
+                        "abl_msg": f"误选了 Firehose 引导文件：{sample_mac_home}/Downloads/prog_firehose_ddr.elf",
+                    },
+                }
+
+                # Unauthenticated request must be rejected with 403
+                conn = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
+                conn.request("GET", "/api/ai-report")
+                self.assertEqual(conn.getresponse().status, 403)
+                conn.close()
+
+                monitor._BOOT_SUMMARY_CACHE.clear()
+                with (
+                    mock.patch.object(wiz_backup, "classify_boot_image_content", return_value={"kind": "multiboot_with_android", "has_android_kernel": True}),
+                    mock.patch.object(monitor, "_inspect_boot_avb_silent", return_value=oem_inspect_rep),
+                ):
+                    conn2 = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=5)
+                    conn2.request("GET", "/api/ai-report", headers={"X-Elden-Token": token})
+                    resp = conn2.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    body = json.loads(resp.read().decode("utf-8"))
+                    conn2.close()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+            self.assertIn("report", body)
+            self.assertIn("prompt_text", body)
+            oem_out = body["report"]["ui_inspect"]["oem_resign"]
+            self.assertTrue(oem_out["needed"])
+            self.assertTrue(oem_out["has_stock_vbmeta"])
+            self.assertTrue(oem_out["has_testkey_abl"])
+            self.assertFalse(oem_out["abl_ok"])
+            self.assertIn("误选了 Firehose", oem_out["abl_msg"])
+            prompt_text = body["prompt_text"]
+            serialized = json.dumps(body, ensure_ascii=False)
+            for pat, desc in cdp.PRIVACY_GENERIC_PATTERNS:
+                self.assertIsNone(pat.search(serialized), f"Privacy leak ({desc}) in /api/ai-report: {serialized}")
+            for forbidden in (sample_mac_home, sample_win_home, sample_lan_ip, sample_hw_mac, "FAKE99887766", "private.elf"):
+                self.assertNotIn(forbidden, serialized)
+            self.assertIn("Sahara error 0x25", prompt_text)
+            self.assertIn("Erase All", prompt_text)
+            self.assertIn("sda1..sda15", prompt_text)
+            self.assertIn("修复旧版共享盘", prompt_text)
+            self.assertIn("boot-switch next fastboot", prompt_text)
+
+            # 4. P1-1 regression: elden_restore.py --repair-shared-data/--reset-boot-guard --dry-run
+            #    must succeed with PATH="" (no qdl) AND must never invoke qdl even when present on PATH
+            from firehose_fixture import make_loader
+
+            fh_loader = wd / "prog_firehose_ddr.elf"
+            fh_loader.write_bytes(make_loader())
+            no_path_env = {k: v for k, v in os.environ.items() if k != "PATH"}
+            no_path_env["PATH"] = ""
+            trap_bin = wd / "trap-bin"
+            trap_bin.mkdir()
+            trap_qdl = trap_bin / "qdl"
+            trap_qdl.write_text("#!/bin/sh\necho TRAP_QDL_CALLED >&2\nexit 99\n", encoding="utf-8")
+            trap_qdl.chmod(0o755)
+            trap_env = dict(no_path_env, PATH=str(trap_bin))
+
+            for flag in ("--repair-shared-data", "--reset-boot-guard"):
+                for label, env_case in (("empty-PATH", no_path_env), ("trap-qdl", trap_env)):
+                    res_cli = subprocess.run(
+                        [
+                            sys.executable,
+                            str(REPO_ROOT / "scripts/elden_restore.py"),
+                            flag,
+                            "--dry-run",
+                            "--workdir",
+                            str(wd),
+                            "--firehose",
+                            str(fh_loader),
+                        ],
+                        env=env_case,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(res_cli.returncode, 0, f"{flag} ({label}) failed: {res_cli.stdout}\n{res_cli.stderr}")
+                    self.assertIn("[DRY-RUN PASS]", res_cli.stdout)
+                    self.assertNotIn("TRAP_QDL_CALLED", res_cli.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

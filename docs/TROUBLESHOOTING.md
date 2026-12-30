@@ -245,8 +245,16 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
   1. TB322FC 原厂整机 6 个 LUN 中，**唯一**携带 GPT Type GUID `0700` Microsoft Basic Data（`EBD0A0A2-B9E5-4433-87C0-68B6B72699C7`）的分区是 LUN4 活动槽 **`modem_a`**（FAT16，存放 `\image\spss*`）。
   2. 原厂 `uefi_a` 中的 `SPSSDxe.efi`（`SPSSLib_BuildLoadCfg`）构造 PIL 请求加载 `\image\spss` 时，**只填了 `PartiGuid = 0700`**，未填 `PartiLabel` 与 `PartiRootGuid`（跨全盘 LUN 扫描）；随后 `PILDxe.efi::MountFatPartition` 设 `MaxHandles = 2` 并硬性校验匹配句柄数 **`== 1`**（`cmp w8, #1`），否则直接返回 `EFI_NOT_FOUND`。
   3. 旧版多系统工具为 `--shared-gib` 切出的 LUN0 `shared_data`（以及研发占位 `all-5os-lab` 的 `windows`）分配了 `0700`，导致全盘同时存在 2 个 `0700` 分区，UEFI 阶段 `SPSSDxe` 加载失败，进入安卓内核后 `188101c.remoteproc-spss` 触发 CrashDump。
-- **免重刷系统盘的快速修复**：
-  - 更新到最新版仓库（`gpt_planner.py` 已将 `shared_data` 改为 `0FC63DAF-8483-4772-8E79-3D69D8477DE4`，`doctor` 硬拦截非研究 LUN0 `0700` 分区），用原有相同的 `--android-gib` / `--shared-gib` 参数重新运行 `scripts/elden_multiboot.py plan`（或去掉 `--shared-gib` / 避免 `all-5os-lab`），**仅通过 9008 刷写新的 44 KiB `flash_gpt0_multiboot.xml`**（不动 `macos` 系统盘与 `userdata`）即可恢复原厂安卓正常启动。
+- **免重刷系统盘的一键无损修复（推荐，约 5 秒，保留双系统与全部数据）**：
+  1. **电脑端一键向导**：打开 `Elden一键向导`，在首页底部点击 **「修复旧版共享盘（解决切安卓 CrashDump）」**（或在体检提示检测到旧版 0700 共享盘时直接点黄框内的一键修复按钮），进 9008 后只读备份原表、仅修改 `shared_data` 的 16 字节 Type GUID（改为 `0FC63DAF-8483-4772-8E79-3D69D8477DE4`）、写回 44 KiB 主尾表（`BackupGPT` + `PrimaryGPT`）并逐字节回读校验后自动重启，全程绝不触碰 `sda1..sda15`、引导与双系统数据；
+  2. **命令行等价入口**：`python3 elden.py repair-shared-data`（或 `python3 scripts/elden_restore.py --repair-shared-data --firehose <prog_firehose_ddr.elf>`）；
+  3. **平板触控安装器顺带自愈**：老用户使用新版 3K 触控安装器执行 **「更新 macOS」** 或 **「重装 macOS」** 时，检测到旧版 `0700` `shared_data`（且无重叠/未知分区冲突）会自动原地修正这 16 字节 GUID。
+
+### 7.6.1 双系统缩容后卡拯救者安卓动画、手按组合键进不去原厂 Recovery 怎么办？ {#android-recovery-via-fastboot}
+- **根因**：缩小 Android `userdata` 后首次进安卓前需要在联想原厂 Recovery 执行一次 `Wipe data/factory reset`；但插着 USB 线时 PMIC 检测到 VBUS 会把硬关机变成重启，盲按实体组合键极易失败，且 `boot-switch` 不支持直接跳 `recovery`。
+- **免盲按标准两步法（零保护区写入，100% 稳定）**：
+  1. **进入 Fastboot**：能进开机 UniXNU 菜单或 macOS 时，在 macOS 终端运行 `sudo /usr/local/bin/boot-switch next fastboot && sudo reboot`（或在 `EldenStatus` / UniXNU 菜单选 Fastboot），平板会通过 PMK8550 `SDAM 0x71` 硬件寄存器 100% 稳定停在 Fastboot 界面（完全避开插线 VBUS 无法关机的坑）；
+  2. **转入原厂 Recovery 并格式化**：在 Fastboot 界面按音量键选中 **`Recovery mode`**，按电源键确认即可进入联想原厂 Recovery，执行 **`Wipe data/factory reset`** 后重启即可正常进入安卓（动手前请确保安卓个人数据已备份）。
 
 ### 7.7 开机菜单点 macOS 立即提示 `'macOS' returned: Not Found`（Boot Guard 触发 `BOOT.PREV.BIN` 缺失，Pitfall #151） {#boot-guard-not-found}
 - **症状**：开机菜单能正常显示 macOS / Android 卡片，安卓也能正常进入，但点 macOS 后**没有白色进度条**，顶部立即弹出 `'macOS' returned: Not Found`（即使底层故障已经修好也反复如此）。

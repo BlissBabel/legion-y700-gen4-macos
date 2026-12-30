@@ -31,6 +31,7 @@ for _p in (str(THIS_DIR), str(SCRIPTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import elden_gpt_carve as gpt  # noqa: E402
 import elden_tablet_install as ti  # noqa: E402
 from elden_gpt_carve import boot_slot_status, check_install_slot, read_lun4_entries, scan_disk_bytes, set_scan_disk_size
 from elden_boot_source import (
@@ -1191,6 +1192,34 @@ def run_on_device_install(
                 ops.set_lun0_ro(False)
             emit(steps_map["partition"], 49, 200)
 
+        # Heal legacy 0700 shared_data Type GUID BEFORE Stage 4 APFS writes & Stage 5 ESP mount
+        # so blockdev --rereadpt never runs between sda19 store_commit and sda17 mount.
+        shared_data_repaired = False
+        if (
+            cfg.mode in ("update", "reinstall-macos")
+            and plan_check.get("legacy_shared_data")
+            and not overlap
+            and not plan_check.get("unknown_partitions")
+        ):
+            repaired_pri, repaired_bak = gpt.repair_shared_data_gpt_pair(
+                plan_check["original_primary_gpt_bytes"],
+                plan_check["original_backup_gpt_bytes"],
+                board_toml=board_toml,
+            )
+            repaired_info = gpt.inspect_lun0_gpt(repaired_pri, board_toml=board_toml)
+            repair_plan = {
+                "original_primary_gpt_bytes": plan_check["original_primary_gpt_bytes"],
+                "original_backup_gpt_bytes": plan_check["original_backup_gpt_bytes"],
+                "primary_gpt_bytes": repaired_pri,
+                "backup_gpt_bytes": repaired_bak,
+                "backup_start_lba": int(repaired_info["last_usable_lba"]) + 1,
+            }
+            ti.apply_carved_gpt(cfg.lun0_dev, repair_plan, dry_run=cfg.dry_run, board_toml=board_toml)
+            if not cfg.dry_run:
+                ops.refresh_partlabels()
+                ops.set_lun0_ro(False)
+            shared_data_repaired = True
+
         # ---- STAGE 3.5: MAINLINE LINUX DEPLOYMENT (triple-boot install only) ----
         linux_result: dict | None = None
         if repartition and "linux" in target_systems:
@@ -1342,6 +1371,7 @@ def run_on_device_install(
             "linux_installed": bool(linux_result and linux_result.get("ok")),
             "linux_result": linux_result,
             "touch_fw_staged": bool(assembled.get("touch_fw")),
+            "shared_data_repaired": shared_data_repaired,
             "fw_warnings": fw_warnings,
             "carve_layout": carve_layout,
         }

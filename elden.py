@@ -842,6 +842,29 @@ def flow_reset_boot_guard(state: WizardState, *, dry_run: bool = False) -> int:
     return 0
 
 
+def flow_repair_shared_data(state: WizardState, *, dry_run: bool = False) -> int:
+    print_banner("一键无损修复旧版 0700 共享盘（解决切安卓 remoteproc-spss CrashDump）")
+    print("  说明：仅修改 LUN0 GPT 中 shared_data 分区的 16 字节类型 GUID（0700 → Linux FS），")
+    print("        只写 44 KiB 分区表（BackupGPT + PrimaryGPT），绝不触碰 sda1..sda15、boot 与双系统数据。")
+    firehose = ask_firehose("指定 Firehose 引导文件", state, dry_run=dry_run)
+    cmd_base = [
+        sys.executable,
+        str(SCRIPTS_DIR / "elden_restore.py"),
+        "--repair-shared-data",
+        "--workdir", str(state.work_dir),
+        "--firehose", str(firehose),
+    ]
+    if dry_run:
+        run_cmd([*cmd_base, "--dry-run"], dry_run=True)
+        return 0
+    if input("\n请让平板进入 9008 后输入 YES 开始无损修复旧版共享盘（完成后自动重启）: ").strip() != "YES":
+        print(c_yellow("已取消操作，未对平板进行任何写入。"))
+        return 0
+    run_cmd(cmd_base, dry_run=False)
+    print(c_green("PASS 旧版 0700 共享盘类型已修正并通过 44 KiB SHA-256 回读校验，平板正在自动重启！"))
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Flow 5: Read-Only Doctor & Troubleshooting Toolbox
 # ---------------------------------------------------------------------------
@@ -988,7 +1011,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "action",
         nargs="?",
-        choices=("menu", "install", "tablet-installer", "update", "toolkit", "restore", "reset-boot-guard", "doctor", "mirror", "monitor", "mcp"),
+        choices=("menu", "install", "tablet-installer", "update", "toolkit", "restore", "reset-boot-guard", "repair-shared-data", "doctor", "mirror", "monitor", "mcp"),
         default="menu",
         help="默认 menu 打开交互菜单，monitor 输出只读 JSON，mcp 启动只读 stdio 服务",
     )
@@ -1041,6 +1064,8 @@ def main(argv: list[str] | None = None) -> int:
         return flow_restore_android(state, dry_run=args.dry_run)
     if args.action == "reset-boot-guard":
         return flow_reset_boot_guard(state, dry_run=args.dry_run)
+    if args.action == "repair-shared-data":
+        return flow_repair_shared_data(state, dry_run=args.dry_run)
     if args.action == "doctor":
         return flow_doctor(state, env_info, dry_run=args.dry_run)
     if args.action == "mirror":
@@ -1061,6 +1086,7 @@ def main(argv: list[str] | None = None) -> int:
                 ("toolkit", "安装 / 更新平板配套小工具（EldenStatus 一键切系统、软键盘等）"),
                 ("restore", "1 分钟无损恢复原厂单系统安卓"),
                 ("reset-boot-guard", "一键重置 macOS 启动保护（修复开机菜单 'macOS' returned: Not Found）"),
+                ("repair-shared-data", "修复旧版 0700 共享盘（解决切安卓 CrashDump，无损保留双系统）"),
                 ("doctor", "只读体检与排错工具箱（备份/固件体检、拉黑匣子日志）"),
                 ("mirror", "网络与镜像源设置（国内 GitHub 加速 / 本地代理 / 一键测速 / 离线模式）"),
                 ("quit", "退出向导"),
@@ -1083,6 +1109,8 @@ def main(argv: list[str] | None = None) -> int:
                 flow_restore_android(state, dry_run=args.dry_run)
             elif choice == "reset-boot-guard":
                 flow_reset_boot_guard(state, dry_run=args.dry_run)
+            elif choice == "repair-shared-data":
+                flow_repair_shared_data(state, dry_run=args.dry_run)
             elif choice == "doctor":
                 flow_doctor(state, env_info, dry_run=args.dry_run)
             elif choice == "mirror":

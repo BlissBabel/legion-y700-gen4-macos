@@ -452,6 +452,8 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
             ("clean_gpt", {"confirm_flash": True, "confirm_erase": True}),
             ("preview_reset_boot_guard", {}),
             ("reset_boot_guard", {"confirm_flash": True}),
+            ("preview_repair_shared_data", {}),
+            ("repair_shared_data", {"confirm_flash": True}),
             ("update_macos", {"ota_channel": "dbg3", "ssh_host": "user@tablet.local"}),
             ("tablet_installer", {"slot": "a", "unlocked_bl": False}),
             ("pc_install", {"preset": "android-linux-macos", "android_gib": 128, "linux_gib": 96, "include_linux_rootfs": True}),
@@ -1072,6 +1074,169 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
             (folder / "gpt_backup0.bin").write_bytes(bytes(len(source[1])))
             tampered = self._run_job_to_completion("reset_boot_guard", request)
             self.assertIn("备份已变化", tampered["error"])
+
+    def test_repair_shared_data_preview_confirmation_and_gpt_only(self):
+        import shutil
+        import subprocess
+        import xml.etree.ElementTree as ET
+        from unittest import mock
+        import elden_gpt_carve as gpt
+        from elden_wizard import slot_cleanup
+        from multiboot.gpt_planner import MultiBootSizing, carve_multiboot_gpt
+        from _gpt_fixtures import make_gpt4, make_synthetic_stock_lun0_gpt
+
+        stock = make_synthetic_stock_lun0_gpt()
+        # 1. Normal 19-partition carved GPT (no shared_data / no 0700) must be politely rejected
+        carved_19 = gpt.carve_lun0_gpt(stock, userdata_gib=64)
+        clean_pair = (carved_19["primary_blob"], carved_19["backup_blob"])
+
+        # 2. Construct a dual-boot GPT with legacy 0700 (GUID_MS_BASIC_DATA) shared_data
+        mb = carve_multiboot_gpt(
+            stock,
+            ("android", "macos"),
+            sizing=MultiBootSizing(android_gib=64, shared_gib=16),
+        )
+        info_mb = gpt.inspect_lun0_gpt(mb["primary_blob"])
+        shared_part = next(p for p in info_mb["partitions"] if p["name"] == "shared_data")
+        offset = (shared_part["number"] - 1) * gpt.GPT_ENTRY_SIZE
+        ent_size = info_mb["num_entries"] * gpt.GPT_ENTRY_SIZE
+
+        legacy_pri = bytearray(mb["primary_blob"])
+        legacy_pri[2 * gpt.SECTOR_SIZE + offset : 2 * gpt.SECTOR_SIZE + offset + 16] = gpt.GUID_MS_BASIC_DATA.bytes_le
+        gpt._refresh_gpt_crc(legacy_pri, 2 * gpt.SECTOR_SIZE, gpt.SECTOR_SIZE, ent_size)
+
+        legacy_bak = bytearray(mb["backup_blob"])
+        legacy_bak[offset : offset + 16] = gpt.GUID_MS_BASIC_DATA.bytes_le
+        gpt._refresh_gpt_crc(legacy_bak, 0, gpt.BACKUP_GPT_BYTES - gpt.SECTOR_SIZE, ent_size)
+        legacy_pair = (bytes(legacy_pri), bytes(legacy_bak))
+
+        # Sanity: legacy pair is detected as legacy_shared_data and rejected by strict installed_partitions()
+        with self.assertRaisesRegex(ValueError, "shared_data"):
+            gpt.installed_partitions(gpt.inspect_lun0_gpt(legacy_pair[0]))
+
+        loader = self.work_dir / "prog_firehose_ddr.elf"
+        loader.write_bytes(make_loader())
+        cfg = {"firehose_path": str(loader)}
+        live = clean_pair
+        events: list[str] = []
+        written_blobs: dict[str, bytes] = {}
+
+        def qdl(job, cmd, *, cwd=None, dry_run=False):
+            self.assertFalse(dry_run)
+            if cmd[0] == sys.executable:
+                self.assertIn("--custom-gpt", cmd)
+                self.assertNotIn("--allow-boot-a", cmd)
+                xml = Path(cmd[cmd.index("--xml") + 1])
+                progs = list(ET.parse(xml).getroot())
+                self.assertEqual([p.get("label") for p in progs], ["BackupGPT", "PrimaryGPT"])
+                subprocess.run(cmd, check=True, capture_output=True)
+                events.append("verify")
+                return
+            if cmd[-1] == "read_lun0.xml":
+                self.assertIn("-R", cmd)
+                items = ET.parse(cwd / cmd[-1]).getroot()
+                for item, blob in zip(items, live):
+                    (cwd / item.get("filename")).write_bytes(blob)
+                events.append("read_gpt")
+                return
+            # Final write MUST NOT pass -R so the tablet auto-reboots after readback!
+            self.assertNotIn("-R", cmd)
+            if "-n" in cmd:
+                events.append("dry")
+            else:
+                self.assertEqual(events[-3:], ["verify", "dry", "read_gpt"])
+                events.append("write")
+                written_blobs["primary"] = (cwd / "gpt_main0.bin").read_bytes()
+                written_blobs["backup"] = (cwd / "gpt_backup0.bin").read_bytes()
+            for fname in ("gpt_backup0.bin", "gpt_main0.bin"):
+                rb = cwd / f"readback_{fname}"
+                self.assertFalse(rb.exists())
+                shutil.copyfile(cwd / fname, rb)
+
+        with mock.patch.object(gui.JobRecord, "run_subproc", qdl):
+            # Case 1: Normal 19-partition layout without 0700 -> refused cleanly
+            rejected = self._run_job_to_completion("preview_repair_shared_data", cfg)
+            self.assertEqual(rejected["status"], "error")
+            self.assertIn("未发现旧版 shared_data 类型冲突", rejected["error"])
+            self.assertNotIn("write", events)
+
+            # Case 2: Legacy 0700 shared_data -> preview succeeds
+            live = legacy_pair
+            preview = self._run_job_to_completion("preview_repair_shared_data", cfg)
+            self.assertEqual(preview["status"], "done", preview)
+            self.assertIn("shared_data", preview["summary"])
+
+            # Missing confirm_flash must be refused
+            denied = self._run_job_to_completion("repair_shared_data", dict(cfg, preview_id=preview["job_id"]))
+            self.assertEqual(denied["status"], "error")
+            self.assertNotIn("write", events)
+
+            # Case 3: Live GPT drift between preview and write must be blocked
+            live = clean_pair
+            request = dict(cfg, preview_id=preview["job_id"], confirm_flash=True)
+            stale = self._run_job_to_completion("repair_shared_data", request)
+            self.assertEqual(stale["status"], "error")
+            self.assertIn("确认页不符", stale["error"])
+            self.assertNotIn("write", events)
+
+            # Case 4: Happy path -> only BackupGPT+PrimaryGPT written, sda1..sda15 & macos/userdata byte-identical, auto-reboot
+            live = legacy_pair
+            ok = self._run_job_to_completion("repair_shared_data", request)
+            self.assertEqual(ok["status"], "done", ok)
+            self.assertEqual(events[-4:], ["verify", "dry", "read_gpt", "write"])
+            self.assertIn("自动重启", ok["summary"])
+
+        repaired_pri = written_blobs["primary"]
+        repaired_bak = written_blobs["backup"]
+        self.assertEqual(len(repaired_pri), gpt.PRIMARY_GPT_BYTES)
+        self.assertEqual(len(repaired_bak), gpt.BACKUP_GPT_BYTES)
+        # sda1..sda15 verbatim byte-identical
+        prot_slice = slice(2 * gpt.SECTOR_SIZE, 2 * gpt.SECTOR_SIZE + 15 * gpt.GPT_ENTRY_SIZE)
+        self.assertEqual(repaired_pri[prot_slice], legacy_pair[0][prot_slice])
+        old_parts = {p["name"]: p for p in gpt.inspect_lun0_gpt(legacy_pair[0])["partitions"]}
+        new_info = gpt.inspect_lun0_gpt(repaired_pri)
+        gpt.validate_backup_gpt(repaired_pri, repaired_bak, new_info)
+        new_parts = gpt.installed_partitions(new_info)
+        for keep_name in ("userdata", "macos_esp", "macos_nvram", "macos"):
+            self.assertEqual(new_parts[keep_name]["first_lba"], old_parts[keep_name]["first_lba"])
+            self.assertEqual(new_parts[keep_name]["last_lba"], old_parts[keep_name]["last_lba"])
+            self.assertEqual(new_parts[keep_name]["type_guid"], old_parts[keep_name]["type_guid"])
+        self.assertEqual(new_parts["shared_data"]["first_lba"], old_parts["shared_data"]["first_lba"])
+        self.assertEqual(new_parts["shared_data"]["last_lba"], old_parts["shared_data"]["last_lba"])
+        self.assertEqual(new_parts["shared_data"]["type_guid"], str(gpt.GUID_LINUX_FS))
+
+        # Case 5: slot_cleanup messaging disambiguation for legacy 0700 shared_data & non-successful active slot
+        import struct
+        from _gpt_fixtures import make_lun4_backup_from_primary
+
+        scan_dir = self.work_dir / "slot-scan-legacy"
+        scan_dir.mkdir()
+        (scan_dir / "gpt_main0.bin").write_bytes(legacy_pair[0])
+        (scan_dir / "gpt_backup0.bin").write_bytes(legacy_pair[1])
+        make_gpt4(scan_dir / "gpt_main4.bin", "a", backup_path=scan_dir / "gpt_backup4.bin")
+        # Clear active slot A's successful bit (0x7F -> 0x3F) while keeping active=True, unbootable=False
+        g4_buf = bytearray((scan_dir / "gpt_main4.bin").read_bytes())
+        struct.pack_into("<Q", g4_buf, 2 * gpt.SECTOR_SIZE + 48, 0x3F << 48)
+        gpt._refresh_gpt_crc(g4_buf, 2 * gpt.SECTOR_SIZE, gpt.SECTOR_SIZE, 128 * gpt.GPT_ENTRY_SIZE)
+        (scan_dir / "gpt_main4.bin").write_bytes(bytes(g4_buf))
+        (scan_dir / "gpt_backup4.bin").write_bytes(make_lun4_backup_from_primary(bytes(g4_buf)))
+        for s in ("a", "b"):
+            with (scan_dir / f"boot_{s}.img").open("wb") as f:
+                f.write(b"ANDROID!" + b"\x00" * 4088)
+                f.truncate(96 << 20)
+        scan = slot_cleanup.inspect_backup(scan_dir)
+        shared_extra = next(p for p in scan["extras"] if p["name"] == "shared_data")
+        self.assertIn("旧版 0700 共享分区", shared_extra["blocked"])
+        self.assertIn("修复旧版共享盘", shared_extra["blocked"])
+        slot_b = next(s for s in scan["slots"] if s["slot"] == "b")
+        self.assertIn("尚未记录安卓启动成功", slot_b["blocked"])
+
+        # Case 6: Frontend HTML renders repair_shared_data entry, AI diagnostic copy buttons, and Recovery guide
+        html = gui.render_gui_html(session_token="tok-test", release_tag="v1.0.6-elden")
+        self.assertIn('data-mode="repair_shared_data"', html)
+        self.assertIn("btn-sidebar-ai-report", html)
+        self.assertIn("btn-tool-ai-report", html)
+        self.assertIn("boot-switch next fastboot", html)
 
     def test_firehose_selection_and_job_start_reject_renamed_abl(self) -> None:
         from test_avb_downgrade_diag import _build_synthetic_abl_pe

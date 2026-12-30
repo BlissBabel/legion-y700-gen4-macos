@@ -2700,6 +2700,84 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             self.assertIn('if cfg.mode == "update":', eng_src[anchor : anchor + 220])
             self.assertIn("ops.zero_nvram()", eng_src[anchor : anchor + 320])
 
+    def test_on_device_update_auto_repairs_legacy_0700_shared_data(self) -> None:
+        """On-device update must transparently heal legacy 0700 shared_data Type GUID to Linux FS in place."""
+        import elden_gpt_carve as GPT
+        from _gpt_fixtures import BOARD_TOML, make_synthetic_stock_lun0_gpt
+        from multiboot.gpt_planner import MultiBootSizing, carve_multiboot_gpt
+
+        with _OnDeviceE2EHarness() as h:
+            h.seed_installed_macos()
+            # Re-seed LUN0 with a dual-boot GPT containing a legacy 0700 shared_data entry
+            stock = make_synthetic_stock_lun0_gpt(total_sectors=123_871_232)
+            mb = carve_multiboot_gpt(
+                stock,
+                ("android", "macos"),
+                board_toml=BOARD_TOML,
+                sizing=MultiBootSizing(android_gib=64, shared_gib=16),
+            )
+            info_mb = GPT.inspect_lun0_gpt(mb["primary_blob"], BOARD_TOML)
+            shared_part = next(p for p in info_mb["partitions"] if p["name"] == "shared_data")
+            offset = (shared_part["number"] - 1) * GPT.GPT_ENTRY_SIZE
+            ent_size = info_mb["num_entries"] * GPT.GPT_ENTRY_SIZE
+
+            legacy_pri = bytearray(mb["primary_blob"])
+            legacy_pri[2 * GPT.SECTOR_SIZE + offset : 2 * GPT.SECTOR_SIZE + offset + 16] = GPT.GUID_MS_BASIC_DATA.bytes_le
+            GPT._refresh_gpt_crc(legacy_pri, 2 * GPT.SECTOR_SIZE, GPT.SECTOR_SIZE, ent_size)
+
+            legacy_bak = bytearray(mb["backup_blob"])
+            legacy_bak[offset : offset + 16] = GPT.GUID_MS_BASIC_DATA.bytes_le
+            GPT._refresh_gpt_crc(legacy_bak, 0, GPT.BACKUP_GPT_BYTES - GPT.SECTOR_SIZE, ent_size)
+
+            bak_off = (info_mb["last_usable_lba"] + 1) * GPT.SECTOR_SIZE
+            with h.lun0_img.open("r+b") as disk:
+                disk.seek(0)
+                disk.write(bytes(legacy_pri))
+                disk.seek(bak_off)
+                disk.write(bytes(legacy_bak))
+
+            before = TAB.inspect_lun0_device(h.lun0_img, board_toml=BOARD_TOML)
+            self.assertTrue(before["legacy_shared_data"])
+            old_parts = before["existing_partitions"]
+
+            shutil.copyfile(h.boot_a_img, h.esp_dir / "EFI/elden-installer/backup/boot_a_ref.img")
+            cfg = h.make_cfg("update", "w-update-heal-0700")
+            ops = h.make_ops(cfg)
+            order: list[str] = []
+            orig_apply = TAB.apply_carved_gpt
+            orig_build = ops.build_project_and_system
+
+            def wrapped_apply(*a, **kw):
+                order.append("apply_carved_gpt")
+                return orig_apply(*a, **kw)
+
+            def wrapped_build(*a, **kw):
+                order.append("build_project_and_system")
+                return orig_build(*a, **kw)
+
+            with (
+                mock.patch.object(TAB, "apply_carved_gpt", side_effect=wrapped_apply),
+                mock.patch.object(ops, "build_project_and_system", side_effect=wrapped_build),
+            ):
+                res = ENG.run_on_device_install(cfg, ops=ops)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["shared_data_repaired"])
+            # P2-2 regression: 0700 GPT self-heal runs in Stage 3 BEFORE Stage 4 APFS assembly/writes
+            self.assertEqual(order, ["apply_carved_gpt", "build_project_and_system"])
+
+            after = TAB.inspect_lun0_device(h.lun0_img, board_toml=BOARD_TOML)
+            self.assertFalse(after["legacy_shared_data"])
+            new_parts = after["existing_partitions"]
+            self.assertEqual(new_parts["shared_data"]["type_guid"], str(GPT.GUID_LINUX_FS))
+            self.assertEqual(new_parts["shared_data"]["first_lba"], old_parts["shared_data"]["first_lba"])
+            self.assertEqual(new_parts["shared_data"]["last_lba"], old_parts["shared_data"]["last_lba"])
+            for keep in ("userdata", "macos_esp", "macos_nvram", "macos"):
+                self.assertEqual(new_parts[keep]["first_lba"], old_parts[keep]["first_lba"])
+                self.assertEqual(new_parts[keep]["last_lba"], old_parts[keep]["last_lba"])
+            # Protected sda1..sda15 must remain verbatim byte-identical
+            prot_slice = slice(2 * GPT.SECTOR_SIZE, 2 * GPT.SECTOR_SIZE + 15 * GPT.GPT_ENTRY_SIZE)
+            self.assertEqual(after["original_primary_gpt_bytes"][prot_slice], bytes(legacy_pri)[prot_slice])
+
     def test_pitfall153_low_speed_failover_range_resume_dirty_prefix_and_official_fallback(self) -> None:
         """Pitfall #153: trickle-throttled mirrors trigger read1 low-speed failover, resume via HTTP 206,
         self-heal corrupt partial prefixes, exempt the last source, and fall back to elden.0v0.live in 4 MiB ranges."""
