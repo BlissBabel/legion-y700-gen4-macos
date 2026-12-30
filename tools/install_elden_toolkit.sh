@@ -588,6 +588,23 @@ install_tool() {
   esac
 }
 
+reset_elden_power_sysctls() {
+  # Restore default CPU/GPU/thermal sysctls in case daemon termination bypassed its exit handler.
+  run_root /bin/sh -c 'for kv in \
+    kern.erhai_cpu.thermal_profile=0 \
+    kern.erhai_cpu.all_clusters=0 \
+    kern.erhai_cpu.cap0_khz=0 \
+    kern.erhai_cpu.cap1_khz=0 \
+    kern.erhai_cpu.min0_khz=0 \
+    kern.erhai_cpu.min1_khz=0 \
+    kern.erhai_cpu.down_rate_limit_us=1000 \
+    machdep.sm8750_gpu_min_mhz=0 \
+    machdep.sm8750_gpu_busy_target=750 \
+    machdep.sm8750_gpu_max_mhz=0; do
+    sysctl -w "$kv" >/dev/null 2>&1 || true
+  done'
+}
+
 uninstall_tool() {
   local item="$1"
   case "$item" in
@@ -601,8 +618,7 @@ uninstall_tool() {
       disable_system_daemon "org.elden.refreshd"
       disable_system_daemon "org.elden.npud"
       run_root rm -f /usr/local/bin/elden-npud
-      # Restore default CPU frequency ceilings in case daemon termination bypassed its exit handler.
-      run_root /bin/sh -c 'sysctl -w kern.erhai_cpu.cap0_khz=0 kern.erhai_cpu.cap1_khz=0 >/dev/null 2>&1 || true'
+      reset_elden_power_sysctls
       run_root rm -rf "$APPS_DIR/EldenStatus.app"
       run_root rm -f /usr/local/bin/elden-refreshd /usr/local/bin/elden-shader-warmup
       ;;
@@ -722,7 +738,7 @@ set_autostart() {
         disable_user_app_agent "org.elden.EldenStatus"
         disable_system_daemon "org.elden.refreshd"
         disable_system_daemon "org.elden.npud"
-        run_root /bin/sh -c 'sysctl -w kern.erhai_cpu.cap0_khz=0 kern.erhai_cpu.cap1_khz=0 >/dev/null 2>&1 || true'
+        reset_elden_power_sysctls
       fi
       ;;
     keyboard)

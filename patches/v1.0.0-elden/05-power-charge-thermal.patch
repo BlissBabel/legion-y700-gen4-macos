@@ -3969,23 +3969,53 @@ index 79209c09..7aa4dcdc 100644
      if (ssp_find(pack, "/sys/devices/soc0/soc_id") >= 0) bits |= SL_HAS_SOC0;
      return bits;
 diff --git a/drivers/soc/thermal/ErhaiThermalBoard.h b/drivers/soc/thermal/ErhaiThermalBoard.h
-index 5b42ea56..b36294a3 100644
+index 5b42ea5..9308041 100644
 --- a/drivers/soc/thermal/ErhaiThermalBoard.h
 +++ b/drivers/soc/thermal/ErhaiThermalBoard.h
-@@ -16,8 +16,9 @@ constexpr Controller tsens[] = {{0xc228000,15,12},{0xc229000,7,4},{0xc22a000,16,
+@@ -16,12 +16,24 @@ constexpr Controller tsens[] = {{0xc228000,15,12},{0xc229000,7,4},{0xc22a000,16,
  //  XO: passive 88/8 C on both clusters and the GPU from state 5, 90/10 C on both clusters, hot 100 C, poll 5 s
  //  (sm8750-erhai.dts 768-822, the stock sys-therm-0 zone).
  struct Trip { int milliC, hystMilliC; };
 -constexpr Trip tsensHot{120000, 5000}, cpuPassive{118000, 8000}, gpuPassive{105000, 5000};
 -constexpr Trip xoPassive0{88000, 8000}, xoPassive1{90000, 10000}, xoHot{100000, 0};
 +// Adapted for 8.8-inch Lenovo Legion Y700 Gen 4 (TB322FC / elden): 13.2-inch erhai 118C passive lets die hit HW reset.
++// Stock TB322FC dtbo_51 xo-therm trips are 78/80/90 C; 65/70/85 C preserves a 5-13 C margin while preventing 52 C false GPU caps.
 +constexpr Trip tsensHot{110000, 5000}, cpuPassive{85000, 5000}, gpuPassive{85000, 5000};
-+constexpr Trip xoPassive0{52000, 4000}, xoPassive1{56000, 4000}, xoHot{75000, 0};
++constexpr Trip xoPassive0{65000, 5000}, xoPassive1{70000, 5000}, xoHot{85000, 0};
++// Stock-aligned Savage performance envelope (opt-in via kern.erhai_cpu.thermal_profile=1; default profile=0 keeps 85 C).
++// Stock TB322FC HAL Severe is 105 C / Shutdown 125 C; 98 C passive + 101 C emergency brake + 15 ms fast poll >= 92 C
++// lets sustained load cruise near stock 97-100 C while clamping spikes before the ~105.8 C HW reset cliff.
++constexpr Trip cpuPassivePerf{98000, 5000}, gpuPassivePerf{98000, 5000};
++constexpr int defaultEmergencyMilliC = 95000;
++constexpr int perfEmergencyMilliC = 101000;
++constexpr int fastPollDefaultMilliC = 83000;
++constexpr int fastPollPerfMilliC = 92000;
++constexpr unsigned fastPollDefaultMs = 25;
++constexpr unsigned fastPollPerfMs = 15;
  constexpr int criticalMilliC = 125000;
  // polling-delay-passive: sm8750-erhai.dts cpu-*-*-thermal and xo-thermal, stock vendor_boot DTB gpuss-0..7.
  constexpr unsigned cpuPollMs = 250, gpuPollMs = 4, xoPollMs = 5000;
+-constexpr unsigned xoGpuLowerState = 5;
++constexpr unsigned xoGpuLowerState = 1;
+ }
+ namespace sm8750thermal::scmi {
+ constexpr uint64_t kShmemTx=0x17b4e000, kMboxTx=0x17830000;
+@@ -54,9 +66,10 @@ struct ChannelDesc {
+ };
+ 
+ constexpr ChannelDesc xo={"xo","xo-therm","xo",0x44,Gen::gen3,1360,200,Role::board};
+-// sm8750-erhai.dts pmk8550_vadc channel@144: PM8550 (SID 1) skin NTC, set up as xo-therm. Telemetry only: the stock
+-// zone on it (sys-therm-2, 60 C) skips GPU snapshots and cools nothing.
+-constexpr ChannelDesc skin={"skin","skin-therm","skin",0x144,Gen::gen3,1360,200,Role::board};
++// Stock TB322FC dtbo_51 maps 0x14b -> pmk8550_quiet_therm (true chassis/skin reference used by ZUXOS thermal-engine)
++// and 0x144 -> pm8550_ap_therm (AP hotspot, published as ap-mC telemetry only so it does not prematurely trip skin limits).
++constexpr ChannelDesc skin={"skin","quiet-therm","skin",0x14b,Gen::gen3,1360,200,Role::board};
++constexpr ChannelDesc ap={"ap","ap-therm","ap",0x144,Gen::gen3,1360,200,Role::board};
+ constexpr uint16_t kDecimations[3] = {85, 340, 1360};
+ constexpr uint32_t kSettleUs[16] = {15, 100, 200, 300, 400, 500, 600, 700, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 128000};
+ 
 diff --git a/drivers/soc/thermal/Governor.h b/drivers/soc/thermal/Governor.h
-index a84ce5c6..f680d0dd 100644
+index a84ce5c..303fe90 100644
 --- a/drivers/soc/thermal/Governor.h
 +++ b/drivers/soc/thermal/Governor.h
 @@ -330,6 +330,15 @@ class Tracker {
@@ -4004,7 +4034,31 @@ index a84ce5c6..f680d0dd 100644
    uint32_t coreInteractiveFloorKhz(unsigned cpu, uint64_t now) const
    {
      if (cpu >= kCores || !halfLife) return 0;
-@@ -404,17 +413,41 @@ constexpr uint32_t memoryKbps(unsigned domain, uint32_t khz)
+@@ -356,9 +365,11 @@ class Tracker {
+   }
+ 
+   // Max requested frequency across all cores in a shared-clock domain (sugov_next_freq_shared),
+-  // incorporating the interactive burst floor while staying strictly subordinate to thermalCapKhz.
++  // incorporating the interactive burst floor and optional active min floor (only while at least
++  // one core in the domain is running, so idle clusters still drop to 384 MHz / 1.02 GHz),
++  // while staying strictly subordinate to thermalCapKhz.
+   uint32_t domainDemandKhz(uint64_t coreMask, uint64_t now, uint32_t curKhz, uint32_t maxKhz,
+-                           uint32_t thermalCapKhz = 0, unsigned domain = 0) const
++                           uint32_t thermalCapKhz = 0, unsigned domain = 0, uint32_t minFloorKhz = 0) const
+   {
+     uint32_t peak = 0;
+     for (uint64_t m = coreMask; m; m &= m - 1) {
+@@ -368,7 +379,8 @@ class Tracker {
+     }
+     const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now);
+     const uint32_t boostFloor = boostFloorKhz(domain, now);
+-    const uint32_t floorKhz = boostFloor > burstFloor ? boostFloor : burstFloor;
++    uint32_t floorKhz = boostFloor > burstFloor ? boostFloor : burstFloor;
++    if (minFloorKhz && anyCoreRunning(coreMask) && minFloorKhz > floorKhz) floorKhz = minFloorKhz;
+     const uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
+     return effectiveTargetKhz(cap, peak, floorKhz);
+   }
+@@ -404,17 +416,41 @@ constexpr uint32_t memoryKbps(unsigned domain, uint32_t khz)
  
  // Per-domain schedutil state shared between IRQ-disabled csw fast-switch and the 100 ms poll loop.
  struct SchedutilDomain {
@@ -4049,7 +4103,7 @@ index a84ce5c6..f680d0dd 100644
    unsigned clampLevel(unsigned target) const
    {
      const uint32_t cap = __atomic_load_n(&maxLevel, __ATOMIC_ACQUIRE);
-@@ -425,13 +458,14 @@ struct SchedutilDomain {
+@@ -425,13 +461,14 @@ struct SchedutilDomain {
    // register/doorbell write, even when the load sample originated much earlier.
    template <typename Clock>
    int commitFast(const scmi::FastChannel &fc, const scmi::Domain &dom, unsigned target,
@@ -4067,10 +4121,18 @@ index a84ce5c6..f680d0dd 100644
      __atomic_store_n(&lastUpdate, clock(), __ATOMIC_RELEASE);
      __atomic_store_n(&nextLevel, uint32_t(target), __ATOMIC_RELEASE);
 diff --git a/drivers/soc/thermal/SchedulerCallbacks.inc b/drivers/soc/thermal/SchedulerCallbacks.inc
-index dcae9c03..83655e82 100644
+index dcae9c0..c50b4d4 100644
 --- a/drivers/soc/thermal/SchedulerCallbacks.inc
 +++ b/drivers/soc/thermal/SchedulerCallbacks.inc
-@@ -52,10 +52,19 @@ governor::ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread) {
+@@ -9,6 +9,7 @@ struct SchedState {
+     uint64_t domainMask[2]{};
+     uint32_t maxKhz[2]{};
+     uint32_t curKhz[2]{};
++    uint32_t minKhz[2]{};
+     governor::SchedutilDomain sched[2]{};
+     IOSimpleLock *fcLock[2]{};
+     uint64_t levelChanges[2]{};
+@@ -52,10 +53,19 @@ governor::ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread) {
          static_cast<governor::ThreadLoad *>(thread->perfctl_state) : nullptr;
  }
  bool interactiveFloorEligible(const struct perfcontrol_thread_data *thread) {
@@ -4094,7 +4156,7 @@ index dcae9c03..83655e82 100644
  }
  void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
                       governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible, uint64_t onWait) {
-@@ -69,7 +78,8 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
+@@ -69,16 +79,21 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
          !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
          __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2) return;
      auto &ds = schedState.sched[d];
@@ -4104,7 +4166,11 @@ index dcae9c03..83655e82 100644
      const uint32_t capIdx = __atomic_load_n(&ds.maxLevel, __ATOMIC_ACQUIRE);
      const uint32_t thermalCapKhz =
          capIdx < schedState.domains[d].count ? schedState.domains[d].levels[capIdx].khz : maxKhz;
-@@ -79,6 +89,9 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
++    const uint32_t minFloorKhz = __atomic_load_n(&schedState.minKhz[d], __ATOMIC_ACQUIRE);
+     const uint32_t reqKhz =
+-        tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d));
++        tracker.domainDemandKhz(schedState.domainMask[d], timestamp, curKhz, maxKhz, thermalCapKhz, unsigned(d), minFloorKhz);
+     unsigned target = scmi::slowestAtLeast(schedState.domains[d], reqKhz);
      const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
      target = ds.clampLevel(target);
      if (target == curTarget || (quantum && target < curTarget)) return;
@@ -4114,7 +4180,7 @@ index dcae9c03..83655e82 100644
      auto commit = [&] {
          if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
              !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
-@@ -86,7 +99,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
+@@ -86,7 +101,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
              !schedState.fcSet[d].ready()) return;
          const auto request = quantum ? governor::FastRequest::RiseOnly : governor::FastRequest::Demand;
          const int appliedTarget = ds.commitFast(schedState.fcSet[d], schedState.domains[d], target,
@@ -4124,54 +4190,75 @@ index dcae9c03..83655e82 100644
              setFrequency(unsigned(d), schedState.domains[d].levels[appliedTarget].khz);
              __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
 diff --git a/drivers/soc/thermal/Sm8750Thermal.cpp b/drivers/soc/thermal/Sm8750Thermal.cpp
-index 17e44cbd..4c20d84e 100644
+index 17e44cb..d0ec298 100644
 --- a/drivers/soc/thermal/Sm8750Thermal.cpp
 +++ b/drivers/soc/thermal/Sm8750Thermal.cpp
-@@ -49,6 +49,12 @@ constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) ==
- static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
-               "periodic log ticks must coincide with XO ADC poll ticks");
- int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 0;
+@@ -42,13 +42,15 @@ int reboot_kernel(int howto, char *message);
+ namespace {
+ // Mode 2 switches on scheduler events (Governor.h); the poll reads TSENS, applies the cooling states and publishes.
+ constexpr unsigned kThermalPeriodMs = 100;
+-// The XO and connector thermistors are read every second: the XO zone's trip-crossing latency.
+-constexpr uint64_t kXoPollTicks = 1000 / kThermalPeriodMs, kLogPollTicks = 60000 / kThermalPeriodMs;
+-constexpr bool shouldPollXo(uint64_t tickNum) { return (tickNum % kXoPollTicks) == 0; }
+-constexpr bool shouldLog(uint64_t tickNum) { return (tickNum % kLogPollTicks) == 0; }
+-static_assert(shouldPollXo(0) && shouldLog(0) && shouldPollXo(kLogPollTicks) && shouldLog(kLogPollTicks),
+-              "periodic log ticks must coincide with XO ADC poll ticks");
+-int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, allClusters = 0;
++constexpr uint64_t kXoPollIntervalMs = 1000, kLogPollIntervalMs = 60000;
++int cpuMode = 2, fixed0 = 0, fixed1 = 0, cap0 = 0, cap1 = 0, min0 = 0, min1 = 0, allClusters = 0;
 +// Runtime A/B DVFS & P8 thermal tuning knobs (all have instant sysctl fallback to legacy v0.15.0 behavior):
 +// - interactiveFloorMode: 0=off, 1=UI+AboveUI+RT only (default; stops idle kernel/NONUI 1.7 GHz churn), 2=legacy
 +// - upRateLimitUs / downRateLimitUs: 0=hw floor (45 us); downRateLimitUs=1000 damps active jitter while all-idle drops at hw floor
 +// - thermalSmooth: 1=damped sustained envelope (default; eliminates 80<->94.6 C sawtooth), 0=legacy gov_step_wise
-+int interactiveFloorMode = 1, upRateLimitUs = 0, downRateLimitUs = 1000, thermalSmooth = 1;
++// - thermalProfile: 0=default 85 C passive ceiling (Pitfall #13), 1=Savage 98 C passive + 101 C emergency brake + 15 ms fast poll
++int interactiveFloorMode = 1, upRateLimitUs = 0, downRateLimitUs = 1000, thermalSmooth = 1, thermalProfile = 0;
 +constexpr int kMaxRateLimitUs = 50000;
  bool lowPower = false;   // macOS Low Power Mode, from Sm8750Policy's "sm8750-thermal-profile"
  int config SYSCTL_HANDLER_ARGS;
  SYSCTL_NODE_MANUAL(_kern, OID_AUTO, erhai_cpu, CTLFLAG_RW, 0, "CPU frequency policy");
-@@ -60,10 +66,18 @@ CPU_CTL(fixed0_khz, &fixed0, "Domain 0 fixed kHz; 0 firmware maximum");
+@@ -60,10 +62,23 @@ CPU_CTL(fixed0_khz, &fixed0, "Domain 0 fixed kHz; 0 firmware maximum");
  CPU_CTL(fixed1_khz, &fixed1, "Domain 1 fixed kHz; 0 firmware maximum");
  CPU_CTL(cap0_khz, &cap0, "Domain 0 ceiling; 0 firmware maximum");
  CPU_CTL(cap1_khz, &cap1, "Domain 1 ceiling; 0 firmware maximum");
++CPU_CTL(min0_khz, &min0, "Domain 0 active floor kHz (idle drops freely; subordinate to thermal/cap)");
++CPU_CTL(min1_khz, &min1, "Domain 1 active floor kHz (idle drops freely; subordinate to thermal/cap)");
 +CPU_CTL(interactive_floor_mode, &interactiveFloorMode, "0 off, 1 UI/AboveUI/RT only, 2 legacy non-bg/util");
 +CPU_CTL(up_rate_limit_us, &upRateLimitUs, "Min rising OPP interval us (0 = hw floor)");
 +CPU_CTL(down_rate_limit_us, &downRateLimitUs, "Min active lowering OPP interval us (0 = hw floor; all-idle uses hw)");
 +CPU_CTL(thermal_smooth, &thermalSmooth, "0 legacy step_wise, 1 damped sustained envelope (85 C ceiling unchanged)");
++CPU_CTL(thermal_profile, &thermalProfile, "0 default 85 C passive, 1 Savage 98 C passive + 101 C emergency brake");
  struct sysctl_oid *controls[] = {&sysctl__kern_erhai_cpu, &sysctl__kern_erhai_cpu_mode,
      &sysctl__kern_erhai_cpu_fixed0_khz, &sysctl__kern_erhai_cpu_fixed1_khz,
      &sysctl__kern_erhai_cpu_cap0_khz, &sysctl__kern_erhai_cpu_cap1_khz,
 -    &sysctl__kern_erhai_cpu_all_clusters};
++    &sysctl__kern_erhai_cpu_min0_khz, &sysctl__kern_erhai_cpu_min1_khz,
 +    &sysctl__kern_erhai_cpu_all_clusters,
 +    &sysctl__kern_erhai_cpu_interactive_floor_mode,
 +    &sysctl__kern_erhai_cpu_up_rate_limit_us,
 +    &sysctl__kern_erhai_cpu_down_rate_limit_us,
-+    &sysctl__kern_erhai_cpu_thermal_smooth};
++    &sysctl__kern_erhai_cpu_thermal_smooth,
++    &sysctl__kern_erhai_cpu_thermal_profile};
  uint64_t nowUs(void *) {
      uint64_t ns;
      absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-@@ -129,10 +143,23 @@ int config SYSCTL_HANDLER_ARGS {
+@@ -129,10 +144,29 @@ int config SYSCTL_HANDLER_ARGS {
      int value = __atomic_load_n(static_cast<int *>(arg1), __ATOMIC_RELAXED);
      int error = sysctl_handle_int(oidp, &value, 0, req);
      if (error || !req->newptr) return error;
 -    if (value < 0 || (arg1 == &cpuMode && value > 2) || (arg1 == &allClusters && value > 1)) return EINVAL;
 +    if (value < 0 || (arg1 == &cpuMode && value > 2) || (arg1 == &allClusters && value > 1) ||
 +        (arg1 == &interactiveFloorMode && value > 2) || (arg1 == &thermalSmooth && value > 1) ||
++        (arg1 == &thermalProfile && value > 1) ||
 +        ((arg1 == &upRateLimitUs || arg1 == &downRateLimitUs) && value > kMaxRateLimitUs))
 +        return EINVAL;
      if (arg1 == &cpuMode && value == 2 && !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE))
          return EOPNOTSUPP;
      __atomic_store_n(static_cast<int *>(arg1), value, __ATOMIC_RELAXED);
++    if (arg1 == &min0 || arg1 == &min1) {
++        const unsigned d = (arg1 == &min1) ? 1u : 0u;
++        const uint32_t eff = __atomic_load_n(&lowPower, __ATOMIC_RELAXED) ? 0u : uint32_t(value);
++        __atomic_store_n(&schedState.minKhz[d], eff, __ATOMIC_RELEASE);
++    }
 +    if (arg1 == &upRateLimitUs || arg1 == &downRateLimitUs) {
 +        uint64_t abs = 0;
 +        if (value > 0) nanoseconds_to_absolutetime(uint64_t(value) * 1000ULL, &abs);
@@ -4185,7 +4272,7 @@ index 17e44cbd..4c20d84e 100644
      return 0;
  }
  void setArray(IOService *service, const char *name, const uint64_t *values, unsigned count) {
-@@ -196,6 +223,7 @@ class Sm8750Thermal : public IOService {
+@@ -196,6 +230,7 @@ class Sm8750Thermal : public IOService {
      envelope::Zones zones{};
      int hottestDeciC[3] = {-2049, -2049, -2049};   // the passive zones of CPU cluster 0, CPU cluster 1 and the GPU
      envelope::GpuVote gpuVote{};
@@ -4193,20 +4280,72 @@ index 17e44cbd..4c20d84e 100644
      int publishedThermalState = -1;
      uint32_t publishedWarningLevel = UINT32_MAX;
      uint32_t publishedSpeedLimitPct = 0;
-@@ -541,10 +569,12 @@ void Sm8750Thermal::poll() {
-     const bool doLog = shouldLog(tickNum);
+@@ -204,7 +239,7 @@ class Sm8750Thermal : public IOService {
+     const OSSymbol *symCpuPowerLimits = nullptr;
+     adc::Err connectorErr[sizeof(adc::connectors) / sizeof(adc::connectors[0])]{};
+     bool halting = false, attached = false;
+-    uint64_t polls = 0;
++    uint64_t polls = 0, lastXoPollMs = 0, lastLogMs = 0;
+     IOWorkLoop *loop = nullptr;
+     IOTimerEventSource *timer = nullptr;
+     thread_call_t shutdownCall = nullptr;
+@@ -446,8 +481,11 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned
+     auto &ds = schedState.sched[d];
+     const uint32_t curKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED);
+     const uint32_t thermalCapKhz = dom.levels[ceiling].khz;
++    const uint32_t effMinKhz = __atomic_load_n(&lowPower, __ATOMIC_RELAXED)
++        ? 0u : uint32_t(__atomic_load_n(d ? &min1 : &min0, __ATOMIC_RELAXED));
++    __atomic_store_n(&schedState.minKhz[d], effMinKhz, __ATOMIC_RELEASE);
+     const uint32_t reqKhz = (taskDemand && !critical)
+-        ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d)
++        ? tracker.domainDemandKhz(schedState.domainMask[d], now, curKhz, schedState.maxKhz[d], thermalCapKhz, d, effMinKhz)
+         : 0;
+ 
+     int status = 0;
+@@ -515,6 +553,8 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned
+     snprintf(name, sizeof(name), "cpu%u-ceiling-khz", d); setProperty(name, dom.levels[ceiling].khz, 32);
+     snprintf(name, sizeof(name), "cpu%u-cap-khz", d);
+     setProperty(name, cap ? dom.levels[scmi::fastestAtMost(dom, cap)].khz : 0u, 32);
++    snprintf(name, sizeof(name), "cpu%u-min-khz", d);
++    setProperty(name, effMinKhz, 32);
+     snprintf(name, sizeof(name), "cpu%u-cooling-state", d); setProperty(name, coolingState, 32);
+     if (hottestDeciC[d] > -2049) {
+         snprintf(name, sizeof(name), "cpu%u-temp-deci-c", d);
+@@ -537,15 +577,23 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned
+ 
+ void Sm8750Thermal::poll() {
+     const uint64_t tickNum = polls++;
+-    const bool doXo = adcReady && shouldPollXo(tickNum);
+-    const bool doLog = shouldLog(tickNum);
      const uint64_t nowMs = nowUs(nullptr) / 1000;
++    const bool doXo = adcReady && (tickNum == 0 || nowMs < lastXoPollMs || nowMs - lastXoPollMs >= kXoPollIntervalMs);
++    const bool doLog = (tickNum == 0 || nowMs < lastLogMs || nowMs - lastLogMs >= kLogPollIntervalMs);
++    if (doXo) lastXoPollMs = nowMs;
++    if (doLog) lastLogMs = nowMs;
      applyClassPolicy();
 +    zones.smoothDamped = __atomic_load_n(&thermalSmooth, __ATOMIC_RELAXED) != 0;
++    const bool perfOn = __atomic_load_n(&thermalProfile, __ATOMIC_RELAXED) != 0 &&
++                        !__atomic_load_n(&lowPower, __ATOMIC_RELAXED);
++    zones.setPerfProfile(perfOn);
      uint32_t gpuLevels[scmi::kMaxLevels];
      uint32_t gpuLevelCount = erhai_gpu_levels_khz(gpuLevels, scmi::kMaxLevels);
      if (gpuLevelCount > scmi::kMaxLevels) gpuLevelCount = scmi::kMaxLevels;
      zones.setMaxState(envelope::kGpu, gpuLevelCount ? gpuLevelCount - 1 : 0);
 +    zones.beginTick(nowMs);
      bool critical = false;
++    int maxTsensMilliC = -204900;
      for (unsigned c = 0; c < 4; ++c) {
          if (!tm[c].base) continue;
-@@ -579,6 +609,7 @@ void Sm8750Thermal::poll() {
+         int peak = -2049, passivePeak = -2049;
+@@ -567,6 +615,7 @@ void Sm8750Thermal::poll() {
+             int temp = int(raw & 0xfff);
+             if (temp & 0x800) temp -= 4096;
+             if (temp > peak) { peak = temp; hottest = s; }
++            if (temp * 100 > maxTsensMilliC) maxTsensMilliC = temp * 100;
+             ++valid;
+             if (temp * 100 >= erhai::criticalMilliC) critical = true;
+             zones.sample(zones.tsens[c][s], temp * 100, nowMs);
+@@ -579,6 +628,7 @@ void Sm8750Thermal::poll() {
          }
      }
      if (critical) {
@@ -4214,7 +4353,7 @@ index 17e44cbd..4c20d84e 100644
          const uint64_t critNow = mach_absolute_time();
          uint32_t speedPct = 100u;
          for (unsigned d = 0; d < 2; ++d) {
-@@ -589,7 +620,9 @@ void Sm8750Thermal::poll() {
+@@ -589,7 +639,9 @@ void Sm8750Thermal::poll() {
                  if (pct < speedPct) speedPct = pct;
              }
          }
@@ -4225,15 +4364,23 @@ index 17e44cbd..4c20d84e 100644
          adreno830_dcvs_park();
          if (!halting) {
              halting = true;
-@@ -621,6 +654,7 @@ void Sm8750Thermal::poll() {
+@@ -619,8 +671,15 @@ void Sm8750Thermal::poll() {
+             else removeProperty("skin-mC");
+             if (adc.stopped != adc::Err::none) adcReady = false;
          }
++        if (adcReady) {
++            err = adc.convert(adc::ap, reading);
++            if (err == adc::Err::none) setProperty("ap-mC", uint64_t(uint32_t(reading.milliC)), 32);
++            else removeProperty("ap-mC");
++            if (adc.stopped != adc::Err::none) adcReady = false;
++        }
          readConnectors();
      }
 +    zones.endTick();
      const uint64_t now = mach_absolute_time();
      uint32_t speedPct = 100u;
      for (unsigned d = 0; d < 2; ++d) {
-@@ -640,10 +674,17 @@ void Sm8750Thermal::poll() {
+@@ -640,12 +699,25 @@ void Sm8750Thermal::poll() {
      if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
      const int peakCpu = hottestDeciC[0] > hottestDeciC[1] ? hottestDeciC[0] : hottestDeciC[1];
      setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
@@ -4241,7 +4388,12 @@ index 17e44cbd..4c20d84e 100644
 +    setProperty("cpu-interactive-floor-mode", uint32_t(__atomic_load_n(&interactiveFloorMode, __ATOMIC_RELAXED)), 32);
 +    setProperty("cpu-up-rate-limit-us", uint32_t(__atomic_load_n(&upRateLimitUs, __ATOMIC_RELAXED)), 32);
 +    setProperty("cpu-down-rate-limit-us", uint32_t(__atomic_load_n(&downRateLimitUs, __ATOMIC_RELAXED)), 32);
++    const int fastThresh = perfOn ? erhai::fastPollPerfMilliC : erhai::fastPollDefaultMilliC;
++    const unsigned fastPeriod = perfOn ? erhai::fastPollPerfMs : erhai::fastPollDefaultMs;
++    const unsigned nextPeriodMs = (maxTsensMilliC >= fastThresh) ? fastPeriod : kThermalPeriodMs;
 +    setProperty("thermal-smooth", zones.smoothDamped);
++    setProperty("thermal-profile", uint32_t(perfOn ? 1u : 0u), 32);
++    setProperty("thermal-poll-ms", uint32_t(nextPeriodMs), 32);
 +    const envelope::Stage rawStage = zones.stage();
 +    setProperty("thermal-raw-state", uint64_t(uint32_t(static_cast<int32_t>(rawStage))), 32);
 +    const envelope::PressureOutput pub = pressureFilter.update(rawStage, speedPct, zones.xo.anyPassiveReached(), nowMs);
@@ -4249,12 +4401,16 @@ index 17e44cbd..4c20d84e 100644
      if (doLog)
 -        IOLog("Sm8750Thermal: thermal state %d (CPU %d/%d deci-C, states %u/%u; GPU %d deci-C, state %u, %u kHz)\n",
 -              sm8750_thermal_state, hottestDeciC[0], hottestDeciC[1], zones.cdev[0].state, zones.cdev[1].state,
-+        IOLog("Sm8750Thermal: thermal state %d (raw %d, CPU %d/%d deci-C, states %u/%u; GPU %d deci-C, state %u, %u kHz)\n",
-+              sm8750_thermal_state, static_cast<int>(rawStage), hottestDeciC[0], hottestDeciC[1], zones.cdev[0].state, zones.cdev[1].state,
++        IOLog("Sm8750Thermal: thermal state %d (raw %d, prof %u, poll %u ms, CPU %d/%d deci-C, states %u/%u; GPU %d deci-C, state %u, %u kHz)\n",
++              sm8750_thermal_state, static_cast<int>(rawStage), perfOn ? 1u : 0u, nextPeriodMs,
++              hottestDeciC[0], hottestDeciC[1], zones.cdev[0].state, zones.cdev[1].state,
                hottestDeciC[2], gpuState, gpuCap);
-     timer->setTimeoutMS(kThermalPeriodMs);
+-    timer->setTimeoutMS(kThermalPeriodMs);
++    timer->setTimeoutMS(nextPeriodMs);
  }
-@@ -713,6 +754,13 @@ bool Sm8750Thermal::prepareHardware() {
+ 
+ void Sm8750Thermal::cleanup() {
+@@ -713,6 +785,13 @@ bool Sm8750Thermal::prepareHardware() {
          __atomic_store_n(&schedState.sched[d].maxLevel, uint32_t(domains[d].count - 1), __ATOMIC_RELEASE);
          const uint32_t rlUs = governor::rateLimitUs(domains[d], schedState.fcSet[d].rateLimitUs);
          nanoseconds_to_absolutetime(uint64_t(rlUs) * 1000ULL, &schedState.sched[d].rateLimitAbs);
@@ -4268,7 +4424,25 @@ index 17e44cbd..4c20d84e 100644
          char name[48];
          snprintf(name, sizeof(name), "cpu%u-rate-limit-us", d);
          setProperty(name, rlUs, 32);
-@@ -789,6 +837,7 @@ void Sm8750Thermal::stop(IOService *provider) {
+@@ -759,8 +838,15 @@ IOReturn Sm8750Thermal::callPlatformFunction(const OSSymbol *functionName, bool
+     if (mode > 2) return kIOReturnBadArgument;
+     const bool on = mode == 1;
+     if (__atomic_exchange_n(&lowPower, on, __ATOMIC_RELAXED) != on) {
+-        if (on) IOLog("Sm8750Thermal: Low Power Mode on: CPU ceiling %u kHz, or cap*_khz if lower\n", governor::kLowPowerCapKhz);
+-        else IOLog("Sm8750Thermal: Low Power Mode off: CPU ceiling cap*_khz\n");
++        if (on) {
++            __atomic_store_n(&schedState.minKhz[0], 0u, __ATOMIC_RELEASE);
++            __atomic_store_n(&schedState.minKhz[1], 0u, __ATOMIC_RELEASE);
++            IOLog("Sm8750Thermal: Low Power Mode on: CPU ceiling %u kHz, or cap*_khz if lower\n", governor::kLowPowerCapKhz);
++        } else {
++            __atomic_store_n(&schedState.minKhz[0], uint32_t(__atomic_load_n(&min0, __ATOMIC_RELAXED)), __ATOMIC_RELEASE);
++            __atomic_store_n(&schedState.minKhz[1], uint32_t(__atomic_load_n(&min1, __ATOMIC_RELAXED)), __ATOMIC_RELEASE);
++            IOLog("Sm8750Thermal: Low Power Mode off: CPU ceiling cap*_khz\n");
++        }
+     }
+     setProperty("low-power-mode", on);
+     return kIOReturnSuccess;
+@@ -789,6 +875,7 @@ void Sm8750Thermal::stop(IOService *provider) {
          setFrequency(d, domains[d].levels[saved[d]].khz);
      }
      if (gpuVote.acceptedKhz) gpuCeiling(0);
@@ -4277,10 +4451,10 @@ index 17e44cbd..4c20d84e 100644
      cleanup();
      IOService::stop(provider);
 diff --git a/drivers/soc/thermal/ThermalEnvelope.h b/drivers/soc/thermal/ThermalEnvelope.h
-index 48d74da5..bd4f0098 100644
+index 48d74da..65fb1fc 100644
 --- a/drivers/soc/thermal/ThermalEnvelope.h
 +++ b/drivers/soc/thermal/ThermalEnvelope.h
-@@ -30,10 +30,18 @@ struct Instance {
+@@ -30,10 +30,23 @@ struct Instance {
      uint8_t lower = 0;
      int target = kNoTarget;
      bool initialized = false;
@@ -4295,11 +4469,16 @@ index 48d74da5..bd4f0098 100644
 +constexpr uint64_t kDampedStepUpMedMs         = 500;   // 88..90 C: 0.5 s step-up dwell
 +constexpr uint64_t kDampedReleaseCooldownMs   = 2000;  // inside hyst (<= 82 C): gentle -1 per 2.0 s
 +constexpr uint64_t kDampedSubHystReleaseMs    = 500;   // below hyst [60..80 C): smooth -1 per 0.5 s (no bang-bang cliff)
++// Savage performance profile (98 C passive / 101 C emergency brake): tighter release deadband and faster
++// post-brake recovery so sustained load cruises near 96.5-99 C instead of sagging to 93-96 C after burst spikes.
++constexpr int kDampedPerfReleaseMarginMilliC  = 1500;  // <= 96.5 C inside 5 C hyst
++constexpr uint64_t kDampedPerfReleaseMs       = 600;   // -1 per 0.6 s once <= 96.5 C
++constexpr uint64_t kDampedPerfSubHystMs       = 250;   // -1 per 0.25 s below 93 C exit
 +
  // gov_step_wise.c get_target_state.
  inline int stepWiseTarget(const Instance &in, unsigned cur, unsigned maxState, Trend trend, bool throttle)
  {
-@@ -48,6 +56,81 @@ inline int stepWiseTarget(const Instance &in, unsigned cur, unsigned maxState, T
+@@ -48,6 +61,90 @@ inline int stepWiseTarget(const Instance &in, unsigned cur, unsigned maxState, T
      return in.target;
  }
  
@@ -4311,7 +4490,8 @@ index 48d74da5..bd4f0098 100644
 +// 4) Below 80 C exit, eases smoothly (-1 / 0.5 s) instead of slamming state 5 -> 0, and clears immediately < 60 C.
 +inline int dampedStepWiseTarget(Instance &in, unsigned cur, unsigned maxState, Trend trend,
 +                                const erhai::Trip &trip, int milliC, bool throttle, uint64_t nowMs,
-+                                uint64_t devLastStepUpMs)
++                                uint64_t devLastStepUpMs, int emergencyMilliC = erhai::defaultEmergencyMilliC,
++                                bool perfMode = false)
 +{
 +    const int upper = int(maxState), lower = in.lower < maxState ? int(in.lower) : upper;
 +    const int floorActive = lower + 1 < upper ? lower + 1 : upper;
@@ -4321,6 +4501,12 @@ index 48d74da5..bd4f0098 100644
 +        in.lastReleaseMs = nowMs;
 +        const int excess = milliC - trip.milliC;
 +        const int held = clampState(in.target > int(cur) ? in.target : int(cur), holdMin, upper);
++        if (milliC >= emergencyMilliC) {
++            // Hard emergency brake (>= 95 C default / >= 101 C Savage): bypass dwell pacing to clamp spikes before ~105.8 C HW reset.
++            if (cur == 0) return clampState(3, holdMin, upper);
++            if (trend == Trend::dropping) return held;
++            return clampState(held + (trend == Trend::raising ? 3 : 2), holdMin, upper);
++        }
 +        if (cur == 0) {
 +            const int step = (excess >= kDampedOvershootFastMilliC) ? 2 : 1;
 +            return clampState(step, holdMin, upper);
@@ -4347,11 +4533,12 @@ index 48d74da5..bd4f0098 100644
 +            in.lastReleaseMs = nowMs;
 +            return in.target;
 +        }
-+        const int releaseMargin = (trip.hystMilliC * 3) / 5;  // 3.0 C for 5 C CPU/GPU hyst (<= 82 C)
++        const int releaseMargin = perfMode ? kDampedPerfReleaseMarginMilliC : (trip.hystMilliC * 3) / 5;
++        const uint64_t releaseCooldown = perfMode ? kDampedPerfReleaseMs : kDampedReleaseCooldownMs;
 +        if (milliC <= trip.milliC - releaseMargin &&
 +            in.target > floorActive &&
 +            nowMs >= in.lastReleaseMs &&
-+            nowMs - in.lastReleaseMs >= kDampedReleaseCooldownMs) {
++            nowMs - in.lastReleaseMs >= releaseCooldown) {
 +            in.lastReleaseMs = nowMs;
 +            return clampState(in.target - 1, floorActive, upper);
 +        }
@@ -4359,7 +4546,7 @@ index 48d74da5..bd4f0098 100644
 +    }
 +
 +    // Below hysteresis exit (< trip - hyst): clear immediately once deeply cool (< trip - 5*hyst, i.e. < 60 C for CPU),
-+    // otherwise step down smoothly by -1 every 500 ms so brief dips never bang-bang back to full turbo.
++    // otherwise step down smoothly by -1 every 500 ms (250 ms in Savage) so brief dips never bang-bang back to full turbo.
 +    if (in.target <= 0) return kNoTarget;
 +    const int idleCoolMilliC = trip.milliC - 5 * trip.hystMilliC;
 +    if (milliC < idleCoolMilliC) {
@@ -4370,7 +4557,8 @@ index 48d74da5..bd4f0098 100644
 +        in.lastReleaseMs = nowMs;
 +        return in.target;
 +    }
-+    if (nowMs >= in.lastReleaseMs && nowMs - in.lastReleaseMs >= kDampedSubHystReleaseMs) {
++    const uint64_t subHystCooldown = perfMode ? kDampedPerfSubHystMs : kDampedSubHystReleaseMs;
++    if (nowMs >= in.lastReleaseMs && nowMs - in.lastReleaseMs >= subHystCooldown) {
 +        in.lastReleaseMs = nowMs;
 +        const int next = in.target - 1;
 +        return next > 0 ? next : kNoTarget;
@@ -4381,7 +4569,7 @@ index 48d74da5..bd4f0098 100644
  struct Zone {
      static constexpr unsigned kMaxPassive = 2, kMaxInstances = 3;
      erhai::Trip passive[kMaxPassive]{};
-@@ -68,6 +151,13 @@ struct Zone {
+@@ -68,6 +165,13 @@ struct Zone {
              if (passiveState[i].reached) return true;
          return false;
      }
@@ -4395,7 +4583,7 @@ index 48d74da5..bd4f0098 100644
      bool crossing(int milliC) const
      {
          for (unsigned i = 0; i < passiveCount; ++i)
-@@ -78,6 +168,7 @@ struct Zone {
+@@ -78,6 +182,7 @@ struct Zone {
  
  struct CoolingDevice {
      unsigned maxState = 0, state = 0;
@@ -4403,14 +4591,33 @@ index 48d74da5..bd4f0098 100644
  };
  
  class Zones {
-@@ -86,6 +177,29 @@ public:
+@@ -86,6 +191,48 @@ public:
      Zone tsens[4][kTsensSensors]{};
      Zone xo{};
      CoolingDevice cdev[kCdevs]{};
 +    bool smoothDamped = false;
++    bool perfProfile = false;
 +    bool inTick = false;
 +    unsigned tickBaseState[kCdevs]{};
 +    uint64_t tickNowMs = 0;
++
++    void setPerfProfile(bool on)
++    {
++        if (perfProfile == on) return;
++        perfProfile = on;
++        for (unsigned c = 0; c < 3; ++c) {
++            const erhai::Trip &trip = (c < 2)
++                ? (on ? erhai::cpuPassivePerf : erhai::cpuPassive)
++                : (on ? erhai::gpuPassivePerf : erhai::gpuPassive);
++            for (unsigned s = 1; s <= erhai::tsens[c].passiveLast && s < kTsensSensors; ++s) {
++                Zone &z = tsens[c][s];
++                if (z.passiveCount > 0) {
++                    z.passive[0] = trip;
++                    z.nextPollMs = 0;  // Force immediate re-evaluation on next sample.
++                }
++            }
++        }
++    }
 +
 +    void beginTick(uint64_t nowMs = 0)
 +    {
@@ -4433,17 +4640,30 @@ index 48d74da5..bd4f0098 100644
  
      Zones()
      {
-@@ -119,7 +233,8 @@ public:
+@@ -119,8 +266,20 @@ public:
      // a reading is not sampled and keeps its state, as thermal_zone_recheck does.
      bool sample(Zone &zone, int milliC, uint64_t nowMs)
      {
 -        const bool polled = zone.anyPassiveReached() && nowMs >= zone.nextPollMs;
+-        if (zone.seen && !polled && !zone.crossing(milliC)) return false;
 +        const bool active = zone.anyPassiveReached() || zone.anyInstanceActive();
 +        const bool polled = active && nowMs >= zone.nextPollMs;
-         if (zone.seen && !polled && !zone.crossing(milliC)) return false;
++        const int emergencyMilliC = perfProfile ? erhai::perfEmergencyMilliC : erhai::defaultEmergencyMilliC;
++        bool urgent = false;
++        if (smoothDamped && zone.passiveCount > 0) {
++            for (unsigned i = 0; i < zone.passiveCount; ++i) {
++                if (milliC >= zone.passive[i].milliC + kDampedOvershootFastMilliC ||
++                    milliC >= emergencyMilliC) {
++                    urgent = true;
++                    break;
++                }
++            }
++        }
++        if (zone.seen && !polled && !urgent && !zone.crossing(milliC)) return false;
          zone.lastTemperature = zone.seen ? zone.temperature : INT32_MIN;   // THERMAL_TEMP_INIT
          zone.temperature = milliC;
-@@ -133,12 +248,24 @@ public:
+         zone.seen = true;
+@@ -133,12 +292,24 @@ public:
              for (Instance &in : zone.instances[i]) {
                  if (in.cdev >= kCdevs) continue;
                  const CoolingDevice &d = cdev[in.cdev];
@@ -4452,7 +4672,7 @@ index 48d74da5..bd4f0098 100644
 +                if (inTick && nowMs > tickNowMs) tickNowMs = nowMs;
 +                in.target = smoothDamped
 +                    ? dampedStepWiseTarget(in, cur, d.maxState, trend, zone.passive[i], milliC, throttle, nowMs,
-+                                           d.lastStepUpMs)
++                                           d.lastStepUpMs, emergencyMilliC, perfProfile)
 +                    : stepWiseTarget(in, cur, d.maxState, trend, throttle);
                  in.initialized = true;
              }
@@ -4471,7 +4691,7 @@ index 48d74da5..bd4f0098 100644
              zone.nextPollMs = polled && zone.nextPollMs + zone.pollMs > nowMs ? zone.nextPollMs + zone.pollMs
                                                                                : nowMs + zone.pollMs;
          return true;
-@@ -263,4 +390,62 @@ constexpr uint32_t cpuSpeedLimitPercent(uint32_t ceilingKhz, uint32_t maxKhz)
+@@ -263,4 +434,62 @@ constexpr uint32_t cpuSpeedLimitPercent(uint32_t ceilingKhz, uint32_t maxKhz)
      return pct ? pct : 1u;
  }
  
@@ -4536,7 +4756,7 @@ index 48d74da5..bd4f0098 100644
  }  // namespace sm8750thermal::envelope
 diff --git a/drivers/soc/thermal/tests/pressure_filter.cpp b/drivers/soc/thermal/tests/pressure_filter.cpp
 new file mode 100644
-index 00000000..b774c3c5
+index 0000000..a72211e
 --- /dev/null
 +++ b/drivers/soc/thermal/tests/pressure_filter.cpp
 @@ -0,0 +1,189 @@
@@ -4598,8 +4818,8 @@ index 00000000..b774c3c5
 +                  "elden cpuPassive must remain 85 C / 5 C hyst");
 +    static_assert(erhai::gpuPassive.milliC == 85000 && erhai::gpuPassive.hystMilliC == 5000,
 +                  "elden gpuPassive must remain 85 C / 5 C hyst");
-+    static_assert(erhai::xoPassive0.milliC == 52000 && erhai::xoPassive1.milliC == 56000,
-+                  "elden xoPassive trips must remain 52 C / 56 C");
++    static_assert(erhai::xoPassive0.milliC == 65000 && erhai::xoPassive1.milliC == 70000,
++                  "elden xoPassive trips must remain 65 C / 70 C (stock dtbo_51 78/80 C)");
 +
 +    const scmi::Domain prime = makePrimeDomain();
 +    Zones z = eldenZones();
@@ -4751,10 +4971,10 @@ index 36d1d4b7..729b627e 100644
  #include "../SchedulerCallbacks.inc"
 diff --git a/drivers/soc/thermal/tests/thermal_tuning.cpp b/drivers/soc/thermal/tests/thermal_tuning.cpp
 new file mode 100644
-index 00000000..58ca7f3e
+index 0000000..51832cc
 --- /dev/null
 +++ b/drivers/soc/thermal/tests/thermal_tuning.cpp
-@@ -0,0 +1,469 @@
+@@ -0,0 +1,605 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Host unit tests & closed-loop TB322FC 6-thread thermal plant simulation for:
 +// 1) Sm8750Thermal interactive_floor_mode (0/1/2) & asymmetric idle-aware rate limiting (up/down_rate_limit_us)
@@ -4998,6 +5218,25 @@ index 00000000..58ca7f3e
 +    boostInputNow();
 +    CHECK(kPerfOpps[rig.mmio0] == governor::kInputBoostFloorPerfKhz);
 +    CHECK(kPrimeOpps[rig.mmio1] == governor::kInputBoostFloorPrimeKhz);
++
++    // 5. Active CPU min floor (min0_khz / min1_khz): applies while any core in domain is running,
++    //    never blocks idle drop to 384 MHz, and stays strictly subordinate to thermal cap!
++    tracker.inputBoostUntilAbs = 0;
++    schedState.minKhz[0] = 1785600u;
++    gNowUs += 2000;
++    gInstalled.csw(CONTEXT_SWITCH, 0, gNowUs, 0, &idleT, &bgAT, nullptr, nullptr);
++    CHECK(kPerfOpps[rig.mmio0] >= 1785600u);
++    // Thermal cap lower than min0_khz must still win!
++    schedState.sched[0].maxLevel = 5;  // 1363200 kHz
++    gNowUs += 2000;
++    gInstalled.csw(CONTEXT_SWITCH, 0, gNowUs, 0, &bgAT, &uiAT, nullptr, nullptr);
++    CHECK(rig.mmio0 == 5u);
++    schedState.sched[0].maxLevel = 15;
++    // All-idle still drops immediately to 384 MHz!
++    gNowUs += 100;
++    gInstalled.csw(CONTEXT_SWITCH, 0, gNowUs, 0, &uiAT, &idleT, nullptr, nullptr);
++    CHECK(rig.mmio0 == 0u);
++    schedState.minKhz[0] = 0;
 +}
 +
 +void testDampedThermalControllerInvariants()
@@ -5007,8 +5246,16 @@ index 00000000..58ca7f3e
 +                  "Pitfall #13: cpuPassive must remain 85 C / 5 C");
 +    static_assert(erhai::gpuPassive.milliC == 85000 && erhai::gpuPassive.hystMilliC == 5000,
 +                  "Pitfall #13: gpuPassive must remain 85 C / 5 C");
-+    static_assert(erhai::xoPassive0.milliC == 52000 && erhai::xoPassive1.milliC == 56000,
-+                  "Pitfall #13: xoPassive trips must remain 52 C / 56 C");
++    static_assert(erhai::xoPassive0.milliC == 65000 && erhai::xoPassive1.milliC == 70000,
++                  "Pitfall #13: xoPassive trips must remain 65 C / 70 C (stock dtbo_51 78/80 C)");
++    static_assert(erhai::xoGpuLowerState == 1,
++                  "XO passive should step GPU gently from state 1 instead of hard-locking state 5");
++    static_assert(erhai::cpuPassivePerf.milliC == 98000 && erhai::gpuPassivePerf.milliC == 98000 &&
++                  erhai::defaultEmergencyMilliC == 95000 && erhai::perfEmergencyMilliC == 101000 &&
++                  erhai::fastPollDefaultMs == 25 && erhai::fastPollPerfMs == 15,
++                  "Savage profile must use 98 C passive, 101 C emergency brake, and 15 ms fast poll");
++    static_assert(adc::skin.reg == 0x14b && adc::ap.reg == 0x144,
++                  "Stock TB322FC dtbo_51 maps skin=quiet-therm(0x14b) and ap=ap-therm(0x144)");
 +
 +    Zones z;
 +    z.smoothDamped = true;
@@ -5189,26 +5436,134 @@ index 00000000..58ca7f3e
 +    CHECK(smB600.peak < 90.0 && smB600.swing < legB.swing * 0.7);
 +    CHECK(smA.avgMhz >= legA.avgMhz && smB.avgMhz >= legB.avgMhz - 150.0);
 +
-+    // Verify XO passive zone (52 C / 4 C hyst, 5 s poll, GPU lower=5) & GPU passive zone (85 C) under smoothDamped=true:
++    // Verify XO passive zone (65 C / 5 C hyst, 5 s poll, GPU lower=1) under smoothDamped=true:
 +    Zones zxo;
 +    zxo.smoothDamped = true;
 +    zxo.setMaxState(kCpu0, 15);
 +    zxo.setMaxState(kCpu1, 15);
 +    zxo.setMaxState(kGpu, 13);
++    // 55 C XO (common under 15-19 W gaming) must NOT falsely cap GPU/CPU!
++    zxo.beginTick(500);
++    zxo.sample(zxo.xo, 55000, 500);
++    zxo.endTick();
++    CHECK(zxo.cdev[kCpu0].state == 0u && zxo.cdev[kCpu1].state == 0u && zxo.cdev[kGpu].state == 0u);
 +    zxo.beginTick(1000);
-+    zxo.sample(zxo.xo, 52500, 1000);
++    zxo.sample(zxo.xo, 65500, 1000);
 +    zxo.endTick();
-+    CHECK(zxo.cdev[kCpu0].state == 1u && zxo.cdev[kCpu1].state == 1u && zxo.cdev[kGpu].state == 5u);
-+    // XO dropping at 52.1 C (still >= 52 C): must NOT release yet.
++    CHECK(zxo.cdev[kCpu0].state == 1u && zxo.cdev[kCpu1].state == 1u && zxo.cdev[kGpu].state == 1u);
++    // XO dropping at 65.1 C (still >= 65 C): must NOT release yet.
 +    zxo.beginTick(6000);
-+    zxo.sample(zxo.xo, 52100, 6000);
++    zxo.sample(zxo.xo, 65100, 6000);
 +    zxo.endTick();
-+    CHECK(zxo.cdev[kCpu0].state == 1u && zxo.cdev[kGpu].state == 5u);
-+    // XO cools well below 48 C (35 C): clears immediately.
++    CHECK(zxo.cdev[kCpu0].state == 1u && zxo.cdev[kGpu].state == 1u);
++    // XO cools well below 60 C (35 C): clears immediately.
 +    zxo.beginTick(11000);
 +    zxo.sample(zxo.xo, 30000, 11000);
 +    zxo.endTick();
 +    CHECK(zxo.cdev[kCpu0].state == 0u && zxo.cdev[kCpu1].state == 0u && zxo.cdev[kGpu].state == 0u);
++}
++
++void testPerformanceProfileEnvelopeAndEmergencyBrake()
++{
++    Zones z;
++    z.smoothDamped = true;
++    z.setMaxState(kCpu0, 15);
++    z.setMaxState(kCpu1, 15);
++    z.setMaxState(kGpu, 13);
++
++    // 1. Default profile=0 still throttles immediately at 85 C.
++    uint64_t ms = 1000;
++    z.beginTick(ms);
++    z.sample(z.tsens[1][1], 86000, ms);
++    z.endTick();
++    CHECK(!z.perfProfile && z.cdev[kCpu1].state == 1u);
++
++    // 2. Enabling Savage performance profile raises passive trip to 98 C; steady 86 C is below 93 C exit and releases cleanly.
++    z.setPerfProfile(true);
++    CHECK(z.perfProfile && z.tsens[1][1].passive[0].milliC == 98000 && z.tsens[2][1].passive[0].milliC == 98000);
++    ms += 600;
++    z.beginTick(ms);
++    z.sample(z.tsens[1][1], 86000, ms);
++    z.endTick();
++    CHECK(z.cdev[kCpu1].state == 0u);
++
++    // 3. Steady 96 C in Savage mode stays uncapped (0 throttle).
++    ms += 100;
++    z.beginTick(ms);
++    z.sample(z.tsens[1][1], 96000, ms);
++    z.endTick();
++    CHECK(z.cdev[kCpu1].state == 0u);
++
++    // 4. Crossing 98.5 C engages smooth step-up +1; crossing 101.5 C triggers immediate emergency brake (+3)
++    //    even within 15 ms fast-poll interval (bypassing 250 ms nextPollMs!).
++    ms += 100;
++    z.beginTick(ms);
++    z.sample(z.tsens[1][1], 98500, ms);
++    z.endTick();
++    CHECK(z.cdev[kCpu1].state == 1u);
++
++    ms += 15;  // Only 15 ms later (< 250 ms cpuPollMs), sharp spike to 101.5 C must brake immediately!
++    z.beginTick(ms);
++    z.sample(z.tsens[1][1], 101500, ms);
++    z.endTick();
++    CHECK(z.cdev[kCpu1].state >= 4u);
++
++    // 4b. Tighter Savage release damping: cooling to 96.0 C (<= 96.5 C) releases -1 after 600 ms (vs 2000 ms default)!
++    const unsigned postBrake = z.cdev[kCpu1].state;
++    ms += 650;
++    z.beginTick(ms);
++    z.sample(z.tsens[1][1], 96000, ms);
++    z.endTick();
++    CHECK(z.cdev[kCpu1].state == postBrake - 1u);
++
++    // 5. Dropping back to default profile=0 while die is 87 C immediately re-engages 85 C protection!
++    z.setPerfProfile(false);
++    ms += 50;
++    z.beginTick(ms);
++    z.sample(z.tsens[1][1], 87000, ms);
++    z.endTick();
++    CHECK(!z.perfProfile && z.tsens[1][1].passive[0].milliC == 85000 && z.cdev[kCpu1].state >= postBrake - 1u);
++
++    // 6. Closed-loop 15 ms fast-poll plant simulation at 98 C Savage profile: higher avg MHz, peak <= 103 C!
++    const scmi::Domain prime = makeDomain(kPrimeOpps);
++    Zones zp;
++    zp.smoothDamped = true;
++    zp.setPerfProfile(true);
++    zp.setMaxState(kCpu0, 15);
++    zp.setMaxState(kCpu1, 15);
++    zp.setMaxState(kGpu, 13);
++
++    double tJunc = 35.0, tSens = 35.0, tXo = 26.0, peakDie = 0.0, sumMhz = 0.0;
++    unsigned steadySamples = 0;
++    uint64_t simMs = 0;
++    while (simMs < 180000ULL) {
++        const unsigned st = zp.cdev[kCpu1].state;
++        const uint32_t mhz = prime.levels[cpuCeilingLevel(prime, st)].khz / 1000u;
++        const double norm = double(mhz) / 4320.0;
++        const double deltaJuncEq = 2.0 + 74.0 * std::pow(norm, 2.5);
++        const double xoEq = 26.0 + 16.0 * (0.4 + 0.6 * std::pow(norm, 2.0));
++        const unsigned dtMs = (int(tSens * 1000.0) >= erhai::fastPollPerfMilliC) ? erhai::fastPollPerfMs : 100u;
++        const double dt = double(dtMs) / 1000.0;
++        tXo += (xoEq - tXo) * (dt / 90.0);
++        tJunc += ((tXo + deltaJuncEq) - tJunc) * (dt / 1.4);
++        tSens += (tJunc - tSens) * (dt / 1.8);
++        if (tSens > peakDie) peakDie = tSens;
++        if (simMs >= 20000ULL) {
++            sumMhz += double(mhz);
++            ++steadySamples;
++        }
++        const int dieMilliC = int(tSens * 1000.0);
++        zp.beginTick(simMs);
++        for (unsigned s = 1; s <= 4; ++s) {
++            zp.sample(zp.tsens[1][s], dieMilliC - int(s - 1) * 6000, simMs);
++        }
++        zp.endTick();
++        simMs += dtMs;
++    }
++    const double perfAvgMhz = sumMhz / steadySamples;
++    std::printf("TB322FC Savage Profile (98 C + 101 C brake + 15 ms fast poll, 180s): peak=%.1f C, avg=%.0f MHz\n",
++                peakDie, perfAvgMhz);
++    CHECK(peakDie < 103.0 && perfAvgMhz > 3850.0);
 +}
 +
 +}  // namespace
@@ -5221,7 +5576,8 @@ index 00000000..58ca7f3e
 +    testUiResponsivenessAndAsymmetricRateLimit();
 +    testDampedThermalControllerInvariants();
 +    testClosedLoopTb322fcThermalSoakSimulation();
-+    std::puts("Sm8750Thermal: DVFS idle-churn + asymmetric rate-limit + P8 damped soak PASS");
++    testPerformanceProfileEnvelopeAndEmergencyBrake();
++    std::puts("Sm8750Thermal: DVFS idle-churn + asymmetric rate-limit + P8 damped & perf soak PASS");
 +    return 0;
 +}
 diff --git a/drivers/soc/sensors/Sm8750Sensors/SensorsClient.c b/drivers/soc/sensors/Sm8750Sensors/SensorsClient.c

@@ -512,28 +512,41 @@ struct ThermalReading {
 enum PowerPreset: String {
     case eco, balanced, performance
 
-    // Enter warm / hot on either sensor. Values are tuning points, not safety limits.
+    // Enter warm / hot on either sensor (skin = stock quiet-therm 0x14b). Values are tuning points, not safety limits.
     var thresholds: [(chip:Double,skin:Double)] {
         switch self {
         case .eco: return [(64,41),(74,45)]
-        case .balanced: return [(70,43),(78,46)]
-        case .performance: return [(76,45),(82,48)]
+        case .balanced: return [(72,44),(80,47)]
+        case .performance: return [(86,48),(96,50)]
         }
     }
 
     // Admit the kernel's 200 ms CPU and 300 ms GPU touch floors before the first
     // event. DVFS still idles freely; no userspace timer or per-gesture writes.
     static let ecoDisplayLimits = ClockLimits(2400000,2649600,734)
+    // Stock ZUXOS Savage (case 300 + gpu_2) chassis-skin steps on quiet-therm (0x14b):
+    // 48 C -> GPU cap 900 MHz (keep Savage v2 active floors & damping);
+    // >= 50 C -> GPU cap 660 MHz (release active floors so chassis can cool, keep smooth damping & DCVS).
+    static let perfWarmSkinLimits = ClockLimits(
+        3072000,3801600,900,thermalProfile:1,allClusters:1,
+        min0Khz:1785600,min1Khz:2246400,downRateLimitUs:20000,gpuMinMhz:525,gpuBusyTarget:550
+    )
+    static let perfHotSkinLimits = ClockLimits(
+        2400000,3283200,660,thermalProfile:1,allClusters:1,
+        min0Khz:0,min1Khz:0,downRateLimitUs:20000,gpuMinMhz:0,gpuBusyTarget:550
+    )
 
     func limits(_ stage: Int) -> ClockLimits {
         let table: [ClockLimits]
         switch self {
         case .eco: table = [.init(2227200,2649600,660), .init(1996800,2246400,525), .init(1555200,1958400,443)]
         case .balanced: table = [.init(3072000,3801600,967), .init(2745600,3283200,832), .init(2227200,2649600,660)]
-        // Performance stages describe temperature only. Zero releases the
-        // userspace caps. DVFS, kernel thermal limits and the emergency
-        // fallback in PowerCurve.evaluate remain active.
-        case .performance: return .init(0,0,0)
+        // Savage performance mode enables kernel thermal_profile=1 (98 C passive / 101 C brake / 15 ms fast poll / tight release),
+        // all_clusters=1 (unlocks both 4.32 GHz Prime cores), 20 ms active down-rate damping, moderate active CPU/GPU floors
+        // (1.79 / 2.25 GHz, GPU 525 MHz — idle still drops freely), and aggressive GPU DCVS (BusyTarget 550) while releasing caps.
+        case .performance:
+            return .init(0,0,0,thermalProfile:1,allClusters:1,min0Khz:1785600,min1Khz:2246400,
+                         downRateLimitUs:20000,gpuMinMhz:525,gpuBusyTarget:550)
         }
         return table[stage]
     }
@@ -542,10 +555,34 @@ enum PowerPreset: String {
 struct ClockLimits: Equatable {
     static let sysctlKeys = ["kern.erhai_cpu.cap0_khz","kern.erhai_cpu.cap1_khz","machdep.sm8750_gpu_max_mhz"]
     static let cpuCapKeys = ["kern.erhai_cpu.cap0_khz","kern.erhai_cpu.cap1_khz"]
+    static let thermalProfileKey = "kern.erhai_cpu.thermal_profile"
+    static let allClustersKey = "kern.erhai_cpu.all_clusters"
+    static let min0Key = "kern.erhai_cpu.min0_khz"
+    static let min1Key = "kern.erhai_cpu.min1_khz"
+    static let downRateLimitKey = "kern.erhai_cpu.down_rate_limit_us"
+    static let gpuMinKey = "machdep.sm8750_gpu_min_mhz"
+    static let gpuBusyTargetKey = "machdep.sm8750_gpu_busy_target"
+    static let defaultDownRateLimitUs: Int32 = 1000
+    static let defaultGpuBusyTarget: Int32 = 750
     let cpu0, cpu1, gpu: Int32
-    init(_ a:Int32, _ b:Int32, _ g:Int32) { cpu0 = a; cpu1 = b; gpu = g }
+    let thermalProfile: Int32
+    let allClusters: Int32
+    let min0Khz: Int32
+    let min1Khz: Int32
+    let downRateLimitUs: Int32
+    let gpuMinMhz: Int32
+    let gpuBusyTarget: Int32
+    init(_ a:Int32, _ b:Int32, _ g:Int32, thermalProfile: Int32 = 0, allClusters: Int32 = 0,
+         min0Khz: Int32 = 0, min1Khz: Int32 = 0, downRateLimitUs: Int32 = ClockLimits.defaultDownRateLimitUs,
+         gpuMinMhz: Int32 = 0, gpuBusyTarget: Int32 = ClockLimits.defaultGpuBusyTarget) {
+        cpu0 = a; cpu1 = b; gpu = g; self.thermalProfile = thermalProfile; self.allClusters = allClusters
+        self.min0Khz = min0Khz; self.min1Khz = min1Khz; self.downRateLimitUs = downRateLimitUs
+        self.gpuMinMhz = gpuMinMhz; self.gpuBusyTarget = gpuBusyTarget
+    }
     var summary: String {
-        if cpu0 == 0 { return "上限由系统调度" }
+        if cpu0 == 0 {
+            return thermalProfile != 0 ? "野兽满血 (98°C/101°C急刹)" : "上限由系统调度"
+        }
         return String(format:"上限  CPU %.2f / %.2f GHz   GPU %d MHz",
                       Double(cpu0)/1e6,Double(cpu1)/1e6,gpu)
     }
@@ -564,13 +601,42 @@ struct ClockLimits: Equatable {
                 return false
             }
         }
+        // Best-effort sync of optional Savage kernel knobs (gracefully skipped on older kernels without them).
+        let optionalPairs: [(String, Int32)] = [
+            (Self.thermalProfileKey, thermalProfile),
+            (Self.allClustersKey, allClusters),
+            (Self.min0Key, min0Khz),
+            (Self.min1Key, min1Khz),
+            (Self.downRateLimitKey, downRateLimitUs),
+            (Self.gpuMinKey, gpuMinMhz),
+            (Self.gpuBusyTargetKey, gpuBusyTarget),
+        ]
+        for (key, target) in optionalPairs {
+            if let cur = read(key), cur != target {
+                _ = write(key, target)
+            }
+        }
         return true
     }
 
-    /// Restore CPU caps (0 = firmware maximum) and any captured initial GPU cap on daemon exit.
+    /// Restore CPU caps (0 = firmware maximum), Savage kernel knobs, and initial GPU cap on exit.
     static func restoreOnExit(initialCaps: [String: Int32] = [:],
                               read: (String) -> Int32? = readSysctlInt32,
                               write: (String, Int32) -> Bool = writeSysctlInt32) {
+        let defaults: [(String, Int32)] = [
+            (thermalProfileKey, 0),
+            (allClustersKey, 0),
+            (min0Key, 0),
+            (min1Key, 0),
+            (downRateLimitKey, defaultDownRateLimitUs),
+            (gpuMinKey, 0),
+            (gpuBusyTargetKey, defaultGpuBusyTarget),
+        ]
+        for (key, target) in defaults {
+            if let cur = read(key), cur != target {
+                _ = write(key, target)
+            }
+        }
         for key in cpuCapKeys {
             let target = initialCaps[key] ?? 0
             if let cur = read(key), cur != target {
@@ -596,7 +662,7 @@ struct PowerCurve {
     // display hysteresis in performance mode, never the hardware limits.
     private mutating func recovered(_ r: ThermalReading, chip: Double, now: Double) -> Bool {
         guard r.thermalState == 0, r.rawState == 0, chip <= 64,
-              r.xoC > 0, r.xoC <= 43, r.skinC <= 44 else {
+              r.xoC > 0, r.xoC <= 43, r.skinC <= 47 else {
             recoveredSamples = 0
             return false
         }
@@ -646,6 +712,16 @@ struct PowerCurve {
         previous = preset
         if r.thermalState >= 2 { return (PowerPreset.eco.limits(2),"过热保护") }
         let label = low && request != .eco ? "低电量" : ["常温","温热","高温"][stage]
+        if preset == .performance {
+            if !displayOn { return (.init(0,0,0,thermalProfile:0,allClusters:0), label) }
+            if stage >= 2 && r.skinC >= curve[1].skin {
+                return (PowerPreset.perfHotSkinLimits, "壳温保护")
+            }
+            if stage >= 1 && r.skinC >= curve[0].skin {
+                return (PowerPreset.perfWarmSkinLimits, "壳温稳态")
+            }
+            return (preset.limits(stage), label)
+        }
         if preset == .eco && stage == 0 && displayOn && !low {
             return (PowerPreset.ecoDisplayLimits,label)
         }
@@ -655,8 +731,8 @@ struct PowerCurve {
 
 enum ThermalVrrTier: Int, Equatable {
     case normal = 0
-    case warm = 1   // thermal-state >= 1 or XO/skin >= 44 C -> game 120 Hz, daily 90 Hz
-    case hot = 2    // thermal-state >= 2 or XO >= 50 C or skin >= 48 C -> game 90 Hz, daily 60 Hz
+    case warm = 1   // default: state>=1 / XO>=55 / skin>=45; Savage: XO>=60 / skin>=48
+    case hot = 2    // default: state>=2 / XO>=62 / skin>=49; Savage: state>=2 / XO>=64 / skin>=52
 }
 
 struct ThermalVrrTracker {
@@ -664,9 +740,13 @@ struct ThermalVrrTracker {
     private(set) var tier: ThermalVrrTier = .normal
     private var coolSince: Double? = nil
 
-    mutating func update(_ r: ThermalReading, now: Double) -> ThermalVrrTier {
-        let hotEnter = r.thermalState >= 2 || r.xoC >= 50.0 || r.skinC >= 48.0
-        let warmEnter = r.thermalState >= 1 || r.xoC >= 44.0 || r.skinC >= 44.0
+    mutating func update(_ r: ThermalReading, now: Double, savage: Bool = false) -> ThermalVrrTier {
+        let hotEnter = savage
+            ? (r.thermalState >= 2 || r.xoC >= 64.0 || r.skinC >= 52.0)
+            : (r.thermalState >= 2 || r.xoC >= 62.0 || r.skinC >= 49.0)
+        let warmEnter = savage
+            ? (r.xoC >= 60.0 || r.skinC >= 48.0)
+            : (r.thermalState >= 1 || r.xoC >= 55.0 || r.skinC >= 45.0)
 
         if hotEnter {
             tier = .hot
@@ -684,7 +764,9 @@ struct ThermalVrrTracker {
                 coolSince = nil
             }
         case .warm:
-            let warmExitOk = canCool && r.thermalState == 0 && r.xoC <= 41.0 && r.skinC <= 41.0
+            let warmExitOk = savage
+                ? (canCool && r.xoC <= 56.0 && r.skinC <= 45.0)
+                : (canCool && r.thermalState == 0 && r.xoC <= 51.0 && r.skinC <= 42.0)
             if warmExitOk {
                 if let start = coolSince, now >= start {
                     if now - start >= Self.exitDwellSec {
@@ -698,7 +780,9 @@ struct ThermalVrrTracker {
                 coolSince = nil
             }
         case .hot:
-            let hotExitOk = canCool && r.thermalState <= 1 && r.xoC <= 47.0 && r.skinC <= 45.0
+            let hotExitOk = savage
+                ? (canCool && r.thermalState <= 1 && r.xoC <= 60.0 && r.skinC <= 48.0)
+                : (canCool && r.thermalState <= 1 && r.xoC <= 58.0 && r.skinC <= 46.0)
             if hotExitOk {
                 if let start = coolSince, now >= start {
                     if now - start >= Self.exitDwellSec {
@@ -1032,7 +1116,7 @@ while gTerminateRequested == 0 {
                                                    now: uptime, displayOn: cachedDisplayOn)
         powerNote = limits.apply() ? reason + " · " + limits.summary : "频率上限未生效，正在重试"
         if cfg.thermal_cap {
-            cachedThermalTier = thermalTracker.update(reading, now: uptime)
+            cachedThermalTier = thermalTracker.update(reading, now: uptime, savage: preset == .performance && !cachedLowPower && !cachedBattery.isLow)
         } else {
             thermalTracker = ThermalVrrTracker()
             cachedThermalTier = .normal

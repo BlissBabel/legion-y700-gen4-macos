@@ -200,6 +200,32 @@ class TestToolkitInstallerAndBlackboxScripts(unittest.TestCase):
         self.assertIn("/Applications/EldenToolbox.app", res_un.stdout)
         self.assertIn("restore_authdb.sh", res_un.stdout)
         self.assertIn("org.elden.powerkey-sleep", res_un.stdout)
+        for token in (
+            "kern.erhai_cpu.thermal_profile=0",
+            "kern.erhai_cpu.all_clusters=0",
+            "kern.erhai_cpu.min0_khz=0",
+            "kern.erhai_cpu.min1_khz=0",
+            "kern.erhai_cpu.down_rate_limit_us=1000",
+            "machdep.sm8750_gpu_min_mhz=0",
+            "machdep.sm8750_gpu_busy_target=750",
+            "machdep.sm8750_gpu_max_mhz=0",
+        ):
+            self.assertIn(token, res_un.stdout)
+
+        res_off = subprocess.run(
+            ["bash", str(inst), "--dry-run", "--yes", "--autostart-off", "status"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_off.returncode, 0, res_off.stderr)
+        for token in (
+            "kern.erhai_cpu.thermal_profile=0",
+            "kern.erhai_cpu.all_clusters=0",
+            "kern.erhai_cpu.down_rate_limit_us=1000",
+            "machdep.sm8750_gpu_busy_target=750",
+            "machdep.sm8750_gpu_max_mhz=0",
+        ):
+            self.assertIn(token, res_off.stdout)
 
         res_on = subprocess.run(
             ["bash", str(inst), "--dry-run", "--yes", "--autostart-on", "status,keyboard"],
