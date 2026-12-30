@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 import ApplicationServices
+import CoreGraphics
 import Foundation
 
 private final class Node: FocusElement {
@@ -159,6 +160,50 @@ extension TypingTests {
         policy.manualHide()
         for _ in 0..<6 { precondition(policy.unavailable() == .none) }
         let same = try editor(leaf)
+        precondition(policy.update(same, visible: false) == .none)
+        // Explicit re-tap inside the dismissed input box must reopen immediately.
+        let editorBox = CGRect(x: 100, y: 200, width: 300, height: 40)
+        // 1. Inside frame -> hit; outside frame -> miss.
+        precondition(matchesRetapPoint(CGPoint(x: 150, y: 220), frame: editorBox, fallbackHit: { false }))
+        precondition(matchesRetapPoint(CGPoint(x: 92, y: 220), frame: editorBox, fallbackHit: { false })) // within 10pt margin
+        precondition(!matchesRetapPoint(CGPoint(x: 50, y: 50), frame: editorBox, fallbackHit: { true }))
+        // 2. Missing frame (AXPosition/AXSize unavailable) must NOT blindly treat arbitrary clicks as hits;
+        //    only an explicit AX hit-test match may confirm re-tap.
+        precondition(!matchesRetapPoint(CGPoint(x: 50, y: 50), frame: nil, fallbackHit: { false }))
+        precondition(matchesRetapPoint(CGPoint(x: 150, y: 220), frame: nil, fallbackHit: { true }))
+
+        // 3. Sequence number & completion-time expiry validation in RetapTracker.
+        var tracker = RetapTracker<Node>()
+        let otherField = Node("AXTextField")
+        // 3a. Click outside dismissed editor -> stays hidden.
+        let cOut = tracker.recordClick(at: CGPoint(x: 50, y: 50), now: 10.0)
+        precondition(tracker.activeCandidate(now: 10.025) == cOut)
+        precondition(!tracker.consumeIfValid(candidate: cOut, hitEditor: false, sampled: same!, policy: policy, now: 10.05))
+        precondition(policy.update(same, visible: false) == .none)
+
+        // 3b. Slow AX probe completing after 350ms TTL -> expired click ignored, stays hidden.
+        let cSlow = tracker.recordClick(at: CGPoint(x: 150, y: 220), now: 20.0)
+        precondition(tracker.activeCandidate(now: 20.025) == cSlow)
+        precondition(!tracker.consumeIfValid(candidate: cSlow, hitEditor: true, sampled: same!, policy: policy, now: 20.40))
+        precondition(tracker.pending == nil)
+        precondition(policy.update(same, visible: false) == .none)
+
+        // 3c. Rapid consecutive clicks: stale click 1 returning after click 2 must be ignored
+        //     and must NOT erase click 2's pending state.
+        let c1 = tracker.recordClick(at: CGPoint(x: 150, y: 220), now: 30.0)
+        let c2 = tracker.recordClick(at: CGPoint(x: 160, y: 220), now: 30.10)
+        precondition(c2.seq > c1.seq)
+        precondition(!tracker.consumeIfValid(candidate: c1, hitEditor: true, sampled: same!, policy: policy, now: 30.12))
+        precondition(tracker.pending == c2)
+        // Wrong sampled element (not the dismissed field) must not consume click 2.
+        precondition(!tracker.consumeIfValid(candidate: c2, hitEditor: true, sampled: otherField, policy: policy, now: 30.13))
+        precondition(tracker.pending == c2)
+        // Valid click 2 for the dismissed field consumes cleanly and reopens immediately.
+        precondition(tracker.consumeIfValid(candidate: c2, hitEditor: true, sampled: same!, policy: policy, now: 30.14))
+        precondition(tracker.pending == nil)
+        policy.clearDismissedForRetap()
+        precondition(policy.update(same, visible: false) == .show)
+        policy.manualHide()
         precondition(policy.update(same, visible: false) == .none)
         precondition(policy.update(Node("AXTextField"), visible: false) == .show)
         for _ in 0..<3 { precondition(policy.unavailable() == .none) }
