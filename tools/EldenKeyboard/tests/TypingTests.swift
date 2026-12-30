@@ -168,6 +168,7 @@ struct TypingTests {
         panel.panel = "表情"
         precondition(!panel.showsLayoutSwitch)
         checkFocus()
+        checkKeyClicks()
         checkSpotlight()
         try checkWebFocus()
         let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
