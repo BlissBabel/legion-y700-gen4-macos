@@ -24,6 +24,7 @@ struct RefreshConfig: Codable {
     var low_power_hz: Int = 60        // Hz when Low Power Mode is active or battery <= 20%
     var thermal_cap: Bool = true      // step down auto Hz under sustained thermal pressure (saves 0.9-1.7 W)
     var battery_smart: Bool = true    // unplugged adaptive ceiling (<=40%) & faster idle drop
+    var wifi_low_latency: Bool = false // request disabling WCN7851 DTIM power-save (machdep.sm8750_wifi_ps=0) for low-jitter LAN/remote desktop
     var game_apps: [String] = [
         "steam", "moonlight", "dolphin", "ppsspp", "retroarch", "pcsx2",
         "crossover", "whisky", "minecraft", "genshin", "starrail", "wuthering",
@@ -47,6 +48,7 @@ struct RefreshConfig: Codable {
         low_power_hz = try c.decodeIfPresent(Int.self, forKey: .low_power_hz) ?? d.low_power_hz
         thermal_cap = try c.decodeIfPresent(Bool.self, forKey: .thermal_cap) ?? d.thermal_cap
         battery_smart = try c.decodeIfPresent(Bool.self, forKey: .battery_smart) ?? d.battery_smart
+        wifi_low_latency = try c.decodeIfPresent(Bool.self, forKey: .wifi_low_latency) ?? d.wifi_low_latency
         game_apps = try c.decodeIfPresent([String].self, forKey: .game_apps) ?? d.game_apps
     }
 }
@@ -69,6 +71,9 @@ struct RefreshState: Codable {
     var low_power: Bool
     var power_profile: String
     var power_note: String
+    var wifi_low_latency: Bool
+    var wifi_low_latency_dispatched: Bool
+    var wifi_low_latency_ok: Bool
     var display_on: Bool
     var updated_at: Double
 }
@@ -82,6 +87,9 @@ struct RefreshStateKey: Equatable {
     var low_power: Bool
     var power_profile: String
     var power_note: String
+    var wifi_low_latency: Bool
+    var wifi_low_latency_dispatched: Bool
+    var wifi_low_latency_ok: Bool
     var display_on: Bool
 }
 
@@ -651,6 +659,89 @@ struct ClockLimits: Equatable {
     }
 }
 
+/// Controls WCN7851 station 802.11 power-save target (`machdep.sm8750_wifi_ps`).
+/// `sysctlPs()` updates `gPsWanted` and the driver's `psTurn()` sends the firmware WMI command
+/// asynchronously, so `dispatched` strictly records whether the sysctl target was dispatched
+/// rather than guaranteeing firmware acknowledgment. Preserves `awdl0` (AirDrop).
+struct WifiLowLatencyController {
+    static let sysctlKey = "machdep.sm8750_wifi_ps"
+    private(set) var managed = false
+    private(set) var initialValue: Int32? = nil
+    private(set) var dispatched = false
+    private(set) var lastSyncSucceeded = true
+    private var failureLogged = false
+
+    mutating func captureInitial(read: (String) -> Int32? = readSysctlInt32) {
+        if initialValue == nil {
+            initialValue = read(Self.sysctlKey)
+        }
+    }
+
+    @discardableResult
+    mutating func sync(enabled: Bool,
+                       read: (String) -> Int32? = readSysctlInt32,
+                       write: (String, Int32) -> Bool = writeSysctlInt32) -> Bool {
+        // Leave manual CLI sysctl overrides untouched until the user enables the toggle.
+        if !enabled && !managed {
+            dispatched = false
+            lastSyncSucceeded = true
+            failureLogged = false
+            return true
+        }
+        guard let cur = read(Self.sysctlKey) else {
+            lastSyncSucceeded = false
+            if !failureLogged {
+                failureLogged = true
+                fputs("[elden-refreshd] WARN: failed to read \(Self.sysctlKey) while syncing wifi_low_latency=\(enabled)\n", stderr)
+            }
+            return false
+        }
+        if initialValue == nil { initialValue = cur }
+        let target: Int32 = enabled ? 0 : 1
+        if cur == target {
+            managed = enabled
+            dispatched = enabled
+            lastSyncSucceeded = true
+            failureLogged = false
+            return true
+        }
+        guard write(Self.sysctlKey, target) else {
+            dispatched = (cur == 0)
+            lastSyncSucceeded = false
+            if !failureLogged {
+                failureLogged = true
+                fputs("[elden-refreshd] WARN: failed to write \(Self.sysctlKey)=\(target)\n", stderr)
+            }
+            return false
+        }
+        managed = enabled
+        dispatched = enabled
+        lastSyncSucceeded = true
+        failureLogged = false
+        return true
+    }
+
+    mutating func restoreOnExit(read: (String) -> Int32? = readSysctlInt32,
+                                write: (String, Int32) -> Bool = writeSysctlInt32) {
+        guard managed, let initVal = initialValue else { return }
+        let cur = read(Self.sysctlKey)
+        if let cur, cur == initVal {
+            managed = false
+            dispatched = (initVal == 0)
+            lastSyncSucceeded = true
+            return
+        }
+        let ok = write(Self.sysctlKey, initVal)
+        managed = false
+        if ok {
+            dispatched = (initVal == 0)
+        } else if let cur {
+            dispatched = (cur == 0)
+        }
+        lastSyncSucceeded = ok
+    }
+}
+
 struct PowerCurve {
     private(set) var stage = 0
     private var cooledAt: Double?
@@ -941,6 +1032,11 @@ private func saveState(_ state: RefreshState) {
     }
 }
 
+private func removeState(at path: String = kStatePath) {
+    unlink(path)
+    unlink(path + ".tmp")
+}
+
 private func ensureDefaultConfig() {
     if !FileManager.default.fileExists(atPath: kConfigPath) {
         let enc = JSONEncoder()
@@ -1025,6 +1121,9 @@ private func dockActive() -> Bool {
 private var lastSleepCheck = -Double.infinity
 var cfg = loadJSON(RefreshConfig.self, path: kConfigPath) ?? RefreshConfig()
 var hint = loadJSON(RefreshHint.self, path: kHintPath) ?? RefreshHint()
+var wifiLowLatency = WifiLowLatencyController()
+wifiLowLatency.captureInitial()
+wifiLowLatency.sync(enabled: cfg.wifi_low_latency)
 var cfgMtime = fileMtime(kConfigPath)
 var hintMtime = fileMtime(kHintPath)
 var wsPlistMtime: TimeInterval = -1   // force initial check on daemon startup
@@ -1069,6 +1168,9 @@ while gTerminateRequested == 0 {
             if let loaded = loadJSON(RefreshConfig.self, path: kConfigPath) {
                 cfgMtime = cm
                 if cfg.power_profile != loaded.power_profile { lastPowerCheck = 0 }
+                if cfg.wifi_low_latency != loaded.wifi_low_latency {
+                    wifiLowLatency.sync(enabled: loaded.wifi_low_latency)
+                }
                 cfg = loaded
                 cachedIsGame = recomputeIsGame(cfg, hint)
             }
@@ -1108,6 +1210,7 @@ while gTerminateRequested == 0 {
 
     if uptime - lastPowerCheck >= 2.0 || lastPowerCheck == 0 || wasOn != cachedDisplayOn {
         lastPowerCheck = uptime
+        wifiLowLatency.sync(enabled: cfg.wifi_low_latency)
         cachedLowPower = lowPowerMode(hint: hint.low_power)
         sampleBattery(&cachedBattery)
         let reading = readThermalReading()
@@ -1152,6 +1255,9 @@ while gTerminateRequested == 0 {
             low_power: lowPwrFlag,
             power_profile: cfg.power_profile,
             power_note: powerNote,
+            wifi_low_latency: cfg.wifi_low_latency,
+            wifi_low_latency_dispatched: wifiLowLatency.dispatched,
+            wifi_low_latency_ok: wifiLowLatency.lastSyncSucceeded,
             display_on: true
         )
         // Event-gated write: zero steady-state APFS disk churn when refresh state is unchanged.
@@ -1166,6 +1272,9 @@ while gTerminateRequested == 0 {
                 low_power: key.low_power,
                 power_profile: key.power_profile,
                 power_note: key.power_note,
+                wifi_low_latency: key.wifi_low_latency,
+                wifi_low_latency_dispatched: key.wifi_low_latency_dispatched,
+                wifi_low_latency_ok: key.wifi_low_latency_ok,
                 display_on: true,
                 updated_at: now
             ))
@@ -1189,6 +1298,9 @@ while gTerminateRequested == 0 {
             low_power: lowPwrFlag,
             power_profile: cfg.power_profile,
             power_note: powerNote,
+            wifi_low_latency: cfg.wifi_low_latency,
+            wifi_low_latency_dispatched: wifiLowLatency.dispatched,
+            wifi_low_latency_ok: wifiLowLatency.lastSyncSucceeded,
             display_on: false
         )
         if key != lastWrittenKey {
@@ -1202,6 +1314,9 @@ while gTerminateRequested == 0 {
                 low_power: key.low_power,
                 power_profile: key.power_profile,
                 power_note: key.power_note,
+                wifi_low_latency: key.wifi_low_latency,
+                wifi_low_latency_dispatched: key.wifi_low_latency_dispatched,
+                wifi_low_latency_ok: key.wifi_low_latency_ok,
                 display_on: false,
                 updated_at: now
             ))
@@ -1227,4 +1342,6 @@ while gTerminateRequested == 0 {
 }
 
 sleepService.stop()
+wifiLowLatency.restoreOnExit()
 ClockLimits.restoreOnExit(initialCaps: initialPowerCaps)
+removeState()

@@ -2135,3 +2135,18 @@ guards = [
   "scripts/installer/elden_on_device_engine.py::_recovery_has_no_kernel",
   "test_multiboot_toolkit.py::test_pitfall156_stage0_bootconfig_flags_and_charger_tokens",
 ]
+
+[[pitfalls]]
+id = 157
+workspace_ids = []
+severity = "P1"
+subsystem = "loginwindow_virtualdisplay_deadlock_and_wifi_low_latency"
+summary = "Third-party remote-desktop LaunchAgents in /Library/LaunchAgents that declare LimitLoadToSessionType=LoginWindow repeatedly create and destroy VirtualDisplay instances on lock/wake, causing WindowServer display reconfiguration sync timeouts and timed-out fences that freeze sm8750-dpu-flips so neither native password nor EldenUnlock PIN UI renders; meanwhile default WCN7851 DTIM power-save (machdep.sm8750_wifi_ps=1) causes 100-150 ms periodic RTT spikes during remote-desktop sessions. Fix: audit third-party LoginWindow LaunchAgents in scripts/collect_blackbox_logs.sh (preferring native plutil on macOS without touching /usr/bin/python3 CLT stub, falling back to verified non-stub python3 only when needed, and marking unparsed plists as [SKIP]), document narrowing LimitLoadToSessionType to Aqua in docs/TROUBLESHOOTING.md, and add a persisted Wi-Fi Low Latency toggle in EldenStatus + elden-refreshd (WifiLowLatencyController dispatches machdep.sm8750_wifi_ps=0 with dispatched-state semantics, restores on exit even on transient nil read, invalidates published state file on exit, and preserves awdl0)."
+enforcement = "automated_guard"
+guards = [
+  "scripts/collect_blackbox_logs.sh::token:audit_loginwindow_agents",
+  "tools/EldenStatus/elden-refreshd.swift::token:WifiLowLatencyController",
+  "tools/EldenStatus/EldenStatus.swift::token:wifiLowLatencyChanged",
+  "docs/TROUBLESHOOTING.md::token:LimitLoadToSessionType",
+  "test_toolkit_setup_and_blackbox.py::test_blackbox_collector_flags_third_party_loginwindow_agents",
+]

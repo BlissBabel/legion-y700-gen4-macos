@@ -208,6 +208,79 @@ for optKey in [ClockLimits.thermalProfileKey, ClockLimits.allClustersKey, ClockL
 }
 assert(exitValues == oldValues)
 print("PASS simulated write rollback, no-op, absent knobs, config migration, exit restore")
+
+// WifiLowLatencyController: leave untouched when off, dispatch 0 on enable, restore 1 on disable/exit, fail-safe when absent.
+do {
+    var psVal: Int32? = 1
+    var psWrites = 0
+    var ctrl = WifiLowLatencyController()
+    ctrl.captureInitial(read: { _ in psVal })
+    assert(ctrl.sync(enabled: false, read: { _ in psVal }, write: { _, v in psVal = v; psWrites += 1; return true }))
+    assert(psVal == 1 && psWrites == 0 && !ctrl.managed)
+    // Manual CLI override (0) is preserved while toggle stays off.
+    psVal = 0
+    assert(ctrl.sync(enabled: false, read: { _ in psVal }, write: { _, v in psVal = v; psWrites += 1; return true }))
+    assert(psVal == 0 && psWrites == 0 && !ctrl.managed)
+    // Enabling from power-save=1 dispatches 0 once; repeated sync is a no-op.
+    psVal = 1
+    assert(ctrl.sync(enabled: true, read: { _ in psVal }, write: { _, v in psVal = v; psWrites += 1; return true }))
+    assert(psVal == 0 && psWrites == 1 && ctrl.managed && ctrl.dispatched && ctrl.lastSyncSucceeded)
+    assert(ctrl.sync(enabled: true, read: { _ in psVal }, write: { _, v in psVal = v; psWrites += 1; return true }))
+    assert(psVal == 0 && psWrites == 1 && ctrl.managed && ctrl.dispatched && ctrl.lastSyncSucceeded)
+    // Write failure reports dispatched=false and lastSyncSucceeded=false, then recovers cleanly on retry.
+    var failCtrl = WifiLowLatencyController()
+    var failPs: Int32? = 1
+    assert(!failCtrl.sync(enabled: true, read: { _ in failPs }, write: { _, _ in false }))
+    assert(!failCtrl.dispatched && !failCtrl.lastSyncSucceeded && !failCtrl.managed)
+    assert(failCtrl.sync(enabled: true, read: { _ in failPs }, write: { _, v in failPs = v; return true }))
+    assert(failPs == 0 && failCtrl.dispatched && failCtrl.lastSyncSucceeded && failCtrl.managed)
+    // Disabling restores 1 once and releases management.
+    assert(ctrl.sync(enabled: false, read: { _ in psVal }, write: { _, v in psVal = v; psWrites += 1; return true }))
+    assert(psVal == 1 && psWrites == 2 && !ctrl.managed && !ctrl.dispatched && ctrl.lastSyncSucceeded)
+    // Re-enabling then daemon exit restores initialValue (1) and invalidates published state file.
+    assert(ctrl.sync(enabled: true, read: { _ in psVal }, write: { _, v in psVal = v; psWrites += 1; return true }))
+    assert(psVal == 0 && ctrl.managed && ctrl.dispatched)
+    ctrl.restoreOnExit(read: { _ in psVal }, write: { _, v in psVal = v; psWrites += 1; return true })
+    assert(psVal == 1 && !ctrl.managed && !ctrl.dispatched && ctrl.lastSyncSucceeded)
+    let tmpState = NSTemporaryDirectory() + "elden-refresh-state-\(getpid()).json"
+    FileManager.default.createFile(atPath: tmpState, contents: Data("{}".utf8))
+    FileManager.default.createFile(atPath: tmpState + ".tmp", contents: Data("{}".utf8))
+    assert(FileManager.default.fileExists(atPath: tmpState))
+    removeState(at: tmpState)
+    assert(!FileManager.default.fileExists(atPath: tmpState))
+    assert(!FileManager.default.fileExists(atPath: tmpState + ".tmp"))
+    // Failed restoreOnExit reports lastSyncSucceeded=false while preserving observed dispatched state.
+    var restoreFailCtrl = WifiLowLatencyController()
+    var rfPs: Int32? = 1
+    restoreFailCtrl.captureInitial(read: { _ in rfPs })
+    assert(restoreFailCtrl.sync(enabled: true, read: { _ in rfPs }, write: { _, v in rfPs = v; return true }))
+    restoreFailCtrl.restoreOnExit(read: { _ in rfPs }, write: { _, _ in false })
+    assert(rfPs == 0 && !restoreFailCtrl.managed && restoreFailCtrl.dispatched && !restoreFailCtrl.lastSyncSucceeded)
+    // Transient nil read on exit still attempts write of captured initial value and reports write outcome.
+    var nilReadOkCtrl = WifiLowLatencyController()
+    var nrOkPs: Int32? = 1
+    var nrOkWrites = 0
+    nilReadOkCtrl.captureInitial(read: { _ in nrOkPs })
+    assert(nilReadOkCtrl.sync(enabled: true, read: { _ in nrOkPs }, write: { _, v in nrOkPs = v; return true }))
+    nilReadOkCtrl.restoreOnExit(read: { _ in nil }, write: { _, v in nrOkPs = v; nrOkWrites += 1; return true })
+    assert(nrOkWrites == 1 && nrOkPs == 1 && !nilReadOkCtrl.managed && !nilReadOkCtrl.dispatched && nilReadOkCtrl.lastSyncSucceeded)
+    var nilReadFailCtrl = WifiLowLatencyController()
+    var nrFailPs: Int32? = 1
+    var nrFailWrites = 0
+    nilReadFailCtrl.captureInitial(read: { _ in nrFailPs })
+    assert(nilReadFailCtrl.sync(enabled: true, read: { _ in nrFailPs }, write: { _, v in nrFailPs = v; return true }))
+    nilReadFailCtrl.restoreOnExit(read: { _ in nil }, write: { _, _ in nrFailWrites += 1; return false })
+    assert(nrFailWrites == 1 && nrFailPs == 0 && !nilReadFailCtrl.managed && nilReadFailCtrl.dispatched && !nilReadFailCtrl.lastSyncSucceeded)
+    // Absent kernel sysctl returns false without writing and surfaces failure state.
+    var absentCtrl = WifiLowLatencyController()
+    assert(!absentCtrl.sync(enabled: true, read: { _ in nil }, write: { _, _ in fatalError() }))
+    assert(!absentCtrl.lastSyncSucceeded && !absentCtrl.dispatched)
+    let cfgDefault = try! JSONDecoder().decode(RefreshConfig.self, from: Data("{}".utf8))
+    assert(cfgDefault.wifi_low_latency == false)
+    let cfgEnabled = try! JSONDecoder().decode(RefreshConfig.self, from: Data(#"{"wifi_low_latency":true}"#.utf8))
+    assert(cfgEnabled.wifi_low_latency == true)
+    print("PASS WifiLowLatencyController enable/disable/manual-preserve/exit-restore/config-decode")
+}
 TEST
 swiftc "$tmp/main.swift" -o "$tmp/profiles"
 "$tmp/profiles"
