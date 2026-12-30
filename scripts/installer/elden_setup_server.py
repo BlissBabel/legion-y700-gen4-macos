@@ -649,7 +649,18 @@ class EldenSetupServer:
             if self.after_consent is not None and kind not in ("reboot", "poweroff"):
                 if kind == "diagnostic_toggle":
                     self.send({"screen": "diagnostics", "checked": not self.current().get("checked")})
-                elif kind in ("diagnostic_continue", "diagnostic_skip", "back"):
+                elif kind == "back":
+                    self.consent = False
+                    self.after_consent = None
+                    self.history.pop()
+                    previous = self.current()
+                    if not previous or previous["screen"] == "welcome":
+                        self.send(self._welcome_msg())
+                    elif previous["screen"] == "wifi":
+                        self.send(self._wifi_msg())
+                    else:
+                        self.send(previous, record=False)
+                elif kind in ("diagnostic_continue", "diagnostic_skip"):
                     self.consent = kind == "diagnostic_continue" and self.current().get("checked") is True
                     target, self.after_consent = self.after_consent, None
                     self.ask_diagnostics = False

@@ -262,6 +262,25 @@ struct TestEldenToolbox {
         precondition(TabletInspection.capacityGB(1_000_000_000_000) == 1024)
         precondition(TabletInspection.capacityGB(0) == nil)
 
+        for suffix in ["", "-toolkit-npu", "-A.b_2-1", "-" + String(repeating: "x", count: 64)] {
+            precondition(TabletInspection.releaseTag("v1.0.5-elden" + suffix) == "v1.0.5-elden")
+        }
+        for suffix in ["-", "-.dev", "-x/y", "-x\n", "-x?token"] {
+            precondition(TabletInspection.releaseTag("v1.0.5-elden" + suffix) == nil)
+        }
+        let pending = try Connection.approval(.init(pending: true))
+        precondition(pending == nil)
+        let nick = "A\n\u{202E}B" + String(repeating: "长", count: 80) + " · 12345678"
+        let approval = try Connection.approval(.init(challenge: "fixture", label: nick))
+        precondition(approval?.label.count == 64 && approval?.label.hasPrefix("AB") == true)
+        precondition(approval?.label.hasSuffix(" · 12345678") == true)
+        for invalid in [Connection.Response(), .init(challenge: "x", label: "\n "), .init(error: "denied")] {
+            do {
+                _ = try Connection.approval(invalid)
+                fatalError("unexpected pairing approval")
+            } catch { precondition(!error.localizedDescription.contains("过期")) }
+        }
+
         let original = LinkSecret(token: "fixture", region: "east-asia", sharing: true, bound: true)
         var stored: LinkSecret? = original
         let session = DeviceSession(load: { stored }, save: { stored = $0 })
@@ -288,6 +307,27 @@ struct TestEldenToolbox {
             stored?.pendingStop = true
         }
         precondition(!paired.sharing && paired.pendingStop)
+        stored = LinkSecret(token: "fixture", bound: true, pendingStop: true)
+        session.region = "east-asia"
+        try session.update(original) { $0.bound = true }
+        precondition(session.region == "east-asia")
+        for status in [401, 410] {
+            session.run { _ = try Connection.decode(Data("{}".utf8), status: status) }
+            while session.busy { await Task.yield() }
+            precondition(session.link == stored && session.link?.pendingStop == true)
+            precondition(session.region == "east-asia")
+            precondition(session.status.contains(status == 401 ? "授权" : "配对码"))
+        }
+        session.run {
+            session.code = "fixture"
+            try await Task.sleep(for: .seconds(5))
+            fatalError("pairing sleep was not cancelled")
+        }
+        while session.code.isEmpty { await Task.yield() }
+        session.cancelPairing()
+        while session.busy { await Task.yield() }
+        precondition(session.code.isEmpty && session.status == "已取消。" && session.region == "east-asia")
+
         stored = LinkSecret(token: "replacement")
         precondition((try? session.update(original) { $0.sharing = true }) == nil)
         precondition(stored == LinkSecret(token: "replacement"))

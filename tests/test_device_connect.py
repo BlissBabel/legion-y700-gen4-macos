@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts/installer"))
 import elden_diagnostics as diagnostics
@@ -25,6 +25,43 @@ class DeviceConnect(unittest.TestCase):
             for invalid in ("", "0", "-1", "0x12345678", "+2", "2_1", "4294967295", "4294967296"):
                 serial.write_text(invalid)
                 self.assertIsNone(diagnostics.soc_digest(root))
+
+    def test_only_base_release_tags_leave_device(self):
+        base = "v1.0.5-elden"
+        for suffix in ("", "-toolkit-npu", "-A.b_2-1", "-" + "a" * 64):
+            tag = base + suffix
+            self.assertEqual(diagnostics.versions({"version": tag, "assets": "https://host/" + tag + "/"}),
+                             (base, base))
+        for suffix in ("-", "-.dev", "-x?token", "-x\n", "-x/y?token"):
+            self.assertEqual(diagnostics.versions({"version": base + suffix, "assets": base + suffix}),
+                             (None, None))
+
+    def test_firmware_markers(self):
+        for text, version in [(b"ZUXOS_1.1.11.073", "1.1.11.073"),
+                              (b"TB322FC_ZUXOS_1.5.10.358", "1.5.10.358"),
+                              (b"ZUXOS_build2.1:user=1.5.10.358", "1.5.10.358"),
+                              (b"ZUXOS_build2.version.1.5.10.358", "1.5.10.358"),
+                              (b"unknown=1.5.10.358", None), (b"ZUXOS_101.5.10.358", None),
+                              (b"ZUXOS_1.5.10.3589", None), (b"ZUXOS_3.1.5.10.358", None),
+                              (b"TB322FC_" + b"a" * 29 + b"1.5.10.358", None)]:
+            with self.subTest(text=text), patch.object(Path, "open", mock_open(read_data=text)):
+                self.assertEqual(diagnostics.firmware("a"), version)
+
+    def test_back_during_consent_does_not_advance(self):
+        messages = []
+        server = EldenSetupServer(lambda line: messages.append(json.loads(line)), async_net=False)
+        server.mark = lambda: None
+        server.ask_diagnostics = True
+        server.send({"screen": "wifi", "connecting": "test"})
+        server._after_wifi({"screen": "confirm"})
+        server.handle({"action": "diagnostic_toggle"})
+        server.handle({"action": "back"})
+        self.assertEqual(messages[-1]["screen"], "wifi")
+        self.assertFalse(messages[-1].get("connecting"))
+        self.assertFalse(server.consent)
+        server._after_wifi({"screen": "confirm"})
+        self.assertEqual(messages[-1]["screen"], "diagnostics")
+        self.assertFalse(messages[-1]["checked"])
 
     def test_consent(self):
         for toggle, action, expected in [(False, "diagnostic_continue", False), (True, "diagnostic_skip", False),

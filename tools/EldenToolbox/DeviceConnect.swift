@@ -4,6 +4,13 @@ import Security
 import SwiftUI
 
 enum TabletInspection {
+    // The website indexes base releases only. Never upload local build suffixes.
+    static func releaseTag(_ raw: String) -> String? {
+        guard let match = raw.wholeMatch(of: #/(v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}-elden)(?:-[A-Za-z0-9][A-Za-z0-9._-]*)?/#)
+        else { return nil }
+        return String(match.1)
+    }
+
     static func capacityGB(_ bytes: Int) -> Int? {
         let gb = Double(bytes) / 1_000_000_000
         let tiers = [256, 512, 1024]
@@ -51,9 +58,6 @@ struct LinkSecret: Codable, Equatable {
         else { throw UpdateError("无法读取设备授权，请检查钥匙串访问权限。") }
         return value
     }
-    @MainActor static func remove(ifMatching token: String) {
-        if (try? load())?.token == token { SecItemDelete(query as CFDictionary) }
-    }
     func save() throws {
         let data = try JSONEncoder().encode(self)
         let changes = [kSecValueData as String: data]
@@ -93,7 +97,7 @@ enum EldenHardware {
     }
 }
 
-private enum Connection {
+enum Connection {
     static let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.httpCookieStorage = nil
@@ -112,20 +116,43 @@ private enum Connection {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let token { req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         let (data, response) = try await session.data(for: req)
-        guard let http = response as? HTTPURLResponse, data.count < 8192,
+        guard let http = response as? HTTPURLResponse else { throw UpdateError("官网暂不可用。") }
+        return try decode(data, status: http.statusCode)
+    }
+
+    static func decode(_ data: Data, status: Int) throws -> Response {
+        // A gateway, expired handle or rejected challenge can also return 401.
+        // No HTTP response authorizes discarding the local credential or a pending stop.
+        if status == 401 { throw UpdateError("授权验证失败，请重新连接。") }
+        if status == 410 { throw UpdateError("配对码已失效，请重新配对。") }
+        guard data.count < 8192,
             let reply = try? JSONDecoder().decode(Response.self, from: data)
         else { throw UpdateError("官网暂不可用。") }
-        // A rejected pairing challenge also returns 401. Keep the credential for a pending stop.
-        if http.statusCode == 401, route != "confirm", let token { await LinkSecret.remove(ifMatching: token) }
-        guard http.statusCode == 200 else { throw UpdateError(reply.error ?? "连接失败，请稍后再试。") }
+        guard status == 200 else { throw UpdateError(reply.error ?? "连接失败，请稍后再试。") }
         return reply
     }
+
+    static func approval(_ reply: Response) throws -> (challenge: String, label: String)? {
+        if reply.error != nil { throw UpdateError("配对未获批准，请重新配对。") }
+        if reply.pending == true { return nil }
+        guard let challenge = reply.challenge, !challenge.isEmpty, let raw = reply.label else {
+            throw UpdateError("配对响应不完整，请重新配对。")
+        }
+        let blocked = CharacterSet.controlCharacters.union(.newlines)
+        let clean = String(raw.unicodeScalars.filter { !blocked.contains($0) })
+            .trimmingCharacters(in: .whitespaces)
+        guard !clean.isEmpty else { throw UpdateError("无法核对配对账户，请重新配对。") }
+        // Keep the account ID at the end of a long nickname.
+        let label = clean.count <= 64 ? clean : String(clean.prefix(47)) + "…" + clean.suffix(16)
+        return (challenge, label)
+    }
+
     static func manifest() -> (tag: String, kernel: String?)? {
         let file = URL(fileURLWithPath: "/opt/erhai/share/elden/prebuilt-manifest.json")
         guard let data = try? Data(contentsOf: file),
             let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             info["board"] as? String == "elden", (info["model"] as? String)?.split(separator: " ").last == "TB322FC",
-            let tag = info["release_tag"] as? String, tag.wholeMatch(of: #/v\d+\.\d+\.\d+-elden/#) != nil
+            let raw = info["release_tag"] as? String, let tag = TabletInspection.releaseTag(raw)
         else { return nil }
         let archives = info["archives"] as? [String: [String: Any]]
         let digest = archives?["kernel"]?["sha256"] as? String
@@ -169,9 +196,9 @@ private enum Connection {
             fields["installation"] = id.lowercased()
             fields["mode"] = mode
             if link.sharing, let target = receipt?["target"] as? String,
-                target.range(of: #"^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}-elden$"#, options: .regularExpression) != nil
+                let version = TabletInspection.releaseTag(target)
             {
-                fields["receiptVersion"] = target
+                fields["receiptVersion"] = version
             }
         }
         if let bytes = receipt?["capacity"] as? Int, let tier = TabletInspection.capacityGB(bytes) {
@@ -209,7 +236,7 @@ struct DeviceConnect: View {
                 Text("自愿分享站点专用硬件摘要、容量、系统和驱动包版本、组件修订及安装或升级事件（含目标版本）。匿名汇总长期保留，可与已同意上传的本次安装诊断关联。原始硬件 ID 不离开设备。")
                     .foregroundStyle(.secondary)
                 if link?.sharing == true {
-                    Text("已参与统计 · " + (areas.first { $0.0 == session.region }?.1 ?? "未提供大区"))
+                    Text("已参与统计 · " + (areas.first { $0.0 == link?.region }?.1 ?? "未提供大区"))
                     Button("停止分享") { session.run { try await session.share(false, snap) } }.disabled(busy)
                 } else {
                     Picker("大区（选填）", selection: $session.region) {
@@ -240,10 +267,7 @@ struct DeviceConnect: View {
                 if !session.code.isEmpty {
                     Text(session.code).font(.title.monospaced()).textSelection(.enabled)
                     Link("在官网输入配对码", destination: URL(string: "https://elden.0v0.live/account/hardware")!)
-                    Button("取消配对") {
-                        session.cancelled = true
-                        session.code = ""
-                    }
+                    Button("取消配对") { session.cancelPairing() }
                 }
                 if !session.status.isEmpty { Text(session.status).foregroundStyle(.secondary) }
             }
@@ -269,7 +293,13 @@ final class DeviceSession: ObservableObject {
     @Published var status = ""
     @Published var region = ""
     @Published private(set) var busy = false
-    var cancelled = false
+    private var operation: Task<Void, Never>?
+
+    func cancelPairing() {
+        guard !code.isEmpty else { return }
+        code = ""
+        operation?.cancel()
+    }
 
     func open(_ snap: ToolboxSnapshot) {
         guard !busy else { return }
@@ -286,15 +316,15 @@ final class DeviceSession: ObservableObject {
     func run(_ task: @escaping @MainActor () async throws -> Void) {
         guard !busy else { return }
         busy = true
-        Task {
+        operation = Task {
             defer {
+                operation = nil
                 busy = false
                 code = ""
             }
             do { try await task() } catch {
                 link = try? load()
-                region = link?.region ?? ""
-                status = error.localizedDescription
+                status = Task.isCancelled ? "已取消。" : error.localizedDescription
             }
         }
     }
@@ -313,7 +343,7 @@ final class DeviceSession: ObservableObject {
         change(&value)
         if value != latest { try save(value) }
         link = value
-        region = value.region
+        if value.sharing || latest.sharing { region = value.region }
         return value
     }
 
@@ -378,7 +408,6 @@ final class DeviceSession: ObservableObject {
     }
 
     func pair(_ snap: ToolboxSnapshot) async throws {
-        cancelled = false
         let value = try await credential(snap)
         let request = try await Connection.send("pair", [:], token: value.token)
         guard let pin = request.code, let handle = request.handle else { throw UpdateError("无法获取配对码。") }
@@ -386,24 +415,17 @@ final class DeviceSession: ObservableObject {
         status = "请在 5 分钟内确认授权。"
         for _ in 0..<60 {
             try await Task.sleep(for: .seconds(5))
-            if cancelled {
-                status = "已取消。"
-                return
-            }
             let reply = try await Connection.send("exchange", ["handle": handle], token: value.token)
-            if cancelled {
-                status = "已取消。"
-                return
-            }
-            if reply.pending == true { continue }
-            guard let challenge = reply.challenge, let label = reply.label else { break }
+            try Task.checkCancellation()
+            guard let (challenge, label) = try Connection.approval(reply) else { continue }
+            code = ""
             let transfer = reply.transfer == true
             let alert = NSAlert()
             alert.messageText = transfer ? "确认将平板转移到新账户？" : "确认关联此账户？"
             alert.informativeText = "账户：\(label)\n" + (transfer ? "原账户将停止接收数据。新账户不继承原记录，统计需重新选择。" : "请核对账户后确认。")
-            alert.addButton(withTitle: "取消")
-            alert.addButton(withTitle: "确认")
-            guard alert.runModal() == .alertSecondButtonReturn else {
+            alert.addButton(withTitle: "确认").keyEquivalent = "\r"
+            alert.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+            guard alert.runModal() == .alertFirstButtonReturn else {
                 status = "已取消。"
                 return
             }
@@ -411,7 +433,6 @@ final class DeviceSession: ObservableObject {
                 let reply = try await Connection.send("confirm", ["handle": handle, "challenge": challenge], token: value.token)
                 guard reply.ok == true else { throw UpdateError("配对尚未确认，请重试。") }
             }
-            code = ""
             try await sync(saved, snap)
             return
         }

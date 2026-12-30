@@ -50,8 +50,8 @@ def firmware(active):
         try:
             with path.open("rb") as f:
                 # Only an explicitly named ZUXOS build, never infer from a firmware hash.
-                m = re.search(rb"(?:ZUXOS|TB322FC)[_ :A-Za-z=-]{0,28}(\d{1,2}\.\d{1,2}\.\d{1,2}\.\d{3})(?!\d)",
-                              f.read(65536), re.I)
+                m = re.search(rb"(?:ZUXOS|TB322FC)[_ :A-Za-z0-9.=-]{0,28}?(?<![0-9])(?<![0-9]\.)"
+                              rb"(\d{1,2}\.\d{1,2}\.\d{1,2}\.\d{3})(?![0-9]|\.\d)", f.read(65536), re.I)
             if m:
                 return m[1].decode("ascii")
         except OSError:
@@ -93,8 +93,12 @@ def snapshot():
 
 def versions(release):
     def tag(value):
-        if isinstance(value, str) and re.fullmatch(r"v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}-elden", value):
-            return value
+        # Match TabletInspection.releaseTag. Only official base tags go to the website.
+        if isinstance(value, str):
+            match = re.fullmatch(r"(v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}-elden)"
+                                 r"(?:-[A-Za-z0-9][A-Za-z0-9._-]*)?", value)
+            if match:
+                return match[1]
     source = str(release.get("assets") or "").rstrip("/")
     return tag(release.get("version")), tag(source.rsplit("/", 1)[-1])
 
