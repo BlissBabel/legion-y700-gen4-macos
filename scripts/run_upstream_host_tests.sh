@@ -258,9 +258,12 @@ for token in ("descriptor.usage != MTLTextureUsageUnknown", "MTLTextureUsageShad
 if ".usage = usageOf(descriptor)" not in texture:
     sys.exit("TurnipMetal does not apply default texture usage")
 hidpi = tomllib.loads(Path("boards/elden/board.toml").read_text())["display"]["hidpi"]
-sizes = [[(dim * 100 + pct // 2) // pct for dim in hidpi["native_active"]] for pct in hidpi["scales_percent"]]
-if sizes != hidpi["logical_sizes"]:
-    sys.exit("Elden HiDPI sizes do not match the installer")
+logical = hidpi["logical_sizes"]
+low_res = hidpi.get("low_res_sizes", [])
+if not logical or any(w <= 0 or h <= 0 or (w & 1) or (h & 1) or 2 * w > 4096 or 2 * h > 4096 for w, h in logical):
+    sys.exit("Elden HiDPI logical_sizes must be non-empty, even, and <= 4096 backing (Pitfall #87)")
+if any(w <= 0 or h <= 0 or (w & 1) or (h & 1) or w > 4096 or h > 4096 for w, h in low_res):
+    sys.exit("Elden HiDPI low_res_sizes must be even and <= 4096 backing (Pitfall #87)")
 PYTM
 
 # Board headers generated directly from boards/elden/board.toml
