@@ -105,10 +105,15 @@ class ContributorsTests(unittest.TestCase):
 
     def test_merged_pr_workflow_uses_trusted_checkout(self) -> None:
         wf = (REPO_ROOT / '.github/workflows/credit-contributor.yml').read_text(encoding='utf-8')
-        self.assertIn('pull_request_target:', wf)
+        self.assertNotIn('pull_request_target:', wf)
+        self.assertIn('push:\n    branches: [main]', wf)
+        self.assertIn('workflow_dispatch:', wf)
         self.assertIn("github.event_name == 'issue_comment'", wf)
         job = wf.split('  credit-merged-pr:', 1)[1]
-        self.assertIn('github.event.pull_request.merged == true', job)
+        self.assertIn("github.event_name == 'push'", job)
+        self.assertIn("github.actor != 'github-actions[bot]'", job)
+        self.assertIn("[skip ci]", job)
+        self.assertIn('listPullRequestsAssociatedWithCommit', job)
         self.assertIn('ref: main', job)
         self.assertNotIn('github.event.pull_request.head', job)
         run = job.split('        run: |', 1)[1]
