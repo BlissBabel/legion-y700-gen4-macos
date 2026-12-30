@@ -44,6 +44,7 @@ Thank you to everyone contributing code, real-hardware verification, device doss
   <a href="https://github.com/shuohaowang" title="@shuohaowang"><img src="https://github.com/shuohaowang.png?size=112" width="56" height="56" alt="@shuohaowang" /></a>
   <a href="https://github.com/Aragamiz" title="@Aragamiz"><img src="https://github.com/Aragamiz.png?size=112" width="56" height="56" alt="@Aragamiz" /></a>
   <a href="https://github.com/znc15" title="@znc15"><img src="https://github.com/znc15.png?size=112" width="56" height="56" alt="@znc15" /></a>
+  <a href="https://github.com/keanrain" title="@keanrain"><img src="https://github.com/keanrain.png?size=112" width="56" height="56" alt="@keanrain" /></a>
 </p>
 
 <sub>以上名录与头像墙由 [`config/contributors.toml`](config/contributors.toml) 通过 [`scripts/update_contributors.py`](scripts/update_contributors.py) 自动生成 · [查看 GitHub 完整提交统计 / GitHub Contributors Graph](https://github.com/chenyuhao0628/legion-y700-gen4-macos/graphs/contributors)。</sub>
