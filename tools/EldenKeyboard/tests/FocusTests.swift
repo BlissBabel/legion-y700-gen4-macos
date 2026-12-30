@@ -170,3 +170,46 @@ extension TypingTests {
         print("PASS browser activation, nested focus, password, read-only and timeout handling")
     }
 }
+
+private final class ClickRecorder: KeyClickOutput {
+    let stopped = DispatchSemaphore(value: 0)
+    private(set) var clicks = 0
+    func playClick() { clicks += 1 }
+    func stop() { stopped.signal() }
+
+    func expectStop(after expectedClicks: Int) {
+        // The signal follows all earlier play requests on the serial audio queue.
+        precondition(stopped.wait(timeout: .now() + 5) == .success)
+        precondition(clicks == expectedClicks)
+    }
+}
+
+extension TypingTests {
+    @MainActor static func checkKeyClicks() {
+        for sleepFirst in [true, false] {
+            let output = ClickRecorder()
+            let sound = KeyClickPlayer(output: output)
+            var panel = LockPanelPolicy()
+            sound.playClick()
+            if sleepFirst { sound.suspended = true }
+            sound.stop() // lock
+            precondition(panel.lock(external: false, visible: false))
+            if !sleepFirst { sound.suspended = true }
+            output.expectStop(after: 1)
+            output.expectStop(after: 1)
+
+            // A late input or settings preview must not restart audio in the dark.
+            sound.playClick()
+            sound.suspended = false
+            sound.enabled = false
+            sound.playClick()
+            output.expectStop(after: 1)
+            sound.enabled = true
+            sound.playClick()
+            sound.playClick()
+            output.expectStop(after: 3) // idle timeout without hiding the panel
+            precondition(panel.unlock())
+        }
+        print("PASS key clicks stop on lock, display sleep, disable and idle")
+    }
+}

@@ -164,9 +164,7 @@ private extension NumberPadLayout.Key {
 
 // MARK: - Keyboard feedback
 
-private final class KeyClickPlayer {
-    var enabled = true
-    private let queue = DispatchQueue(label:"org.elden.keyboard.sound", qos:.userInteractive)
+private final class KeyClickAudio: KeyClickOutput {
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private var click: AVAudioPCMBuffer?
@@ -204,27 +202,18 @@ private final class KeyClickPlayer {
         return true
     }
 
-    func prepare() {
-        if enabled { queue.async { _ = self.start() } }
-    }
-
     func stop() {
-        queue.async {
-            self.player?.stop()
-            self.engine?.stop()
-            self.player = nil
-            self.engine = nil
-            self.click = nil
-        }
+        player?.stop()
+        engine?.stop()
+        player = nil
+        engine = nil
+        click = nil
     }
 
     func playClick() {
-        guard enabled else { return }
-        queue.async {
-            guard self.start(), let node = self.player, let click = self.click else { return }
-            node.scheduleBuffer(click,at:nil,options:.interrupts,completionHandler:nil)
-            if !node.isPlaying { node.play() }
-        }
+        guard start(), let player, let click else { return }
+        player.scheduleBuffer(click, at: nil, options: .interrupts, completionHandler: nil)
+        if !player.isPlaying { player.play() }
     }
 }
 
@@ -945,12 +934,9 @@ private final class FullKeyboardCanvasView: NSView {
     private var group = 0, selecting = false
     private let trail = CAShapeLayer()
     private let injector: KeyInjector?
-    private let sound = KeyClickPlayer()
+    let sound = KeyClickPlayer(output: KeyClickAudio())
     private let haptics = KeyHaptics()
 
-    func prepareSound() { sound.prepare() }
-    func stopSound() { sound.stop() }
-    func previewSound() { sound.playClick() }
     func previewHaptics() { haptics.pulse() }
     var hapticEnabled: Bool {
         get { haptics.enabled }
@@ -982,11 +968,6 @@ private final class FullKeyboardCanvasView: NSView {
         contacts.first { $0.value.isEqual(touch.identity) }?.key
     }
     private var lastDirectTouchTime: TimeInterval = 0
-
-    var soundEnabled: Bool {
-        get { sound.enabled }
-        set { sound.enabled = newValue }
-    }
 
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -2422,7 +2403,9 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private var target: NSRunningApplication?
     private var probe = FocusProbe()
     private var trusted = false
-    private var sleeping = false
+    private var displayAsleep = false
+    private var sessionInactive = false
+    private var sleeping: Bool { displayAsleep || sessionInactive }
 
     private func resetFocus() {
         shortcutPress.stop()
@@ -2433,17 +2416,23 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         if focus.reset() == .hide { hidePanel() }
     }
 
-    @objc private func pauseFocus() {
-        canvas.cleanup()
-        sleeping = true
-        resetFocus()
-    }
-
-    @objc private func resumeFocus() {
-        sleeping = false
-        refreshKeyboards()
-        if panel.isVisible { canvas.prepareSound() }
-        if !Self.isLoginWindowOrLockedSession() { onScreenUnlocked() }
+    @objc private func focusActivityChanged(_ notification: Notification) {
+        // A session activation may arrive before the display wakes (or vice versa).
+        switch notification.name {
+        case NSWorkspace.screensDidSleepNotification: displayAsleep = true
+        case NSWorkspace.screensDidWakeNotification: displayAsleep = false
+        case NSWorkspace.sessionDidResignActiveNotification: sessionInactive = true
+        case NSWorkspace.sessionDidBecomeActiveNotification: sessionInactive = false
+        default: return
+        }
+        canvas.sound.suspended = sleeping
+        if sleeping {
+            canvas.cleanup()
+            resetFocus()
+        } else {
+            refreshKeyboards()
+            if !Self.isLoginWindowOrLockedSession() { onScreenUnlocked() }
+        }
     }
 
     private func startFocusChecks() {
@@ -2454,11 +2443,9 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         }
         refreshKeyboards()
         let center = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
-            center.addObserver(self, selector: #selector(pauseFocus), name: name, object: nil)
-        }
-        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
-            center.addObserver(self, selector: #selector(resumeFocus), name: name, object: nil)
+        for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification,
+                     NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            center.addObserver(self, selector: #selector(focusActivityChanged(_:)), name: name, object: nil)
         }
         let timer = Timer(timeInterval: 0.15, target: self, selector: #selector(checkFocus), userInfo: nil, repeats: true)
         timer.tolerance = 0.02
@@ -2681,6 +2668,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     @objc private func onScreenLocked() {
+        canvas.sound.stop()
         resetFocus()
         screenLocked = true
         settings?.orderOut(nil)
@@ -2771,7 +2759,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         cv.autoresizingMask = [.width, .height]
         cv.model = model
         if preview { cv.switchPage() } else { cv.inputSourceChanged() }
-        cv.soundEnabled = model.prefs.sounds
+        cv.sound.enabled = model.prefs.sounds
         cv.hapticEnabled = model.prefs.haptics
         let names = [
             "bs": "⌫", "del": "⌦", "esc": "Esc", "space": "Space", "ret": "Return", "tab": "Tab", "up": "↑",
@@ -2807,8 +2795,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             guard let self, let cv else { return }
             let prefs = self.model.prefs
             if prefs.sounds != previous.sounds {
-                cv.soundEnabled = prefs.sounds
-                if prefs.sounds { cv.previewSound() } else { cv.stopSound() }
+                cv.sound.enabled = prefs.sounds
+                if prefs.sounds { cv.sound.playClick() }
             }
             if prefs.haptics != previous.haptics {
                 cv.hapticEnabled = prefs.haptics
@@ -2963,7 +2951,6 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         refit()
         if model.previewText == nil {
             canvas.inputSourceChanged()
-            canvas.prepareSound()
             headerBar.refreshTrustState()
         }
         panel.orderFrontRegardless()
