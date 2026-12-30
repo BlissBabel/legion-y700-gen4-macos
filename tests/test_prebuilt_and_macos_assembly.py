@@ -260,8 +260,9 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             PREBUILT.pack_prebuilt(**args)
             self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg), [])
             issues = PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True)
-            self.assertEqual(len(issues), 6, issues)
-            for feature in ("#46", "#48", "#50", "Wi-Fi TX recovery", "AWDL packet preparation", "hidden AWDL service"):
+            self.assertEqual(len(issues), 7, issues)
+            for feature in ("#46", "#48", "#50", "Wi-Fi TX recovery", "Wi-Fi HE peer negotiation",
+                            "AWDL packet preparation", "hidden AWDL service"):
                 self.assertIn(feature, " ".join(issues))
 
             (repo / "VERSION").write_text("1.0.0\n")
@@ -275,10 +276,17 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             audio.write_bytes(b"__ZNK17Sm8750AudioDevice8controlsEjb")
             (out / "native-kexts/Sm8750Dp/Sm8750Dp.o").write_bytes(b"elden-dp-1080p120")
             (out / "native-kexts/Sm8750Bluetooth/Sm8750Bluetooth.o").write_bytes(b"sm8750-bt-le-reconnect")
-            (out / "native-kexts/Sm8750Wifi/Sm8750Wifi.o").write_bytes(b"Sm8750WifiTxRecoveryV1")
+            wifi = out / "native-kexts/Sm8750Wifi/Sm8750Wifi.o"
+            wifi.write_bytes(b"Sm8750WifiTxRecoveryV1")
             airlink = out / "native-kexts/Sm8750AirLink"
             (airlink / "Sm8750SkywalkQueues.o").write_bytes(b"Sm8750SkywalkPacketPool")
             (airlink / "Sm8750AirLinkInterface.o").write_bytes(b"HiddenInterface")
+            with self.assertRaisesRegex(ValueError, "Wi-Fi TX recovery"):
+                PREBUILT.pack_prebuilt(**args)
+            wifi.write_bytes(b"Sm8750WifiTxRecoveryV2")
+            with self.assertRaisesRegex(ValueError, "Wi-Fi HE peer negotiation"):
+                PREBUILT.pack_prebuilt(**args)
+            wifi.write_bytes(b"Sm8750WifiTxRecoveryV2\0Sm8750WifiHePeerV1")
             PREBUILT.pack_prebuilt(**args)
             self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True), [])
 

@@ -1877,13 +1877,16 @@ id = 140
 workspace_ids = []
 severity = "P1"
 subsystem = "wifi_tx_recovery"
-summary = "A live beacon stream can mask stalled station TX. Use WBM deltas between low-ACK kickouts on an authorized link. Rejoin first and allow one radio restart if the same peer still has zero ACKs. Include the v1.0.1 group-key and AirLink fixes with their ABI checks."
+summary = "A live beacon stream can mask stalled station TX after a single low-ACK kickout. Check WBM progress on each authorized turn, cancel on ACK, rejoin first and limit same-peer radio restarts with a cooldown. Include the v1.0.1 group-key and AirLink fixes with their ABI checks."
 enforcement = "automated_guard"
 guards = [
   "run_upstream_host_tests.sh::suite:wifi_tx_recovery_host",
   "test_prebuilt_and_macos_assembly.py::test_driver_check_distinguishes_current_build_from_legacy_archive",
   "run_upstream_host_tests.sh::token:awdl-abi.py self-test",
   "patches/v1.0.0-elden/06-wifi.patch::token:gTxRecovery.observe",
+  "patches/v1.0.0-elden/06-wifi.patch::token:Sm8750WifiTxRecoveryV2",
+  "patches/v1.0.0-elden/06-wifi.patch::token:deadline = restartAfter;",
+  "patches/v1.0.0-elden/06-wifi.patch::token:testTqmReasons",
   "patches/v1.0.0-elden/06-wifi.patch::token:HiddenInterface",
   "patches/v1.0.0-elden/08-build-tools-and-signing.patch::token:Sm8750SkywalkPacketPool",
 ]
@@ -2081,4 +2084,35 @@ guards = [
   "scripts/installer/elden_tablet_install.py::_download_official_ranges",
   "scripts/elden_wizard/network.py::DownloadStalledError",
   "test_on_device_installer.py::test_pitfall153_low_speed_failover_range_resume_dirty_prefix_and_official_fallback",
+]
+
+[[pitfalls]]
+id = 154
+workspace_ids = []
+severity = "P1"
+subsystem = "wifi_handshake_tx_order"
+summary = "A queued EAPOL M4 can be overtaken by the pairwise key command when both arrive in one worker turn or the TCL ring is full. Flush handshake TX first and defer the PTK while a handshake frame is still queued."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:wifi_perf_host",
+  "patches/v1.0.0-elden/06-wifi.patch::token:+  level8Transmit();",
+  "patches/v1.0.0-elden/06-wifi.patch::token:netQueueHasHandshake(gTxQueue)",
+  "patches/v1.0.0-elden/06-wifi.patch::token:netKeysNext(gKeys, &seq, handshakePending)",
+  "patches/v1.0.0-elden/06-wifi.patch::token:testHandshakeBeforePairwiseKey",
+]
+
+[[pitfalls]]
+id = 155
+workspace_ids = []
+severity = "P1"
+subsystem = "wifi_he_peer_negotiation"
+summary = "HE160 inherited the VHT80 peer flag and could send unsupported wide MCS maps after association. Match the request to the negotiated channel and radio capabilities, then use the association response for peer width, rates, MU and NSS. Verify the Elden SMPS, VDEV_UP, BA and HE operation command sequence on the wire."
+enforcement = "automated_guard"
+guards = [
+  "run_upstream_host_tests.sh::suite:wifi_he_assoc",
+  "run_upstream_host_tests.sh::suite:wifi_assoc_host",
+  "run_upstream_host_tests.sh::suite:wifi_sta_host",
+  "patches/v1.0.0-elden/06-wifi.patch::token:confirmHePeer(s)",
+  "patches/v1.0.0-elden/06-wifi.patch::token:Sm8750WifiHePeerV1",
+  "test_prebuilt_and_macos_assembly.py::test_driver_check_distinguishes_current_build_from_legacy_archive",
 ]

@@ -552,6 +552,9 @@ run_cxx ufs_deliver_pool -pthread -Idrivers/soc/ufs drivers/soc/ufs/tests/delive
 run_cxx ufs_write_booster -Idrivers/soc/ufs drivers/soc/ufs/tests/write_booster.cpp "$OUT/obj/ufs_esp_stub.o"
 run_cxx wifi_poll_adapt_host -Idrivers/soc/wifi/Sm8750Wifi drivers/soc/wifi/Sm8750Wifi/tests/poll_adapt_host.cpp
 run_cxx wifi_tx_recovery_host -I"$OUT/gen-elden" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/tx_recovery_host.cpp
+run_cxx wifi_he_assoc -I"$OUT/gen-elden" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/tests/he_assoc.cpp
+run_cxx wifi_assoc_host -I"$OUT/gen-elden" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/assoc_host.cpp
+run_cxx wifi_sta_host -I"$OUT/gen-elden" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/sta_host.cpp
 run_cxx wifi_ps_dtim_host -I"$OUT/gen-erhai" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/ps_dtim_host.cpp
 run_cxx wifi_perf_host -I"$OUT/gen-erhai" -Idrivers/soc/wifi/Sm8750Wifi -Idrivers/soc/wifi/include drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp
 

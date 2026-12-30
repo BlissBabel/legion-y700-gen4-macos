@@ -672,7 +672,8 @@ DRIVER_MARKERS = (
     ("Sm8750Dp", "Sm8750Dp.o", b"elden-dp-1080p120", "HDMI 1080p120 (#46)"),
     ("ErhaiAudioOutput", "Sm8750AudioDevice.o", b"_ZNK17Sm8750AudioDevice8controlsEjb", "display volume (#48)"),
     ("Sm8750Bluetooth", "Sm8750Bluetooth.o", b"sm8750-bt-le-reconnect", "BLE reconnect diagnostics (#50)"),
-    ("Sm8750Wifi", "Sm8750Wifi.o", b"Sm8750WifiTxRecoveryV1", "Wi-Fi TX recovery"),
+    ("Sm8750Wifi", "Sm8750Wifi.o", b"Sm8750WifiTxRecoveryV2", "Wi-Fi TX recovery"),
+    ("Sm8750Wifi", "Sm8750Wifi.o", b"Sm8750WifiHePeerV1", "Wi-Fi HE peer negotiation"),
     ("Sm8750AirLink", "Sm8750SkywalkQueues.o", b"Sm8750SkywalkPacketPool", "AWDL packet preparation"),
     ("Sm8750AirLink", "Sm8750AirLinkInterface.o", b"HiddenInterface", "hidden AWDL service"),
 )
