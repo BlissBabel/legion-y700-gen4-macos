@@ -283,6 +283,8 @@ private struct ToolboxRootView: View {
                         PermissionsPage(snap: snap, vm: vm)
                     case .tools:
                         ToolsPage(snap: snap, vm: vm)
+                    case .hardware:
+                        DeviceConnect(snap: snap)
                     case .diagnostics:
                         DiagnosticsPage(snap: snap, vm: vm)
                     }

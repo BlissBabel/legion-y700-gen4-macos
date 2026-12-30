@@ -250,7 +250,93 @@ struct TestEldenToolbox {
     }
 
     @MainActor
+    static func testDeviceConnect() async throws {
+        let digestInput = Data("elden.0v0.live/hardware/sm8750/v1/".utf8) + Data([0x78,0x56,0x34,0x12])
+        let hardware = try EldenHardware.format(Array(SHA256.hash(data: digestInput)))
+        precondition(hardware == "sm8750-v1-24952f8f98f4a97b3b5f2a34859aaf4a0308d5b180b57f499181f5c486ca1544")
+        precondition((try? EldenHardware.format([UInt8](repeating:0,count:32))) == nil)
+
+        let drivers = TabletInspection.drivers("org.erhai.driver.Sm8750Gpu (1.2.3) org.apple.Foo (9)")
+        precondition(drivers == ["Sm8750Gpu": "1.2.3"])
+        precondition(TabletInspection.capacityGB(512_000_000_000) == 512)
+        precondition(TabletInspection.capacityGB(1_000_000_000_000) == 1024)
+        precondition(TabletInspection.capacityGB(0) == nil)
+
+        for suffix in ["", "-toolkit-npu", "-A.b_2-1", "-" + String(repeating: "x", count: 64)] {
+            precondition(TabletInspection.releaseTag("v1.0.5-elden" + suffix) == "v1.0.5-elden")
+        }
+        for suffix in ["-", "-.dev", "-x/y", "-x\n", "-x?token"] {
+            precondition(TabletInspection.releaseTag("v1.0.5-elden" + suffix) == nil)
+        }
+        let pending = try Connection.approval(.init(pending: true))
+        precondition(pending == nil)
+        let nick = "A\n\u{202E}B" + String(repeating: "长", count: 80) + " · 12345678"
+        let approval = try Connection.approval(.init(challenge: "fixture", label: nick))
+        precondition(approval?.label.count == 64 && approval?.label.hasPrefix("AB") == true)
+        precondition(approval?.label.hasSuffix(" · 12345678") == true)
+        for invalid in [Connection.Response(), .init(challenge: "x", label: "\n "), .init(error: "denied")] {
+            do {
+                _ = try Connection.approval(invalid)
+                fatalError("unexpected pairing approval")
+            } catch { precondition(!error.localizedDescription.contains("过期")) }
+        }
+
+        let original = LinkSecret(token: "fixture", region: "east-asia", sharing: true, bound: true)
+        var stored: LinkSecret? = original
+        let session = DeviceSession(load: { stored }, save: { stored = $0 })
+        do {
+            _ = try await session.confirm(original, transfer: true) {
+                precondition(stored?.sharing == false && stored?.pendingStop == true && stored?.region == "")
+                throw UpdateError("offline")
+            }
+            fatalError("confirmation should fail")
+        } catch {
+            precondition(error.localizedDescription == "offline" && stored?.pendingStop == true)
+        }
+        // A late disconnect must only change the binding. A later transfer must preserve the pending stop.
+        try session.update(original) { $0.bound = false }
+        precondition(stored?.sharing == false && stored?.bound == false && stored?.pendingStop == true)
+        let retry = try await session.confirm(original, transfer: true) {}
+        precondition(retry.bound && !retry.sharing && retry.pendingStop)
+        stored = original
+        let transferred = try await session.confirm(original, transfer: true) {}
+        precondition(transferred.bound && !transferred.sharing && !transferred.pendingStop)
+        stored = original
+        let paired = try await session.confirm(original, transfer: false) {
+            stored?.sharing = false
+            stored?.pendingStop = true
+        }
+        precondition(!paired.sharing && paired.pendingStop)
+        stored = LinkSecret(token: "fixture", bound: true, pendingStop: true)
+        session.region = "east-asia"
+        try session.update(original) { $0.bound = true }
+        precondition(session.region == "east-asia")
+        for status in [401, 410] {
+            session.run { _ = try Connection.decode(Data("{}".utf8), status: status) }
+            while session.busy { await Task.yield() }
+            precondition(session.link == stored && session.link?.pendingStop == true)
+            precondition(session.region == "east-asia")
+            precondition(session.status.contains(status == 401 ? "授权" : "配对码"))
+        }
+        session.run {
+            session.code = "fixture"
+            try await Task.sleep(for: .seconds(5))
+            fatalError("pairing sleep was not cancelled")
+        }
+        while session.code.isEmpty { await Task.yield() }
+        session.cancelPairing()
+        while session.busy { await Task.yield() }
+        precondition(session.code.isEmpty && session.status == "已取消。" && session.region == "east-asia")
+
+        stored = LinkSecret(token: "replacement")
+        precondition((try? session.update(original) { $0.sharing = true }) == nil)
+        precondition(stored == LinkSecret(token: "replacement"))
+        print("PASS: hardware digest, capacity, drivers, pairing and transfer consent")
+    }
+
+    @MainActor
     static func main() async throws {
+        try await testDeviceConnect()
         try await testDownloads()
         try await testComponentUpdates()
         try testAlignment()

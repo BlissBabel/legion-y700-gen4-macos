@@ -1167,6 +1167,28 @@ static void list_bullets(lv_obj_t *p, const cJSON *arr, uint32_t color)
     }
 }
 
+static void build_diagnostics(const cJSON *m)
+{
+    int checked = jbool(m, "checked");
+    lv_obj_t *card = box(root, 0, 0, 1810, LV_SIZE_CONTENT, C_CARD, C_BDR, 2, 32);
+    lv_obj_set_style_pad_all(card, 68, 0);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(card, 34, 0);
+    lv_obj_align(card, LV_ALIGN_CENTER, 0, 24);
+    text(card, lang ? "Share this installation?" : "分享本次安装诊断？", F_TITLE_B, C_FG, 0);
+    text(card, lang ? "After this attempt, send stage timings, versions, outcome, error code, initial and final partition types, sizes, offsets and A/B flags, firmware, capacity and a site-specific hardware digest to elden.0v0.live."
+                    : "结束后向 elden.0v0.live 发送阶段耗时、版本、结果、错误码、操作前后分区类型、起点、大小和 A/B 槽状态、固件版本、存储容量和站点专用硬件摘要。", F_BODY, C_FG, 1650);
+    text(card, lang ? "Optional. No raw logs, serial numbers or passwords. Reports kept up to 30 days, anonymous totals longer. Desktop sharing is separate."
+                    : "可跳过，不影响安装。不发送原始日志、序列号和密码。诊断最多保留 30 天，匿名汇总长期保留，桌面统计单独授权。", F_SM, C_MUTED, 1650);
+    const char *label = lang ? (checked ? "[✓]  Share once" : "[  ]  Share once")
+                             : (checked ? "[✓]  我同意仅上传本次诊断" : "[  ]  我同意仅上传本次诊断");
+    button(card, 1060, 112, label, checked ? 1 : 0, on_action, "diagnostic_toggle");
+    lv_obj_t *row = box(card, 0, 0, 1660, 120, -1, -1, 0, 0);
+    button(row, 500, 120, lang ? "Skip" : "跳过", 0, on_action, "diagnostic_skip");
+    lv_obj_t *go = button(row, 500, 120, lang ? "Continue" : "继续", 1, on_action, "diagnostic_continue");
+    lv_obj_align(go, LV_ALIGN_RIGHT_MID, 0, 0);
+}
+
 static void build_confirm(const cJSON *m)
 {
     char a[256];
@@ -1210,6 +1232,10 @@ static void build_confirm(const cJSON *m)
     lv_obj_t *bk = button(row, 380, 128, T(S_BACK), 0, on_action, "back");
     lv_obj_align(bk, LV_ALIGN_LEFT_MID, 0, 0);
 
+    if (jbool(m, "sharing")) {
+        lv_obj_t *stop = button(row, 460, 128, lang ? "Stop sharing" : "取消诊断上传", 0, on_action, "diagnostic_stop");
+        lv_obj_align(stop, LV_ALIGN_LEFT_MID, 425, 0);
+    }
     lv_obj_t *hold = box(row, 0, 0, 760, 128, C_ACCENT, -1, 0, 22);
     lv_obj_align(hold, LV_ALIGN_RIGHT_MID, 0, 0);
     lv_obj_set_style_clip_corner(hold, true, 0);
@@ -1277,6 +1303,12 @@ static void update_progress(const cJSON *m)
     fill_steps(m);
 }
 
+static void stop_sharing(lv_event_t *e)
+{
+    lv_obj_set_hidden(lv_event_get_target_obj(e), true);
+    send_action("diagnostic_stop", NULL, NULL, NULL, NULL);
+}
+
 static void build_progress(const cJSON *m)
 {
     int is_upd = (jstr(m, "mode") && !strcmp(jstr(m, "mode"), "update"));
@@ -1286,6 +1318,8 @@ static void build_progress(const cJSON *m)
     const char *title = mode && !strcmp(mode, "deep-clean-install")
         ? name_of(MODE_TITLES, mode) : T(is_upd ? S_UPDATING : S_INSTALLING);
     text(left, title, F_LG_B, C_MUTED, 0);
+    if (jbool(m, "sharing"))
+        button(left, 580, 98, lang ? "Stop sharing" : "取消诊断上传", 0, stop_sharing, NULL);
     pg_pct = text(left, "0%", F_BIG_B, C_FG, 0);
     pg_eta = text(left, "", F_MD, C_MUTED, 0);
     pg_bar = lv_bar_create(left);
@@ -1404,6 +1438,7 @@ static void draw(const cJSON *m, int entering)
     }
     else if (!strcmp(s, "account")) build_account(m);
     else if (!strcmp(s, "wifi")) build_wifi(m);
+    else if (!strcmp(s, "diagnostics")) build_diagnostics(m);
     else if (!strcmp(s, "confirm")) build_confirm(m);
     else if (!strcmp(s, "progress")) build_progress(m);
     else if (!strcmp(s, "done")) {

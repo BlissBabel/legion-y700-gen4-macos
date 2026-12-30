@@ -638,6 +638,8 @@ run_cxx dp_d6_handoff -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/
 run_cxx dp_edid_aux_stress -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/dp drivers/soc/dp/tests/dp_edid_aux_stress_host.cpp
 
 # --- Section E: Power / ADSP / UFS / Storage / Common / GPU Board / Torch ---
+run_c   elden_soc_serial -Idrivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750 "$REPO_ROOT/tests/elden_soc_serial.c" drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.c
+run_cxx elden_device_digest -Idrivers/soc/gpu/Sm8750Gpu/board -Idrivers/soc/gpu/Sm8750Gpu/adreno830 "$REPO_ROOT/tests/elden_device_digest.cpp" drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoSha256.cpp
 run_c   power_battmgr drivers/soc/power/protocol/Test/battmgr.c drivers/soc/power/protocol/BatteryBattmgr.c
 run_c   power_wire_elden -DELDEN_POWER_READONLY -Idrivers/soc/power -Idrivers/soc/power/protocol drivers/soc/power/tests/wire.c drivers/soc/power/protocol/BatteryBattmgr.c
 run_cxx power_controls -I"$OUT/gen-erhai" -Idrivers/board/erhai/charge -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/common/privilege/tests/host drivers/soc/power/tests/controls.cpp

@@ -7,6 +7,7 @@ enum ToolboxSection: String, CaseIterable, Identifiable {
     case permissions
     case tools
     case diagnostics
+    case hardware
 
     var id: String { rawValue }
 
@@ -16,6 +17,7 @@ enum ToolboxSection: String, CaseIterable, Identifiable {
         case .permissions: return "权限与授权"
         case .tools: return "组件与自启"
         case .diagnostics: return "系统与排障"
+        case .hardware: return "我的设备"
         }
     }
 
@@ -25,6 +27,7 @@ enum ToolboxSection: String, CaseIterable, Identifiable {
         case .permissions: return "checkmark.shield"
         case .tools: return "shippingbox"
         case .diagnostics: return "wrench.and.screwdriver"
+        case .hardware: return "ipad"
         }
     }
 }

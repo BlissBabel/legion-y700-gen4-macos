@@ -146,6 +146,7 @@ class EngineConfig:
     upstream_adreno_source: str | Path = DEFAULT_UPSTREAM_ADRENO_RAW
     profile: str = DEFAULT_PROFILE
     dry_run: bool = False
+    install_receipt: dict | None = None
     slot: str | None = None      # None -> auto-detect from abl-cmdline ('a' or 'b')
     unlocked: bool | None = None  # None -> auto-detect from abl-cmdline
 
@@ -428,6 +429,15 @@ class DeviceOps:
             hidpi_portrait=hidpi_portrait,
             user_recipe=recipe_toml,
         )
+        # An offline receipt identifies this run, even when no report was sent.
+        if self.cfg.install_receipt:
+            try:
+                receipt = work_dir / "elden-install.json"
+                receipt.write_text(json.dumps(self.cfg.install_receipt))
+                recipe_files.append(dict(source=str(receipt), path="opt/erhai/share/elden/install.json",
+                                         volume="Project", mode=0o644))
+            except OSError:
+                pass
         # Materialize recipe TOML compatible with upstream build_volumes.project() / build_volumes.system()
         profile_dict = {
             "base": work_dir,
