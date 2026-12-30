@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional existing GitHub Release tag (e.g. v1.0.5-elden) to upload built apps to"
+        description: "Optional existing GitHub Release tag (e.g. v1.0.6-elden) to upload built apps to"
         required: false
         default: ""
   push:
