@@ -634,6 +634,8 @@ reboot_reason_ppid = 0x071
 reboot_reason_offset = 0x48
 reboot_reason_shift = 1
 reboot_mode_bootloader = 0x02
+# TB322FC SM8750 TCSR_BOOT_MISC_DETECT (`qcom,dload-mode` = syscon@1fc0000 + 0x19000)
+dload_cookie_addr = 0x01fd9000
 
 # Verified TB322FC camera board contract (Phase C0 live WL2868C probe on c7af8daa +
 # refs/unixnu-elden/drivers/EldenCamera + tb322fc-linux-kernel gc08a8.c).

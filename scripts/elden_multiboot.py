@@ -171,6 +171,8 @@ def cmd_menu(args) -> int:
             theme=args.theme,
             lang=args.lang,
             rotation=args.rotation,
+            invert=True if args.invert else (False if args.theme == "minimal" else None),
+            include_edl=args.include_edl,
             linux=LinuxMenuSpec(volume=args.linux_rootfs_name),
             installer=InstallerMenuSpec(enabled=args.include_installer),
             allow_experimental=args.allow_experimental,
@@ -311,6 +313,8 @@ def cmd_stage(args) -> int:
         theme=args.theme,
         lang=args.lang,
         rotation=args.rotation,
+        invert=True if args.invert else (False if args.theme == "minimal" else None),
+        include_edl=args.include_edl,
         include_installer_entry=args.include_installer,
         build_esp_fat=args.build_esp_fat,
         allow_experimental=args.allow_experimental,
@@ -392,9 +396,11 @@ def build_parser() -> argparse.ArgumentParser:
     mg.add_argument("--default", help="Default entry ID")
     mg.add_argument("--timeout", type=int, default=None, help="Menu countdown seconds")
     mg.add_argument("--fallback-timeout", type=int, default=15, help="Idle fallback seconds (1..15)")
-    mg.add_argument("--theme", choices=("default", "picker", "oc-like"), default=None)
+    mg.add_argument("--theme", choices=("default", "picker", "minimal", "oc-like"), default=None)
     mg.add_argument("--lang", choices=("en", "zh"), default="en")
     mg.add_argument("--rotation", type=int, choices=(90, 270), default=None, help="Portrait GOP to landscape picker rotation (90 or 270)")
+    mg.add_argument("--invert", action="store_true", help="Use dark inverted palette for theme='minimal'")
+    mg.add_argument("--include-edl", action="store_true", help="Add 9008 (EDL) utility entry (minimal/default/oc-like themes)")
     mg.add_argument("--linux-rootfs-name", default="linux_rootfs")
     mg.add_argument("--include-installer", action="store_true", help="Add on-device installer rescue entry")
     mg.add_argument("-o", "--output", type=Path, help="Output file (stdout if omitted)")
@@ -459,9 +465,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_stg.add_argument("--windows-efi", type=Path, default=None, help="Optional Windows bootmgfw.efi")
     p_stg.add_argument("--default", default=None, help="Default boot entry ID")
     p_stg.add_argument("--timeout", type=int, default=None)
-    p_stg.add_argument("--theme", choices=("picker", "default", "oc-like"), default=None, help="UniXNU menu theme (default: picker)")
+    p_stg.add_argument("--theme", choices=("picker", "minimal", "default", "oc-like"), default=None, help="UniXNU menu theme (default: picker)")
     p_stg.add_argument("--lang", choices=("en", "zh"), default="en")
     p_stg.add_argument("--rotation", type=int, choices=(90, 270), default=None, help="Portrait GOP to landscape picker rotation (90 or 270)")
+    p_stg.add_argument("--invert", action="store_true", help="Use dark inverted palette for theme='minimal'")
+    p_stg.add_argument("--include-edl", action="store_true", help="Add 9008 (EDL) utility entry (minimal/default/oc-like themes)")
     p_stg.add_argument("--include-installer", action="store_true")
     p_stg.add_argument("--build-esp-fat", action="store_true", help="Pack 4096B-sector FAT32 esp.fat")
     _add_os_selection_args(p_stg)

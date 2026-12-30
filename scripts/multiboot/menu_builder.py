@@ -39,6 +39,7 @@ UTILITY_ACTIONS = (
     ("shutdown", "Power off", "shutdown"),
     ("fastboot", "Fastboot", "fastboot"),
 )
+EDL_UTILITY_ACTION = ("edl", "9008", "edl")
 
 # USB debug tokens (SECURITY.md): release configs keep these off unless explicitly requested
 DEBUG_ARGS = "sm8750-usb-shell=1 sm8750-usb-hid=1 erhai-touch-inject=1 erhai-keyboard-sim=1"
@@ -124,6 +125,8 @@ def generate_multiboot_unixnu_toml(
     theme: str | None = None,
     lang: str = "en",
     rotation: int | None = None,
+    invert: bool | None = None,
+    include_edl: bool = False,
     scale: int | None = None,
     macos: MacosMenuSpec | None = None,
     linux: LinuxMenuSpec | None = None,
@@ -168,13 +171,19 @@ def generate_multiboot_unixnu_toml(
         chosen_theme = "default" if os_card_count > PICKER_MAX_OS else "picker"
     else:
         chosen_theme = theme.strip().lower()
-        if chosen_theme not in ("default", "picker", "oc-like"):
-            raise ValueError(f"Unsupported [ui] theme {theme!r}; expected default, picker, or oc-like")
-        if chosen_theme == "picker" and os_card_count > PICKER_MAX_OS:
+        if chosen_theme not in ("default", "picker", "minimal", "oc-like"):
+            raise ValueError(f"Unsupported [ui] theme {theme!r}; expected default, picker, minimal, or oc-like")
+        if chosen_theme in ("picker", "minimal") and os_card_count > PICKER_MAX_OS:
             raise ValueError(
-                f"[ui] theme='picker' supports at most {PICKER_MAX_OS} OS entries (PICKER_MAX_OS), "
+                f"[ui] theme={chosen_theme!r} supports at most {PICKER_MAX_OS} OS entries (PICKER_MAX_OS), "
                 f"but {os_card_count} entries were requested; use 'default' or 'oc-like'"
             )
+    if include_edl and chosen_theme == "picker":
+        raise ValueError(
+            "include_edl=True is not supported with [ui] theme='picker' "
+            "(UiPicker.c does not classify 'edl' as a utility); "
+            "use theme='minimal', 'default', or 'oc-like'"
+        )
 
     chosen_lang = lang.strip().lower()
     if chosen_lang not in ("en", "zh"):
@@ -209,6 +218,10 @@ def generate_multiboot_unixnu_toml(
     ]
     if rotation is not None:
         lines.append(f"rotation = {rotation}")
+    if invert is not None:
+        if not isinstance(invert, bool):
+            raise ValueError("ui.invert must be a boolean")
+        lines.append(f"invert = {'true' if invert else 'false'}")
     if scale is not None:
         if isinstance(scale, bool) or not isinstance(scale, int) or not (0 <= scale <= 10):
             raise ValueError("ui.scale must be an integer in 0..10")
@@ -288,7 +301,8 @@ def generate_multiboot_unixnu_toml(
             f"args_file = {_toml_quote(_require_abs_path(inst_spec.args_file, 'installer.args_file'), 'installer.args_file')}",
         ])
 
-    for eid, etitle, act in UTILITY_ACTIONS:
+    util_entries = [*UTILITY_ACTIONS, EDL_UTILITY_ACTION] if include_edl else list(UTILITY_ACTIONS)
+    for eid, etitle, act in util_entries:
         lines.extend([
             "",
             "[[entry]]",
@@ -329,9 +343,14 @@ def validate_unixnu_toml(text: str) -> dict:
             "(Gunyah watchdog barks at 30 s)"
         )
 
+    ui_theme = str(ui.get("theme", "picker")).lower()
     seen_ids: set[str] = set()
     os_entries: list[dict] = []
+    # Match firmware utility classification: stock UiPicker.c::IsUtil() only classifies
+    # reset/shutdown/fastboot (+ exit/tools); only minimal/text themes support action="edl".
     util_actions = {"reset", "shutdown", "fastboot", "exit", "tools"}
+    if ui_theme != "picker":
+        util_actions.add("edl")
     for idx, e in enumerate(entries, 1):
         eid = e.get("id")
         if not eid or not isinstance(eid, str):
@@ -341,6 +360,11 @@ def validate_unixnu_toml(text: str) -> dict:
             errors.append(f"duplicate entry id '{eid}'")
         seen_ids.add(eid)
         etype = e.get("type", "efi")
+        if etype == "action" and e.get("action") == "edl" and e.get("enabled", True) and ui_theme == "picker":
+            errors.append(
+                "[ui].theme='picker' does not support action='edl' utility entries "
+                "(UiPicker.c counts it as an OS card); use theme='minimal', 'default', or 'oc-like'"
+            )
         is_util = etype == "action" and e.get("action") in util_actions
         if not is_util and e.get("enabled", True):
             os_entries.append(e)
@@ -385,11 +409,15 @@ def validate_unixnu_toml(text: str) -> dict:
         if not any(p.lower().endswith("ext4dxe.efi") for p in driver_paths):
             errors.append("Linux entry present without Ext4Dxe.efi in [[driver]]")
 
-    ui_theme = str(ui.get("theme", "default")).lower()
-    if ui_theme == "picker" and len(os_entries) > PICKER_MAX_OS:
+    if ui_theme not in ("default", "picker", "minimal", "oc-like"):
+        errors.append(f"[ui].theme={ui_theme!r} is unsupported (expected default, picker, minimal, or oc-like)")
+    if ui_theme in ("picker", "minimal") and len(os_entries) > PICKER_MAX_OS:
         errors.append(
-            f"[ui].theme='picker' cannot render {len(os_entries)} OS entries (PICKER_MAX_OS={PICKER_MAX_OS})"
+            f"[ui].theme={ui_theme!r} cannot render {len(os_entries)} OS entries (PICKER_MAX_OS={PICKER_MAX_OS})"
         )
+    ui_invert = ui.get("invert")
+    if ui_invert is not None and not isinstance(ui_invert, bool):
+        errors.append(f"[ui].invert={ui_invert!r} must be a boolean")
 
     ui_rotation = ui.get("rotation", 90)
     if isinstance(ui_rotation, bool) or not isinstance(ui_rotation, int) or ui_rotation not in (90, 270):
@@ -405,6 +433,7 @@ def validate_unixnu_toml(text: str) -> dict:
             "timeout": boot.get("timeout"),
             "fallback_timeout": fb_tmo,
             "theme": ui_theme,
+            "invert": ui_invert,
             "rotation": ui_rotation,
             "os_ids": os_ids,
             "driver_paths": [d.get("path") for d in drivers],
