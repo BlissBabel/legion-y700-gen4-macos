@@ -1629,9 +1629,13 @@ final class StatusPopoverController: NSViewController {
         usbMuxRow.isHidden = !s.usbMuxAvailable
         if s.usbMuxAvailable {
             usbMuxSeg.selectedSegment = max(0, min(2, s.usbMuxPolicyCode))
-            usbMuxRow.toolTip = s.usbMuxPort == 2
-                ? "当前活动口：短边 USB 2.0 Host (GPIO29=\(s.usbMuxGpio29))"
-                : "当前活动口：长边 USB-C (GPIO29=\(s.usbMuxGpio29))"
+            if s.usbMuxPort == 2 {
+                usbMuxRow.toolTip = s.usbHostRole == "host"
+                    ? "当前活动口：短边 USB 2.0 Host (GPIO29=\(s.usbMuxGpio29))"
+                    : "当前活动口：短边 USB 2.0 连接电脑（长边可独立 PD 快充，GPIO29=\(s.usbMuxGpio29)）"
+            } else {
+                usbMuxRow.toolTip = "当前活动口：长边 USB-C (GPIO29=\(s.usbMuxGpio29))"
+            }
         }
         torchRow.isHidden = !s.torchAvailable
         if s.torchAvailable {
