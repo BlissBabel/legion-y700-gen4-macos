@@ -43,6 +43,8 @@ class ContributorsTests(unittest.TestCase):
             rendered = md_p.read_text(encoding="utf-8")
             self.assertIn("[@TestUser-1](https://github.com/TestUser-1)", rendered)
             self.assertIn("Verified microSD soak ([#34](", rendered)
+            self.assertIn('src="https://github.com/TestUser-1.png?size=112"', rendered)
+            self.assertNotIn("contrib.rocks", rendered)
             self.assertEqual(update_contributors.main(["--toml", str(toml_p), "--md", str(md_p), "--check"]), 0)
 
     def test_add_credit_rejects_invalid_inputs(self) -> None:

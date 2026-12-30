@@ -32,10 +32,18 @@ Thank you to everyone contributing code, real-hardware verification, device doss
 
 ---
 
-## Code Committers / 代码提交者自动墙
+## Contributors Wall / 贡献者头像墙
 
-<a href="https://github.com/chenyuhao0628/legion-y700-gen4-macos/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=chenyuhao0628/legion-y700-gen4-macos" alt="GitHub code contributors" />
-</a>
+<p>
+  <a href="https://github.com/chenyuhao0628" title="@chenyuhao0628"><img src="https://github.com/chenyuhao0628.png?size=112" width="56" height="56" alt="@chenyuhao0628" /></a>
+  <a href="https://github.com/MeowLynxSea" title="@MeowLynxSea"><img src="https://github.com/MeowLynxSea.png?size=112" width="56" height="56" alt="@MeowLynxSea" /></a>
+  <a href="https://github.com/YueZh-Sec" title="@YueZh-Sec"><img src="https://github.com/YueZh-Sec.png?size=112" width="56" height="56" alt="@YueZh-Sec" /></a>
+  <a href="https://github.com/John962-65" title="@John962-65"><img src="https://github.com/John962-65.png?size=112" width="56" height="56" alt="@John962-65" /></a>
+  <a href="https://github.com/NANYUA" title="@NANYUA"><img src="https://github.com/NANYUA.png?size=112" width="56" height="56" alt="@NANYUA" /></a>
+  <a href="https://github.com/LolveyRuby" title="@LolveyRuby"><img src="https://github.com/LolveyRuby.png?size=112" width="56" height="56" alt="@LolveyRuby" /></a>
+  <a href="https://github.com/shuohaowang" title="@shuohaowang"><img src="https://github.com/shuohaowang.png?size=112" width="56" height="56" alt="@shuohaowang" /></a>
+  <a href="https://github.com/Aragamiz" title="@Aragamiz"><img src="https://github.com/Aragamiz.png?size=112" width="56" height="56" alt="@Aragamiz" /></a>
+  <a href="https://github.com/znc15" title="@znc15"><img src="https://github.com/znc15.png?size=112" width="56" height="56" alt="@znc15" /></a>
+</p>
 
-<sub>以上名录由 [`config/contributors.toml`](config/contributors.toml) 通过 [`scripts/update_contributors.py`](scripts/update_contributors.py) 自动生成。</sub>
+<sub>以上名录与头像墙由 [`config/contributors.toml`](config/contributors.toml) 通过 [`scripts/update_contributors.py`](scripts/update_contributors.py) 自动生成 · [查看 GitHub 完整提交统计 / GitHub Contributors Graph](https://github.com/chenyuhao0628/legion-y700-gen4-macos/graphs/contributors)。</sub>

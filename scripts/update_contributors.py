@@ -182,17 +182,22 @@ def render_markdown(data: dict) -> str:
         highlights_cell = "<br/>".join(hl_parts)
         lines.append(f"| {avatar} | {profile} | {badges} | {highlights_cell} |")
 
+    avatar_wall = "\n".join(
+        f'  <a href="https://github.com/{entry["github"]}" title="@{entry["github"]}">'
+        f'<img src="https://github.com/{entry["github"]}.png?size=112" width="56" height="56" alt="@{entry["github"]}" /></a>'
+        for entry in data["contributors"]
+    )
     lines.extend([
         "",
         "---",
         "",
-        "## Code Committers / 代码提交者自动墙",
+        "## Contributors Wall / 贡献者头像墙",
         "",
-        f'<a href="{repo_url}/graphs/contributors">',
-        f'  <img src="https://contrib.rocks/image?repo={repo}" alt="GitHub code contributors" />',
-        "</a>",
+        "<p>",
+        avatar_wall,
+        "</p>",
         "",
-        "<sub>以上名录由 [`config/contributors.toml`](config/contributors.toml) 通过 [`scripts/update_contributors.py`](scripts/update_contributors.py) 自动生成。</sub>",
+        f"<sub>以上名录与头像墙由 [`config/contributors.toml`](config/contributors.toml) 通过 [`scripts/update_contributors.py`](scripts/update_contributors.py) 自动生成 · [查看 GitHub 完整提交统计 / GitHub Contributors Graph]({repo_url}/graphs/contributors)。</sub>",
         "",
     ])
     return "\n".join(lines)
