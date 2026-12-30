@@ -141,9 +141,11 @@ python3 scripts/elden_multiboot.py stage \
   --identity-bin /tmp/elden-mb-sparse/IDENTITY.BIN \
   --touch-fw <本地固件目录>/novatek_ts_csot_3k_fw.bin \
   --lang zh \
+  --rotation 270 \
   --build-esp-fat \
   --out-dir /tmp/elden-multiboot-bundle
 
+# 说明：`--rotation 270`（或在 `unixnu.toml` 的 `[ui]` 中写入 `rotation = 270`）用于将 3K 触控选单画面与触控同时翻转 180°（默认 `90` 保持兼容）。
 # 把第 4 步封装好的 macOS 系统盘 sparse 文件放进同一个刷机目录：
 cp /tmp/elden-mb-sparse/disk.sparse /tmp/elden-mb-sparse/disk-header.sparse /tmp/elden-multiboot-bundle/
 ```
