@@ -575,6 +575,8 @@ run_cxx dpu_refresh_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/disp
 run_cxx dpu_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_host.cpp
 run_cxx dpu_panel_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_panel_host.cpp
 run_cxx dpu_pcc_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp
+run_cxx_noleak dpu_external_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/external_host.cpp
+run_cxx_noleak dpu_yuv_host -Idrivers/soc/gpu -I"$OUT/gen-erhai" -Idrivers/common/include -Idrivers/soc/display/Sm8750Dpu drivers/soc/display/Sm8750Dpu/tests/dpu_yuv_host.cpp
 run_cxx gop_host -O2 -I"$TURNIPMETAL_SOURCE" -Idrivers/common/include -Idrivers/soc/display/NativeGopDisplay drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp
 
 # --- Section C: Board / Touch / Backlight / Policy / Camera / Video ---
