@@ -94,6 +94,7 @@ highlights = [
   { summary = "perf(status,bench): admit eco touch boost floors, add Liquid Glass warmup stage, and fluidity benchmark", ref = "#73" },
   { summary = "fix(screensharing,diag): add auto-login ScreensharingAgent check/heal helper and blackbox audit (#27)", ref = "#72" },
   { summary = "fix(bench): avoid invoking macOS /usr/bin/python3 CLT stub", ref = "#78" },
+  { summary = "feat(picker): add opt-in minimal B&W theme, persistent settings sheet, and SCM EDL action", ref = "#58" },
 ]
 
 [[contributors]]
