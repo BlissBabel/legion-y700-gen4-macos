@@ -27,7 +27,7 @@
 
 <p>
   <img src="docs/images/about-system-settings.webp" alt="系统设置关于本机实机截图" width="88%" /><br/>
-  <sub><b>系统设置 → 关于本机（实机直出）</b>：Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · 最新正式版 <code>v1.0.3-elden</code>（实机基线 <code>b80c3c3f</code>）</sub>
+  <sub><b>系统设置 → 关于本机（实机直出）</b>：Lenovo Legion Y700 Gen 4 · Snapdragon 8 Elite · macOS 27.3 · 最新正式版 <code>v1.0.4-elden</code>（实机基线 <code>b80c3c3f</code>）</sub>
 </p>
 
 </div>
@@ -139,7 +139,7 @@
 在用 **Claude Code / Cursor / Codex / Antigravity / Gemini CLI**？把 **[AI 执行与排障手册](docs/AI_AGENT_PLAYBOOK.md)** 和下面这段话发给它：
 
 ```text
-请按 https://github.com/chenyuhao0628/legion-y700-gen4-macos 的 docs/AI_AGENT_PLAYBOOK.md 帮我的 Y700 四代（TB322FC / elden）安装或更新原生 macOS（v1.0.3-elden / b80c3c3f）。
+请按 https://github.com/chenyuhao0628/legion-y700-gen4-macos 的 docs/AI_AGENT_PLAYBOOK.md 帮我的 Y700 四代（TB322FC / elden）安装或更新原生 macOS（v1.0.4-elden / b80c3c3f）。
 先做只读体检与 9008 备份，确认容量/内存、A/B 槽、BL 状态与单/多系统需求，优先用根目录 python3 elden.py 向导完成干跑校验与安全刷写（严守 sda1..sda15 禁写红线）。
 ```
 
@@ -156,7 +156,7 @@
    python3 scripts/check_firmware_pins.py --fw-root <本地固件目录> --require-video --require-audio
    ```
 2. **构建/组装 `BOOT.BIN`（三选一）**：
-   - **路线 A1（Mac · 用 Releases `v1.0.3-elden` 预编译包免 Linux/Docker/Xcode/KDK 本地组装）**：
+   - **路线 A1（Mac · 用 Releases `v1.0.4-elden` 预编译包免 Linux/Docker/Xcode/KDK 本地组装）**：
      ```bash
      git clone https://github.com/yzddmr6/onepluspad-2pro-macos.git && cd onepluspad-2pro-macos
      git checkout 4c19514fc7847b5dd0d81e6828c0347e28923fb3 && git apply <本仓库>/patches/v1.0.0-elden/*.patch && cp -r <本仓库>/boards/elden boards/
@@ -164,7 +164,7 @@
      sudo python3 <本仓库>/scripts/elden-assemble-macos.py \
        --prebuilt <预编译包目录> --upstream . --fw-dir <本地固件目录> --work /tmp/elden-work --disk-size-mib 458472
      ```
-   - **路线 A2（Linux / WSL2-KVM · 用 Releases `v1.0.3-elden` 预编译包免 Docker/Xcode/KDK/源码编译本地组装）**：
+   - **路线 A2（Linux / WSL2-KVM · 用 Releases `v1.0.4-elden` 预编译包免 Docker/Xcode/KDK/源码编译本地组装）**：
      ```bash
      sudo apt install -y qemu-system-x86 busybox-static cpio build-essential git zstd liblzfse1 python3-cryptography mtools dosfstools
      python3 <本仓库>/scripts/elden-assemble-linux.py \

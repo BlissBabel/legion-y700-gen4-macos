@@ -11,7 +11,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v1.0.3-elden"
+VERSION="v1.0.4-elden"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 NPU=0
@@ -56,7 +56,7 @@ if (manifest.get("upstream_commit") != "4c19514fc7847b5dd0d81e6828c0347e28923fb3
         manifest.get("npu") != {"abi": 1, "default_enabled": False}):
     raise SystemExit("Expected matching pack-npu archives in --out")
 PYTHON
-  if [ "$VERSION" = "v1.0.3-elden" ]; then VERSION=v1.0.3-elden-toolkit-npu; fi
+  if [ "$VERSION" = "v1.0.4-elden" ]; then VERSION=v1.0.4-elden-toolkit-npu; fi
 fi
 if [[ "$VERSION" == v0.17.* ]]; then
   if [ "$NPU" -eq 1 ]; then
@@ -229,6 +229,8 @@ cp "$REPO_ROOT/docs/PREBUILT_AND_INSTALLER_SPEC.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/TROUBLESHOOTING.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/USB_HOST_DEBUG_SPEC.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/AI_AGENT_PLAYBOOK.md" "$STAGE/docs/"
+mkdir -p "$STAGE/.agents/skills"
+cp -R "$REPO_ROOT/.agents/skills/elden-installer" "$STAGE/.agents/skills/"
 cp "$REPO_ROOT/docs/THIRD_PARTY_ANDROID_PORTS.md" "$STAGE/docs/"
 cp "$REPO_ROOT/templates/recipe.example.toml" "$STAGE/templates/"
 cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/SECURITY.md" "$STAGE/"
@@ -426,20 +428,18 @@ EOF
 
 ### 这次更新
 
-- 电脑向导会提前识别选错的 9008 引导文件。安装器会核对分区范围、主备分区表和当前启动槽，遇到冲突会提示具体原因。
-- 安装器适配了更多批次的触控屏，改进了旧启动镜像和安卓启动记录的识别。
-- 如果启动菜单点选 Android 没反应，系统更新到当前版后可从「检查系统更新」里选「修复启动菜单」。已经进入安卓开机画面后反复重启的情况仍在排查。
-- 加入 Wi-Fi 满格却无法传输时的自动重连，改进蓝牙鼠标回连和外接屏音量控制。这些改动还需要更多实机反馈。
-
-macOS 27.3 沿用实机验收基线 \`b80c3c3f\`，本版尚未完成整机回归测试。
+- **更安全的刷前拦截**：电脑向导（桌面版与命令行版）在开始打包或刷写前就会严格核验内置密钥与原厂引导镜像签名，遇到截断、损坏或缺少有效签名的备份直接拦截并给出明确提示，避免绿锁刷坏或白等数分钟组装。
+- **一键处理旧分区残留**：电脑向导新增「清理脏分区表」模式，平板 3K 触控安装器新增「深度清理并全新安装」，遇到重叠或残留分区表时无需手动敲命令即可按引导安全恢复。
+- **输入与语音升级**：配套软键盘新增九宫格拼音、触控快捷栏与离线语音输入支持，新增独立按住说话语音面板；工具箱改进在线组件更新校验与权限归属保留，并随包附带离线排障指引。
+- **沿用既有稳定特性**：完整保留上一版的多批次触控屏适配、启动菜单修复入口、Wi-Fi 自动重连与蓝牙/外接屏改进；系统底层沿用实机验收基线 \`b80c3c3f\`，本版尚未完成整机回归测试。
 
 ### Plain-Language Summary
 
 On an existing macOS 27.3 installation, open the standalone EldenToolbox, choose **组件与自启 → 一键对齐**, then confirm the system update separately. Wait for the write to finish, restart and check again. For a first installation, download EldenWizard for your computer and back up Android data before repartitioning.
 
-This version adds partition and boot slot checks, support for more touch panels, and a repair option for an unresponsive boot menu. Android boot loops are still under investigation. Stock ZUXOS is the supported base. HyperOS and ColorOS ports remain experimental.
+This release tightens pre-flash key and stock boot verification (stopping corrupt or unsigned backups before heavy assembly or flashing), adds guided one-click recovery for overlapping or dirty partition tables in both the desktop wizard and on-device touch installer, and ships updated companion apps with nine-key Pinyin, offline voice dictation, and safer component updates.
 
-The previous macOS 27.3 system was verified against hardware baseline \`b80c3c3f\`. Full device testing for this release is pending.
+The macOS 27.3 system payload reuses the build verified against hardware baseline \`b80c3c3f\`. Full device testing for this release is pending.
 
 ### 文件校验值（SHA-256）
 

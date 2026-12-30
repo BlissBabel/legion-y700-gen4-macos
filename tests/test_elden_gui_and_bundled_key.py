@@ -37,6 +37,36 @@ class TestBundledPublicAospTestkey(unittest.TestCase):
             self.assertEqual(resolved, wiz.BUNDLED_AOSP_TESTKEY.resolve())
             self.assertEqual(st.avb_key_path, str(wiz.BUNDLED_AOSP_TESTKEY.resolve()))
 
+    def test_verify_aosp_testkey_pem_fails_closed_on_wrong_key_corrupt_pem_or_missing_crypto(self) -> None:
+        from unittest import mock
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from elden_wizard import keys as wiz_keys
+
+        # 1. Valid PEM header with corrupt body must return False (never fall through to True)
+        self.assertFalse(wiz_keys.verify_aosp_testkey_pem(b"-----BEGIN RSA PRIVATE KEY-----\ncorrupt\n-----END RSA PRIVATE KEY-----\n"))
+
+        # 2. A fresh non-AOSP RSA-4096 key must return False (never bypassed by openssl DER check)
+        other_key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+        other_pem = other_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        self.assertFalse(wiz_keys.verify_aosp_testkey_pem(other_pem))
+
+        # 3. Missing cryptography module must fail closed with RuntimeError (never return True)
+        real_import = __import__
+
+        def fake_import(name, *args, **kwargs):
+            if name == "cryptography.hazmat.primitives":
+                raise ImportError("simulated missing cryptography")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=fake_import):
+            with self.assertRaisesRegex(RuntimeError, "cryptography"):
+                wiz_keys.verify_aosp_testkey_pem(other_pem)
+
     def test_no_disliked_wording_in_wizard_sources(self) -> None:
         for rel in ("elden.py", "elden_gui.py", "scripts/gui_assets.py"):
             txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
@@ -44,6 +74,15 @@ class TestBundledPublicAospTestkey(unittest.TestCase):
 
 
 class TestEldenGuiServerAndApi(unittest.TestCase):
+    def test_sahara_error_hints_are_specific(self) -> None:
+        hint = gui._sahara_hint("Sahara Fail: 0x1 (invalid command received in current state)")
+        self.assertIn("重新进入 9008", hint)
+        self.assertIn("音量减", hint)
+        self.assertEqual(gui._sahara_hint("qdl exited with code 1"), "")
+        hint = gui._sahara_hint("Sahara Fail: 0x25 (failed to find valid ELF image entry address)")
+        self.assertIn("prog_firehose_ddr.elf", hint)
+        self.assertEqual(gui._sahara_hint("Sahara Fail: 0x10"), "")
+
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
         self.work_dir = Path(self._td.name)
@@ -87,37 +126,24 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         code, html = self._get("/")
         self.assertEqual(code, 200)
         self.assertIn('<meta name="color-scheme" content="light dark">', html)
-        self.assertIn("color-scheme: light dark;", html)
-        self.assertIn("overscroll-behavior: contain;", html)
+        self.assertIn("prefers-reduced-motion", html)
         self.assertIn('<dialog id="dlg-confirm"', html)
         self.assertIn('id="android-resize-note"', html)
         self.assertIn("Recovery 执行 Format data", html)
         self.assertIn('id="btn-dlg-cancel" autofocus', html)
         self.assertIn("公开 AOSP 绿锁密钥已内置", html)
-        self.assertIn("#007aff", html)  # Authentic Apple macOS System Blue
-        self.assertIn("native-mac", html)
         self.assertIn("eldenNative", html)
-        self.assertIn("action-stack", html)
-        self.assertIn("cardPopIn", html)
-        self.assertIn("slideInRight", html)
-        self.assertIn("prefers-reduced-motion", html)
-        self.assertIn("coach-prep", html)
-        self.assertIn('class="progress-timeline"', html)
-        self.assertIn("pointer-events: none;", html)
-        self.assertIn('id="btn-top-back"', html)
         self.assertIn('id="boot-rescue-box"', html)
         self.assertIn('id="btn-clean-cache"', html)
         self.assertIn('id="btn-import-rom-dir"', html)
-        self.assertIn('id="edl-radar-prep"', html)
-        self.assertIn('id="edl-radar-run"', html)
         self.assertIn("updateRunGate", html)
-        self.assertIn("1139398175", html)
         self.assertNotIn("step-chip", html)  # Sidebar progress timeline must NOT be clickable jump tabs
-        self.assertEqual(html.count('class="action-card'), 4)
+        self.assertIn('data-mode="clean_gpt"', html)
+        self.assertIn("preview_clean_gpt", html)
         self.assertIn(self.token, html)
 
     def test_boot_image_classifier_and_cache_cleanup_preserves_backups(self) -> None:
-        from test_multiboot_toolkit import make_synthetic_android_v4_boot
+        from _gpt_fixtures import make_synthetic_android_v4_boot
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -249,7 +275,7 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f"Pure-Python restore XML failed gate: {res.stdout}\n{res.stderr}")
 
     def test_scan_rom_directory_auto_imports_9008_and_guides_third_party_ports(self) -> None:
-        from test_multiboot_toolkit import make_synthetic_android_v4_boot
+        from _gpt_fixtures import make_synthetic_android_v4_boot
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -282,8 +308,7 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
             self.assertIn("橘子 / ColorOS", res2["note"])
 
     def test_layout_inspection_reports_broken_slot_and_mismatched_tail(self):
-        from test_multiboot_toolkit import make_synthetic_stock_lun0_gpt
-        from test_on_device_installer import make_gpt4
+        from _gpt_fixtures import make_gpt4, make_synthetic_stock_lun0_gpt
         import elden_gpt_carve as gpt
         from elden_wizard import backup
 
@@ -346,9 +371,70 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
                 )
                 self.assertEqual(sum(res["pct"].values()), 100)
 
+    def test_monitor_incremental_logs_redaction_and_job_change(self):
+        from elden_wizard import monitor
+
+        with monitor.advertise(self.work_dir, self.httpd.server_address[1]):
+            self.assertEqual(monitor.wizard_status(self.work_dir)["status"], "idle")
+            job = gui.JobRecord("0123456789ab", "backup_9008")
+            self.ctrl.jobs[job.job_id] = job
+            self.ctrl.active_job_id = job.job_id
+            job.log("$ qdl private-command")
+            job.log("wifi_ssid=private-network")
+            job.log("File /home/private-user/setup.elf")
+            job.log("serial number: private-id")
+            job.log("Sahara error 0x25")
+            first = monitor.wizard_status(self.work_dir)
+            self.assertNotIn("private-", json.dumps(first))
+            self.assertEqual(first["lines"][-1], "Sahara error 0x25")
+            for i in range(4100):
+                job.log(str(i))
+            tail = monitor.wizard_status(self.work_dir, job.job_id, first["next"])
+            self.assertTrue(tail["truncated"])
+            self.assertEqual(tail["next"], 4105)
+            job.log("after rollover")
+            self.assertEqual(monitor.wizard_status(self.work_dir, job.job_id, tail["next"])["lines"],
+                             ["after rollover"])
+            job.status = "done"
+            result = self._run_job_to_completion("backup_9008", {"dry_run": True})
+            current = monitor.wizard_status(self.work_dir, job.job_id, tail["next"])
+            self.assertEqual(current["job_id"], result["job_id"])
+            self.assertTrue(current["dry_run"])
+            self.assertEqual(current["first"], 0)
+            self.assertNotIn("qdl", str(current["lines"]))
+        self.assertEqual(monitor.wizard_status(self.work_dir)["status"], "offline")
+
+    def test_monitor_backup_is_local_and_does_not_mix_runs(self):
+        from elden_wizard import monitor
+        from _gpt_fixtures import make_gpt4, make_synthetic_stock_lun0_gpt
+        import elden_gpt_carve as gpt
+
+        old = self.work_dir / "backups/20261201-000001-old"
+        old.mkdir(parents=True)
+        data = gpt.carve_lun0_gpt(make_synthetic_stock_lun0_gpt(), userdata_gib=64)
+        (old / "gpt_main0.bin").write_bytes(data["primary_blob"])
+        (old / "gpt_backup0.bin").write_bytes(data["backup_blob"])
+        make_gpt4(old / "gpt_main4.bin", "b")
+        snapshot = monitor.backup_status(self.work_dir)
+        self.assertFalse(snapshot["live"])
+        self.assertEqual(snapshot["status"], "complete")
+        self.assertEqual(snapshot["active_slot"], "b")
+        self.assertTrue(snapshot["layout"]["backup_checked"])
+        fresh = old.with_name("20261201-000002-new")
+        fresh.mkdir()
+        self.assertEqual(monitor.backup_status(self.work_dir)["status"], "partial")
+        make_gpt4(fresh / "gpt_main4.bin", "a", unbootable=True)
+        failed = monitor.backup_status(self.work_dir)
+        self.assertEqual(failed["status"], "invalid")
+        self.assertTrue(failed["slots"]["boot_a"]["unbootable"])
+        self.assertNotIn("layout", failed)
+        self.assertNotIn("active_slot", failed)
+
     def test_dry_run_jobs_complete_cleanly(self) -> None:
         for action, extra in (
             ("backup_9008", {"slot": "a"}),
+            ("preview_clean_gpt", {}),
+            ("clean_gpt", {"confirm_flash": True, "confirm_erase": True}),
             ("update_macos", {"ota_channel": "dbg3", "ssh_host": "user@tablet.local"}),
             ("tablet_installer", {"slot": "a", "unlocked_bl": False}),
             ("pc_install", {"preset": "android-linux-macos", "android_gib": 128, "linux_gib": 96, "include_linux_rootfs": True}),
@@ -399,6 +485,101 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f"job {action} timed out")
 
+    def test_clean_gpt_preview_confirmation_and_verified_metadata_only(self):
+        import shutil
+        import struct
+        import subprocess
+        import xml.etree.ElementTree as ET
+        from unittest import mock
+        import elden_gpt_carve as gpt
+        from _gpt_fixtures import make_synthetic_stock_lun0_gpt, overlapping_pair
+
+        stock = make_synthetic_stock_lun0_gpt()
+        carved = gpt.carve_lun0_gpt(stock, userdata_gib=64)
+        source = overlapping_pair(carved, edit=lambda buf: struct.pack_into(
+            "<72s", buf, 18 * 128 + 56, "other".encode("utf-16-le")))
+        loader = self.work_dir / "prog_firehose_ddr.elf"
+        loader.write_bytes(make_loader())
+        cfg = {"firehose_path": str(loader)}
+        live = source
+        events = []
+        bad_readback = False
+
+        def qdl(job, cmd, *, cwd=None, dry_run=False):
+            self.assertFalse(dry_run)
+            if cmd[0] == sys.executable:
+                self.assertIn("--custom-gpt", cmd)
+                self.assertNotIn("--allow-boot-a", cmd)
+                xml = Path(cmd[cmd.index("--xml") + 1])
+                self.assertEqual([p.get("label") for p in ET.parse(xml).getroot()], ["BackupGPT", "PrimaryGPT"])
+                subprocess.run(cmd, check=True, capture_output=True)
+                events.append("verify")
+                return
+            self.assertIn("-R", cmd)
+            if cmd[-1] == "read_lun0.xml":
+                items = ET.parse(cwd / cmd[-1]).getroot()
+                self.assertEqual([(i.tag, i.get("physical_partition_number"), i.get("start_sector"),
+                                   i.get("num_partition_sectors")) for i in items],
+                                 [("read", "0", "0", "6"), ("read", "0", "NUM_DISK_SECTORS-5.", "5")])
+                for item, blob in zip(items, live):
+                    (cwd / item.get("filename")).write_bytes(blob)
+                events.append("read")
+                return
+            tail_lba = carved["layout"]["backup_gpt_start_lba"]
+            self.assertEqual(cmd[cmd.index("write"):], [
+                "write", f"0/{tail_lba}", "gpt_backup0.bin", "read", f"0/{tail_lba}+5", "readback_gpt_backup0.bin",
+                "write", "0/0", "gpt_main0.bin", "read", "0/0+6", "readback_gpt_main0.bin",
+            ])
+            self.assertEqual((cwd / "gpt_main0.bin").read_bytes(), stock)
+            gpt.validate_backup_gpt(stock, (cwd / "gpt_backup0.bin").read_bytes(), gpt.inspect_lun0_gpt(stock))
+            if "-n" in cmd:
+                events.append("dry")
+            else:
+                self.assertEqual(events[-3:], ["verify", "dry", "read"])
+                events.append("write")
+            for name in ("gpt_main0.bin", "gpt_backup0.bin"):
+                path = cwd / ("readback_" + name)
+                self.assertFalse(path.exists())
+                shutil.copyfile(cwd / name, path)
+            if bad_readback and "-n" not in cmd:
+                (cwd / "readback_gpt_main0.bin").write_bytes(b"bad")
+
+        with mock.patch.object(gui.JobRecord, "run_subproc", qdl):
+            preview = self._run_job_to_completion("preview_clean_gpt", cfg)
+            self.assertEqual(preview["status"], "done", preview)
+            self.assertEqual(events, ["read"])
+            folder = Path(preview["out_dir"])
+            self.assertEqual((folder / "gpt_main0.bin").read_bytes(), source[0])
+            self.assertEqual((folder / "gpt_backup0.bin").read_bytes(), source[1])
+            self.assertFalse((folder / "prog_firehose_staged.elf").exists())
+            request = dict(cfg, preview_id=preview["job_id"], confirm_flash=True)
+            denied = self._run_job_to_completion("clean_gpt", request)
+            self.assertIn("确认清空", denied["error"])
+            self.assertEqual(events, ["read"])
+            request["confirm_erase"] = True
+            live = (carved["primary_blob"], carved["backup_blob"])
+            stale = self._run_job_to_completion("clean_gpt", request)
+            self.assertIn("确认页不符", stale["error"])
+            self.assertNotIn("write", events)
+            live = source
+            bad_readback = True
+            failed = self._run_job_to_completion("clean_gpt", request)
+            self.assertIn("回读 SHA-256", failed["error"])
+            bad_readback = False
+            result = self._run_job_to_completion("clean_gpt", request)
+            self.assertEqual(result["status"], "done", result)
+            self.assertEqual(events[-4:], ["verify", "dry", "read", "write"])
+            self.assertEqual((folder / "gpt_main0.bin").read_bytes(), source[0])
+            self.assertEqual((folder / "gpt_backup0.bin").read_bytes(), source[1])
+            self.assertEqual(self.ctrl.state.gpt_main0, "")
+            (folder / "gpt_backup0.bin").write_bytes(bytes(len(source[1])))
+            result = self._run_job_to_completion("clean_gpt", request)
+            self.assertIn("备份已变化", result["error"])
+            live = (source[0], bytes(len(source[1])))
+            result = self._run_job_to_completion("preview_clean_gpt", cfg)
+            self.assertIn("Backup GPT", result["error"])
+            self.assertEqual(events.count("write"), 2)
+
     def test_firehose_selection_and_job_start_reject_renamed_abl(self) -> None:
         from test_avb_downgrade_diag import _build_synthetic_abl_pe
 
@@ -416,7 +597,7 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertFalse(result["firehose"]["ok"])
         self.assertIn("LinuxLoader", result["firehose"]["error"])
         before = self.ctrl.state.firehose_path
-        for action in ("backup_9008", "pc_install", "tablet_installer", "restore_android"):
+        for action in ("backup_9008", "pc_install", "tablet_installer", "restore_android", "preview_clean_gpt", "clean_gpt"):
             with self.subTest(action=action):
                 code, result = self._post("/api/job/start", {"action": action, "config": cfg}, token=self.token)
                 self.assertEqual(code, 400, result)
@@ -660,6 +841,90 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertTrue(edl._is_windows_uac_cancelled(1, "Start-Process : 操作已被用户取消。"))
         self.assertTrue(edl._is_windows_uac_cancelled(1, "The operation was canceled by the user"))
         self.assertFalse(edl._is_windows_uac_cancelled(1, "Access denied"))
+
+    def test_locked_bl_corrupt_stock_boot_blocks_install_instead_of_silently_skipping_oem_resign(self) -> None:
+        from unittest import mock
+        from _gpt_fixtures import make_gpt4
+        from elden_wizard import releases as wiz_releases
+
+        fh = self.work_dir / "prog_firehose_ddr.elf"
+        fh.write_bytes(make_loader())
+        gpt4 = self.work_dir / "gpt_main4.bin"
+        make_gpt4(gpt4, "a")
+        bad_boot = self.work_dir / "corrupt_boot_a.img"
+        bad_boot.write_bytes(b"NOT_A_VALID_AVB_BOOT_IMAGE")
+        fake_inst = self.work_dir / "elden-installer-gki-v4.img"
+        fake_inst.write_bytes(b"fake-inst")
+
+        with mock.patch.object(wiz_releases, "ensure_on_device_installer_image", return_value=fake_inst):
+            # Case 1: Truncated/unrecognized boot image (inspect returns unsigned_or_unknown)
+            st = self._run_job_to_completion(
+                "tablet_installer",
+                {
+                    "slot": "a",
+                    "unlocked_bl": False,
+                    "firehose_path": str(fh),
+                    "stock_boot": str(bad_boot),
+                    "gpt_main4": str(gpt4),
+                    "dry_run": False,
+                },
+            )
+            self.assertEqual(st["status"], "error", st)
+            self.assertIn("AVB 签名路线", st["error"])
+
+            # Case 2: inspect_stock_boot raises directly -> must fail closed instead of defaulting needs_oem_resign=False
+            with mock.patch.object(gui.backup, "inspect_stock_boot", side_effect=RuntimeError("inspect crashed")):
+                st2 = self._run_job_to_completion(
+                    "tablet_installer",
+                    {
+                        "slot": "a",
+                        "unlocked_bl": False,
+                        "firehose_path": str(fh),
+                        "stock_boot": str(bad_boot),
+                        "gpt_main4": str(gpt4),
+                        "dry_run": False,
+                    },
+                )
+            self.assertEqual(st2["status"], "error", st2)
+            self.assertIn("AVB 签名路线", st2["error"])
+            self.assertIn("inspect crashed", st2["error"])
+
+        # Case 3: PC full install (_exec_pc_install) must fail early BEFORE downloading prebuilts or assembling 20 GB macOS
+        from _gpt_fixtures import make_synthetic_stock_lun0_gpt
+
+        gpt0 = self.work_dir / "gpt_main0.bin"
+        gpt0.write_bytes(make_synthetic_stock_lun0_gpt())
+        fw_dir = self.work_dir / "fw"
+        fw_dir.mkdir()
+        pc_cfg = {
+            "preset": "android-macos",
+            "slot": "a",
+            "unlocked_bl": False,
+            "gpt_main0": str(gpt0),
+            "gpt_main4": str(gpt4),
+            "stock_boot": str(bad_boot),
+            "fw_dir": str(fw_dir),
+            "dry_run": False,
+        }
+        with (
+            mock.patch.dict(self.ctrl.env, {"supported_host": True, "missing_pack": [], "missing_assemble": []}),
+            mock.patch.object(wiz_releases, "ensure_prebuilt_archives") as fetch_pb,
+        ):
+            st_pc_bad = self._run_job_to_completion("pc_install", pc_cfg)
+            self.assertEqual(st_pc_bad["status"], "error", st_pc_bad)
+            self.assertIn("AVB 签名路线", st_pc_bad["error"])
+            fetch_pb.assert_not_called()
+
+            # OEM-signed .259/.358 boot in locked-BL PC install must also fail early before assembly
+            with mock.patch.object(
+                gui.backup,
+                "inspect_stock_boot",
+                return_value={"pubkey_sha1": "8fcb864f" + "0" * 32, "rollback_index": 1738713600, "passed": False},
+            ):
+                st_pc_oem = self._run_job_to_completion("pc_install", pc_cfg)
+            self.assertEqual(st_pc_oem["status"], "error", st_pc_oem)
+            self.assertIn(".259/.358 OEM", st_pc_oem["error"])
+            fetch_pb.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -29,6 +29,44 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _program(root: ET.Element, label: str, file: Path, lun: int, start: int, count: int) -> None:
+    if file.stat().st_size != count * gpt.SECTOR_SIZE:
+        raise ValueError(f"Incorrect size for {file.name}")
+    ET.SubElement(root, "program", label=label, filename=file.name, file_sector_offset="0",
+                  SECTOR_SIZE_IN_BYTES=str(gpt.SECTOR_SIZE), physical_partition_number=str(lun),
+                  start_sector=str(start), num_partition_sectors=str(count))
+
+
+def _stage_gpt(root: ET.Element, stage: Path, raw: bytes, tail: bytes | None) -> None:
+    info = gpt.inspect_lun0_gpt(raw)
+    start = info["last_usable_lba"] + 1
+    layout = {
+        "sector_size": gpt.SECTOR_SIZE,
+        "backup_header_lba": info["backup_lba"],
+        "last_usable_lba": info["last_usable_lba"],
+        "backup_gpt_start_lba": start,
+        "backup_gpt_num_sectors": 5,
+    }
+    (stage / "layout_summary.json").write_text(json.dumps(layout, indent=2) + "\n", encoding="utf-8")
+    if tail is not None:
+        gpt.validate_backup_gpt(raw, tail, info)
+        backup = stage / "gpt_backup0.bin"
+        backup.write_bytes(tail)
+        _program(root, "BackupGPT", backup, 0, start, 5)
+    primary = stage / "gpt_main0.bin"
+    primary.write_bytes(raw[:gpt.PRIMARY_GPT_BYTES])
+    _program(root, "PrimaryGPT", primary, 0, 0, 6)
+
+
+def stage_clean_gpt(stage: Path, primary: bytes, backup: bytes) -> Path:
+    root = ET.Element("data")
+    _stage_gpt(root, stage, *gpt.clean_stock_gpt_pair(primary, backup))
+    xml = stage / "clean_gpt.xml"
+    ET.indent(root)
+    ET.ElementTree(root).write(xml, encoding="utf-8", xml_declaration=True)
+    return xml
+
+
 def stage_plan(stage: Path, slot: str, stock_boot: Path, gpt4: Path | None,
                primary: Path | None, backup: Path | None, boot_start: int | None = None) -> Path:
     if boot_start is None or gpt4 is not None:
@@ -38,37 +76,13 @@ def stage_plan(stage: Path, slot: str, stock_boot: Path, gpt4: Path | None,
         boot_start = target["start_sector"]
     root = ET.Element("data")
 
-    def program(label: str, filename: str, lun: int, start: int, count: int) -> None:
-        if (stage / filename).stat().st_size != count * gpt.SECTOR_SIZE:
-            raise ValueError(f"Incorrect size for {filename}")
-        ET.SubElement(root, "program", label=label, filename=filename, file_sector_offset="0",
-                      SECTOR_SIZE_IN_BYTES=str(gpt.SECTOR_SIZE), physical_partition_number=str(lun),
-                      start_sector=str(start), num_partition_sectors=str(count))
-
     boot_name = f"boot_{slot}.img"
     shutil.copyfile(stock_boot, stage / boot_name)
-    program(f"boot_{slot}", boot_name, 4, boot_start, 24576)
+    _program(root, f"boot_{slot}", stage / boot_name, 4, boot_start, 24576)
     if backup is not None and primary is None:
         raise ValueError("--gpt-backup requires --restore-gpt")
     if primary is not None:
-        raw = primary.read_bytes()
-        info = gpt.inspect_lun0_gpt(raw)
-        start = info["last_usable_lba"] + 1
-        layout = {
-            "sector_size": gpt.SECTOR_SIZE,
-            "backup_header_lba": info["backup_lba"],
-            "last_usable_lba": info["last_usable_lba"],
-            "backup_gpt_start_lba": start,
-            "backup_gpt_num_sectors": 5,
-        }
-        (stage / "layout_summary.json").write_text(json.dumps(layout, indent=2) + "\n", encoding="utf-8")
-        (stage / "gpt_main0.bin").write_bytes(raw[:gpt.PRIMARY_GPT_BYTES])
-        program("PrimaryGPT", "gpt_main0.bin", 0, 0, 6)
-        if backup is not None:
-            tail = backup.read_bytes()
-            gpt.validate_backup_gpt(raw, tail, info)
-            (stage / "gpt_backup0.bin").write_bytes(tail)
-            program("BackupGPT", "gpt_backup0.bin", 0, start, 5)
+        _stage_gpt(root, stage, primary.read_bytes(), backup.read_bytes() if backup else None)
     xml = stage / f"restore_boot_{slot}.xml"
     ET.indent(root)
     ET.ElementTree(root).write(xml, encoding="utf-8", xml_declaration=True)
@@ -76,11 +90,17 @@ def stage_plan(stage: Path, slot: str, stock_boot: Path, gpt4: Path | None,
 
 
 def execute_plan(xml: Path, *, config: Path, qdl: str, firehose: Path | None,
-                 serial: str, flash: bool, run, gpt4: Path | None = None) -> None:
+                 serial: str, flash: bool, run, gpt4: Path | None = None,
+                 clean_source: tuple[bytes, bytes] | None = None) -> None:
     stage = xml.parent
     targets = ET.parse(xml).findall("program")
     verify = [sys.executable, str(SCRIPTS / "verify_release.py"), "--config", str(config),
-              "--xml", str(xml), "--allow-boot-a"]
+              "--xml", str(xml)]
+    if clean_source is not None:
+        if [item.get("label") for item in targets] != ["BackupGPT", "PrimaryGPT"]:
+            raise ValueError("清理任务只能写入本机 LUN0 尾表和主表。")
+    else:
+        verify.append("--allow-boot-a")
     if gpt4:
         verify.extend(["--gpt4", str(gpt4)])
     if len(targets) > 1:
@@ -93,6 +113,8 @@ def execute_plan(xml: Path, *, config: Path, qdl: str, firehose: Path | None,
 
     loader = stage_firehose_for_qdl(firehose, stage, dry_run=False)
     args = ["-s", "ufs"]
+    if clean_source is not None:
+        args.append("-R")
     if serial:
         args.extend(["-S", serial])
     args.append(loader)
@@ -107,6 +129,12 @@ def execute_plan(xml: Path, *, config: Path, qdl: str, firehose: Path | None,
     run([qdl, "-n", *args], cwd=stage)
     if not flash:
         return
+    if clean_source is not None:
+        from elden_wizard.backup import read_lun0_pair
+        with tempfile.TemporaryDirectory(dir=stage) as tmp:
+            live = read_lun0_pair(Path(tmp), stage / loader, qdl, run)
+        if live != clean_source:
+            raise ValueError("本机分区表与确认页不符，请返回重新读取。")
     # qdl -n can create dummy readbacks. Only files produced by this write count.
     for path in readbacks:
         path.unlink(missing_ok=True)

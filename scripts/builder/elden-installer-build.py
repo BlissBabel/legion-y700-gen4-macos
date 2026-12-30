@@ -42,7 +42,7 @@ BOOT_PARTITION_BYTES = 100_663_296  # 96 MiB (24,576 x 4096 B)
 MAX_PAYLOAD_BYTES = BOOT_PARTITION_BYTES - 65_536
 
 DEFAULT_RELEASE_URL = (
-    "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v1.0.3-elden"
+    "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v1.0.4-elden"
 )
 
 # Strictly banned patterns inside the zero-proprietary-firmware initramfs staging tree
@@ -1135,7 +1135,7 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
     qrun([str(root / "bin/busybox"), "sh", "-n", str(root / "init")])
     qrun([str(root / "usr/bin/python3.12"), "-c", PYTHON_SMOKE], "PYTHON_SMOKE_OK")
 
-    # Render real 3040x1904 headless FreeType 2 screenshots of all 6 key screens via qemu-aarch64-static!
+    # Render the actual FreeType 2 UI under qemu-aarch64-static.
     shots_dir = work / "dist/ui-shots"
     shots_dir.mkdir(parents=True, exist_ok=True)
     status_online = {"wifi_ssid": "LabWiFi-5G", "wifi_ip": "10.0.0.42", "battery": 86, "charging": True}
@@ -1160,7 +1160,7 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
                         "fw_count": 14,
                     },
                     "installed": None,
-                    "modes": ["install"],
+                    "modes": ["install", "deep-clean-install"],
                 }
             ),
             json.dumps({"shot": str(shots_dir / "01_welcome_fresh.ppm")}),
@@ -1182,7 +1182,7 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
                         "fw_count": 14,
                     },
                     "installed": {"version": "existing", "layout": "android-macos"},
-                    "modes": ["update", "reinstall-macos", "install"],
+                    "modes": ["update", "reinstall-macos", "install", "deep-clean-install"],
                 }
             ),
             json.dumps({"shot": str(shots_dir / "02_welcome_installed.ppm")}),
@@ -1231,6 +1231,12 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
                 }
             ),
             json.dumps({"shot": str(shots_dir / "06_confirm.ppm")}),
+            json.dumps({
+                "screen": "confirm", "status": status_online, "mode": "deep-clean-install",
+                "erase": ["deep_clean_reset", "macos_boot"], "keep": ["android_system"],
+                "sizes": [["android", 128], ["linux", 96], ["macos", 224]], "minutes": 16,
+            }),
+            json.dumps({"shot": str(shots_dir / "07_deep_clean.ppm")}),
         ]
     ) + "\n"
     qrun(
@@ -1251,6 +1257,7 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
         "04_wifi.ppm",
         "05_account.ppm",
         "06_confirm.ppm",
+        "07_deep_clean.ppm",
     )
     for ppm in expected_ppms:
         p_ppm = shots_dir / ppm
@@ -1258,7 +1265,7 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
             raise RuntimeError(f"Headless 3040x1904 UI screenshot failed: {p_ppm}")
     print(
         "PASS ✅ QEMU aarch64 smoke gate: busybox, sgdisk, mkfs.fat, mke2fs, wpa_supplicant, mkapfs, apfsck, "
-        "macho-inventory, 3040x1904 FreeType 2 LVGL UI (6 screens rendered), /init, Python3.12 + AESGCM + liblzfse",
+        "macho-inventory, 3040x1904 FreeType 2 LVGL UI (7 screens rendered), /init, Python3.12 + AESGCM + liblzfse",
         flush=True,
     )
 
@@ -1365,7 +1372,7 @@ def main() -> int:
     ap.add_argument("--work", type=Path, required=True, help="Working directory (with inputs/, apfsprogs/, out-modules/, Image, dtb, prebuilt.sha256)")
     ap.add_argument("--up-repo", type=Path, required=True, help="Upstream onepluspad-2pro-macos repo path")
     ap.add_argument("--elden-repo", type=Path, default=REPO_ROOT, help="legion-y700-gen4-macos repo path")
-    ap.add_argument("--version", default="v1.0.3-elden")
+    ap.add_argument("--version", default="v1.0.4-elden")
     ap.add_argument("--release-url", default=DEFAULT_RELEASE_URL)
     ap.add_argument("--session-seconds", type=int, default=1800)
     ap.add_argument("--aosp-testkey", type=Path, default=None, help="Optional public AOSP testkey_rsa4096.pem (verified against SHA-1 2597c218...) for standalone locked-BL boot_a signing")

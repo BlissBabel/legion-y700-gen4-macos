@@ -32,8 +32,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from elden_wizard import toolkit, updates
 from elden_wizard.backup import (
-    check_install_backups, classify_boot_avb_route, classify_boot_image_content, inactive_slot_is_blank,
-    inspect_gpt_sku, inspect_stock_boot, read_9008_backup, sku_gb_from_gpt_info,
+    check_install_backups, classify_boot_avb_route, classify_boot_image_content, format_unsigned_boot_error,
+    inactive_slot_is_blank, inspect_gpt_sku, inspect_stock_boot, read_9008_backup, sku_gb_from_gpt_info,
 )
 from elden_wizard.commands import (
     build_assemble_cmd, build_installer_prep_cmd, build_multiboot_stage_cmd, build_restore_cmd,
@@ -295,6 +295,9 @@ def flow_first_install(state: WizardState, env_info: dict[str, Any], *, dry_run:
             unlocked_bl = True
         else:
             unlocked_bl = not ask_yes_no("是否保持原厂绿锁（免解 Bootloader，推荐选 Y）？", default=True)
+            if not unlocked_bl and route.get("route") == "unsigned_or_unknown":
+                print(c_red("\nERROR: " + format_unsigned_boot_error(avb_rep, slot=slot)))
+                return 1
     state.unlocked_bl = unlocked_bl
 
     # Step 4: Firmware & sensors pack
@@ -500,7 +503,8 @@ def flow_first_install(state: WizardState, env_info: dict[str, Any], *, dry_run:
                     fw_dir=fw_dir,
                     downloads_dir=Path(state.work_dir) / "downloads",
                     config_path=DEFAULT_CONFIG,
-                    mirror_rewrite=lambda u: rewrite_github_url(u, state.mirror_mode, state.custom_mirror_prefix),
+                    wizard_state=state,
+                    allow_public_fallback=state.mirror_mode != "offline",
                 )
             flash_xmls.append("flash_linux_rootfs.xml")
         run_cmd(
@@ -604,6 +608,9 @@ def flow_tablet_installer(state: WizardState, env_info: dict[str, Any], *, dry_r
             unlocked_bl = True
         else:
             unlocked_bl = not ask_yes_no("是否保持原厂绿锁（免解 BL，推荐选 Y）？", default=True)
+            if not unlocked_bl and route.get("route") == "unsigned_or_unknown":
+                print(c_red("\nERROR: " + format_unsigned_boot_error(avb_rep, slot=slot)))
+                return 1
     state.unlocked_bl = unlocked_bl
     use_9008 = firehose is not None and bool(env_info["tools"].get("qdl"))
     gpt_main4 = Path(state.gpt_main4) if state.gpt_main4 else None
@@ -960,9 +967,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "action",
         nargs="?",
-        choices=("menu", "install", "tablet-installer", "update", "toolkit", "restore", "doctor", "mirror"),
+        choices=("menu", "install", "tablet-installer", "update", "toolkit", "restore", "doctor", "mirror", "monitor", "mcp"),
         default="menu",
-        help="可选直接进入指定流程（默认 menu 打开交互菜单）",
+        help="默认 menu 打开交互菜单，monitor 输出只读 JSON，mcp 启动只读 stdio 服务",
     )
     ap.add_argument("--work-dir", type=Path, default=Path(os.environ.get("ELDEN_WIZARD_WORK", str(DEFAULT_WORK_ROOT))), help="向导工作与缓存目录")
     ap.add_argument("--dry-run", action="store_true", help="仅预演命令，不下载、不写盘、不刷机")
@@ -971,7 +978,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mirror", choices=tuple(MIRROR_PRESETS), default=None, help="直接切换并保存镜像源模式")
     ap.add_argument("--custom-mirror", default=None, help="自定义 GitHub 加速前缀（配合 --mirror custom）")
     ap.add_argument("--proxy", default=None, help="本地 HTTP/SOCKS5 代理地址（配合 --mirror proxy）")
+    ap.add_argument("--watch", action="store_true", help="配合 monitor 持续输出 JSON Lines")
     args = ap.parse_args(argv)
+    if args.watch and args.action != "monitor":
+        ap.error("--watch 仅适用于 monitor")
+    if args.action in ("monitor", "mcp"):
+        from elden_wizard import monitor
+
+        work = args.work_dir.expanduser().resolve()
+        if args.action == "mcp":
+            return monitor.serve(work)
+        return monitor.run(work, watch=args.watch)
 
     env_info = detect_host_environment()
     if args.check_env:

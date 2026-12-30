@@ -18,7 +18,7 @@ from .console import c_yellow
 from .state import WizardState
 
 GITHUB_REPO = "chenyuhao0628/legion-y700-gen4-macos"
-DEFAULT_RELEASE_TAG = "v1.0.3-elden"
+DEFAULT_RELEASE_TAG = "v1.0.4-elden"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
 
@@ -165,7 +165,8 @@ def candidate_mirror_modes(state: WizardState) -> list[str]:
     return out
 
 
-def _download_with_progress(url: str, dst: Path, *, state: WizardState | None = None) -> Path:
+def _download_with_progress(url: str, dst: Path, *, state: WizardState | None = None,
+                            progress_cb: Callable[[int, int], None] | None = None) -> Path:
     opener = _build_url_opener(state)
     req = urllib.request.Request(url, headers={"User-Agent": "elden-wizard/1.0"})
     with opener.open(req, timeout=30) as resp, dst.open("wb") as out:
@@ -174,7 +175,9 @@ def _download_with_progress(url: str, dst: Path, *, state: WizardState | None = 
         while chunk := resp.read(256 * 1024):
             out.write(chunk)
             done += len(chunk)
-            if total > 0 and sys.stdout.isatty():
+            if progress_cb:
+                progress_cb(done, total)
+            elif total > 0 and sys.stdout.isatty():
                 pct = min(100, int(done * 100 / total))
                 print(f"\r  下载 {dst.name}: {pct:3d}% ({done / (1 << 20):.1f}/{total / (1 << 20):.1f} MiB)", end="", flush=True)
         if total and done != total:
@@ -190,7 +193,8 @@ def _download_github_with_fallback(
     *,
     state: WizardState,
     expected_sha256: str | None = None,
-    validator: Callable[[Path], bool] | None = None,
+    validator: Callable[[Path], object] | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
 ) -> Path:
     """Download a GitHub asset with automatic mirror failover and optional integrity check.
 
@@ -198,6 +202,8 @@ def _download_github_with_fallback(
     SHA-256 mismatch, falls back across `MIRROR_FALLBACK_ORDER` (unless explicit proxy/custom/offline)
     and persists the working mirror so subsequent files reuse it immediately.
     """
+    if state.mirror_mode == "offline":
+        raise RuntimeError("离线模式下无法下载，请检查本地文件。")
     modes = candidate_mirror_modes(state)
     dst.parent.mkdir(parents=True, exist_ok=True)
     last_err: Exception | None = None
@@ -207,7 +213,7 @@ def _download_github_with_fallback(
         try:
             with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".download-") as tmp:
                 staged = Path(tmp) / dst.name
-                _download_with_progress(url, staged, state=eff_state)
+                _download_with_progress(url, staged, state=eff_state, progress_cb=progress_cb)
                 if expected_sha256 is not None and _sha256_file(staged) != expected_sha256:
                     raise RuntimeError(f"下载文件 {dst.name} SHA-256 校验失败，请切换镜像源后重试。")
                 if validator is not None and not validator(staged):

@@ -1324,6 +1324,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
                   <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
                 </div>
               </button>
+              <button type="button" class="btn" data-mode="clean_gpt">清理脏分区表（恢复原厂 16 分区布局）</button>
             </div>
 
             <div id="win-note" class="callout hidden" style="margin-top: 12px; font-size: 12px; color: var(--text-2);">
@@ -1393,7 +1394,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
                 </div>
               </div>
 
-              <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; padding-top:10px; border-top:1px solid var(--divider); margin-top:10px;">
+              <div id="backup-row" style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; padding-top:10px; border-top:1px solid var(--divider); margin-top:10px;">
                 <div>
                   <strong style="font-size:12.5px;">还没有原厂备份？直接点右侧一键只读备份</strong>
                   <div class="hint">纯只读、零风险，备份完成后平板保持在 9008 不重启，路径自动回填。</div>
@@ -1737,6 +1738,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
   <dialog id="dlg-confirm" aria-labelledby="dlg-confirm-title">
     <h3 id="dlg-confirm-title">开始写入平板前，请确认 3 项安全条件</h3>
     <p id="android-resize-note" class="hidden">安卓分区缩小后，首次进入安卓前需在 Recovery 执行 Format data，清空安卓个人数据。请先备份照片和文件。</p>
+    <p id="clean-gpt-note" class="callout danger hidden"></p>
     <label class="check-label">
       <input type="checkbox" class="confirm-chk">
       <span><span>平板电量 ≥ 50%，数据线直连电脑原生 USB 口（勿经过扩展坞）</span></span>
@@ -1747,7 +1749,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     </label>
     <label class="check-label">
       <input type="checkbox" class="confirm-chk">
-      <span><span>我已核对上方摘要，确认开始本次操作</span></span>
+      <span id="confirm-scope">我已核对上方摘要，确认开始本次操作</span>
     </label>
     <div class="dialog-actions">
       <button type="button" class="btn" id="btn-dlg-cancel" autofocus>先取消</button>
@@ -1759,7 +1761,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
   <dialog id="dlg-mirror" aria-labelledby="dlg-mirror-title">
     <h3 id="dlg-mirror-title">网络下载加速与镜像设置</h3>
     <p style="margin:0 0 12px; font-size:12.5px; color:var(--text-2);">
-      所有加速源都会强制核对 SHA-256 校验值与公开密钥指纹，镜像源无法篡改文件。
+      安装器和预编译包会优先使用所选线路，下载或校验失败时自动换源。自定义、代理和离线模式按你的选择执行。
     </p>
     <div class="field">
       <label for="sel-mirror-mode">选择下载线路</label>
@@ -1836,6 +1838,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         {{ id: 'prep', title: '缓存与地址', sub: '固件与推送通道' }},
         {{ id: 'run',  title: '1 分钟升级', sub: '无损推送与回滚' }},
       ],
+      clean_gpt: [
+        {{ id: 'home', title: '选择操作', sub: '清理脏分区表' }},
+        {{ id: 'prep', title: '连接平板', sub: '只读备份主表和尾表' }},
+        {{ id: 'run', title: '确认清理', sub: '重建分区表并回读' }},
+      ],
       restore_android: [
         {{ id: 'home', title: '选择操作', sub: '点卡片直接开始' }},
         {{ id: 'prep', title: '原厂备份', sub: '引导与分区表' }},
@@ -1845,6 +1852,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
 
     const app = {{
       mode: 'tablet_installer',
+      cleanPreview: null,
       stepIdx: 0,
       preset: 'android-macos',
       skuGb: 512,
@@ -1968,7 +1976,13 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         $('bottom-hint').textContent = '';
       }}
 
-      if (pageId === 'prep') {{ refreshPrepVisibility(); updateCoachBanners(); }}
+      if (pageId === 'prep') {{
+        app.cleanPreview = null;
+        $('backup-inline-box').classList.add('hidden');
+        if (app.mode === 'clean_gpt') $('btn-next').textContent = '只读备份并查看清理范围 →';
+        refreshPrepVisibility();
+        updateCoachBanners();
+      }}
       if (pageId === 'layout') {{ refreshPresetSliders(); updateCoachBanners(); }}
       if (pageId === 'run') {{
         $('job-panel').classList.add('hidden');
@@ -1981,8 +1995,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     function refreshPrepVisibility() {{
       const isUpd = app.mode === 'update_macos';
       const isRes = app.mode === 'restore_android';
+      const isClean = app.mode === 'clean_gpt';
       $('sec-firehose').classList.toggle('hidden', isUpd);
-      $('sec-backups').classList.toggle('hidden', isUpd);
+      $('sec-backups').classList.toggle('hidden', isUpd || isClean);
+      $('backup-row').classList.toggle('hidden', isClean);
       $('sec-update-inputs').classList.toggle('hidden', !isUpd);
       const showTables = !isUpd && (!isRes || $('chk-restore-gpt').checked);
       $('fld-gpt0').classList.toggle('hidden', !showTables);
@@ -1995,6 +2011,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         pc_install: ['连接平板，准备好原厂引导与分区表', '选好原厂备份后会自动识别 256G / 512G / 1TB 容量和绿锁状态。'],
         update_macos: ['确认上次缓存与推送方式', '1 分钟增量重拼新版 BOOT.BIN，保留全部文件，异常自动回滚。'],
         restore_android: ['选好原厂备份，准备还原安卓', '写回原厂引导与分区表后会自动逐字节回读校验，确保完好无损。'],
+        clean_gpt: ['清理脏分区表', '先读取本机主表和尾表，检查原厂保护区。下一步确认清空数据后才会写入。'],
       }};
       $('prep-title').textContent = heads[app.mode][0];
       $('prep-desc').textContent = heads[app.mode][1];
@@ -2134,10 +2151,15 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           actBtn.disabled = app.winDrvBusy;
           actBtn.classList.remove('hidden');
           nextBlockReason = isMissing ? '请先一键安装 9008 WinUSB 驱动' : '请先一键切换 WinUSB 驱动';
-        }} else if (!fhVal && (!unlocked || app.mode === 'restore_android')) {{
+        }} else if (!fhVal && (!unlocked || app.mode === 'restore_android' || app.mode === 'clean_gpt')) {{
           txt.textContent = '当前只需做这一步：选取 prog_firehose_ddr.elf 高通引导文件（或点下方从线刷包目录导入）。';
           dot.textContent = '1';
           nextBlockReason = '请先选取高通引导文件';
+        }} else if (app.mode === 'clean_gpt') {{
+          stepReady = canBackup;
+          nextBlockReason = '等待平板进入 9008 模式…';
+          txt.textContent = canBackup ? '已连接。点击下方按钮读取本机分区表。' : nextBlockReason;
+          dot.textContent = canBackup ? '✓' : '2';
         }} else if (unlockedFastbootOnly) {{
           stepReady = true;
           txt.textContent = '✓ 已勾选「已解锁 BL」且未选 9008 引导：下一步将制备安装器镜像（需自行 Fastboot 启动）；如需一键 6 秒直刷，请先在上方选好 prog_firehose_ddr.elf 并连接 9008。';
@@ -2214,7 +2236,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       const unlocked = $('chk-unlocked-bl').checked;
       const fhVal = $('inp-firehose').value.trim();
       const unlockedFastbootOnly = app.mode === 'tablet_installer' && unlocked && !fhVal;
-      const need9008 = (app.mode === 'tablet_installer' && !unlockedFastbootOnly) || app.mode === 'restore_android';
+      const need9008 = (app.mode === 'tablet_installer' && !unlockedFastbootOnly)
+        || app.mode === 'restore_android' || app.mode === 'clean_gpt';
       const radar = $('edl-radar-run');
       const rTxt = $('edl-radar-run-text');
       const btn = $('btn-next');
@@ -2246,6 +2269,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         pc_install: '开始打包并刷入平板',
         update_macos: '开始 1 分钟无损升级',
         restore_android: '开始还原原厂安卓',
+        clean_gpt: '清理脏分区表',
       }};
 
       radar.classList.toggle('hidden', !need9008);
@@ -2370,6 +2394,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     }}
 
     function collectConfig() {{
+      if (app.mode === 'clean_gpt') {{
+        return {{ mode: app.mode, firehose_path: $('inp-firehose').value.trim(), preview_id: app.cleanPreview?.job_id }};
+      }}
       return {{
         mode: app.mode,
         slot: $('sel-slot').value,
@@ -2415,6 +2442,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         pc_install: ['准备就绪 · 电脑端打包并直刷', '将按你设定的空间比例组装全部镜像并通过安全体检。'],
         update_macos: ['准备就绪 · 1 分钟无损升级 macOS', '旧版会自动留存，启动异常自动回滚。'],
         restore_android: ['准备就绪 · 1 分钟还原原厂安卓', '写回后自动逐字节回读核对 SHA-256。'],
+        clean_gpt: ['恢复原厂 16 分区布局', app.cleanPreview?.summary],
       }};
       $('run-title').textContent = titles[cfg.mode][0];
       $('run-desc').textContent = titles[cfg.mode][1];
@@ -2427,10 +2455,14 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           : '<strong>6 秒刷入后会发生什么？</strong><br>平板自动重启约 16 秒后，屏幕直接进入 3K 中文触控界面：自动读取本机固件 → 点选双/三/单系统并调比例 → 连 Wi-Fi 全自动装齐！';
       }}
 
-      const items = [
+      const items = cfg.mode === 'clean_gpt' ? [
+        ['写入范围', '仅主表和尾表，保留当前引导'],
+        ['数据影响', '安卓用户数据可能丢失，macOS、Linux、共享盘及其他额外分区将被移除。'],
+        ['原表诊断备份', app.cleanPreview.out_dir],
+      ] : [
         ['绿锁签名密钥', cfg.unlocked_bl ? (cfg.firehose_path ? '已解锁 Bootloader（9008 6 秒直刷）' : '已解锁 Bootloader（制备镜像，手动 Fastboot）') : '内置公开 AOSP 密钥（免下载）'],
       ];
-      if (cfg.mode !== 'update_macos') {{
+      if (cfg.mode !== 'update_macos' && cfg.mode !== 'clean_gpt') {{
         items.push(['目标槽位', cfg.slot.toUpperCase() + ' 槽']);
         items.push(['原厂引导备份', cfg.stock_boot || (unlockedFastbootOnly ? '（未选，制备镜像可留空）' : '（未选，请返回上一步）')]);
       }}
@@ -2606,7 +2638,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       if (inlineBackup) {{
         $('backup-inline-box').classList.remove('hidden');
         $('backup-inline-msg').classList.add('hidden');
-        $('backup-inline-label').textContent = '正在只读备份原厂分区表与引导…';
+        $('backup-inline-label').textContent = action === 'preview_clean_gpt'
+          ? '正在只读备份本机主表和尾表…' : '正在只读备份原厂分区表与引导…';
         $('backup-inline-prog').value = 8;
         $('backup-inline-pct').textContent = '8%';
         $('btn-backup-run').disabled = true;
@@ -2666,7 +2699,12 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             msg.classList.remove('hidden', 'ok', 'warn', 'danger');
             if (data.status === 'done') {{
               msg.classList.add('ok');
-              msg.textContent = '已备份本机引导和分区表，请核对下方体检结果。';
+              if (app.mode === 'clean_gpt') {{
+                app.cleanPreview = data;
+                goStepIndex(app.stepIdx + 1);
+                return;
+              }}
+              msg.textContent = data.summary || '已备份本机引导和分区表，请核对下方体检结果。';
               await reloadBootstrapQuiet(true);
               await inspectSelectedFiles();
             }} else if (data.status === 'cancelled') {{
@@ -2708,6 +2746,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               app.lastOutDir = data.out_dir;
               $('btn-open-out').classList.remove('hidden');
             }}
+            if (app.mode === 'clean_gpt') {{
+              $('inp-gpt0').value = '';
+              $('inp-gpt0-bak').value = '';
+            }}
             await reloadBootstrapQuiet();
             renderReview();
           }} else if (data.status === 'cancelled') {{
@@ -2726,6 +2768,12 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       app.pendingAction = action;
       const needsFormat = action === 'pc_install' && app.preset !== 'macos-only';
       $('android-resize-note').classList.toggle('hidden', !needsFormat);
+      const clean = action === 'clean_gpt';
+      $('clean-gpt-note').classList.toggle('hidden', !clean);
+      $('clean-gpt-note').textContent = clean
+        ? app.cleanPreview.summary + '安卓用户数据可能丢失，macOS、Linux 和共享分区将被移除。分区表备份只用于诊断。' : '';
+      $('confirm-scope').textContent = clean ? '我已备份个人资料，确认可清空数据并重建分区表' : '我已核对上方摘要，确认开始本次操作';
+      $('btn-dlg-ok').textContent = clean ? '确认清理分区表' : '确认开始';
       document.querySelectorAll('.confirm-chk').forEach((c) => {{ c.checked = false; }});
       $('btn-dlg-ok').disabled = true;
       $('dlg-confirm').showModal();
@@ -2813,8 +2861,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         checkFirehose();
       }}
       if (st.stock_boot && (forceBackupFields || !$('inp-stock-boot').value)) $('inp-stock-boot').value = st.stock_boot;
-      if (st.gpt_main0 && (forceBackupFields || !$('inp-gpt0').value)) $('inp-gpt0').value = st.gpt_main0;
-      if (st.gpt_backup0 && (forceBackupFields || !$('inp-gpt0-bak').value)) $('inp-gpt0-bak').value = st.gpt_backup0;
+      if (forceBackupFields || !$('inp-gpt0').value) $('inp-gpt0').value = st.gpt_main0 || '';
+      if (forceBackupFields || !$('inp-gpt0-bak').value) $('inp-gpt0-bak').value = st.gpt_backup0 || '';
       if (st.gpt_main4 && (forceBackupFields || !$('inp-gpt4').value)) $('inp-gpt4').value = st.gpt_main4;
       if (st.fw_dir) {{
         if (!$('inp-fw-dir').value) $('inp-fw-dir').value = st.fw_dir;
@@ -2863,7 +2911,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     }}
 
     // Direct-click Home Action Cards -> immediately advance to Step 2 with slide animation!
-    document.querySelectorAll('#mode-cards .action-card').forEach((card) => {{
+    document.querySelectorAll('#mode-cards [data-mode]').forEach((card) => {{
       card.addEventListener('click', () => {{
         app.mode = card.dataset.mode;
         goStepIndex(1);
@@ -2883,6 +2931,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         }} else {{
           openConfirmDialog(app.mode);
         }}
+      }} else if (app.mode === 'clean_gpt') {{
+        startJob('preview_clean_gpt', {{ dry_run: false }}, {{ inlineBackup: true }});
       }} else {{
         goStepIndex(app.stepIdx + 1);
       }}
@@ -3132,7 +3182,8 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     $('btn-dlg-cancel').addEventListener('click', () => $('dlg-confirm').close());
     $('btn-dlg-ok').addEventListener('click', () => {{
       $('dlg-confirm').close();
-      startJob(app.pendingAction || app.mode, {{ dry_run: false, confirm_flash: true }});
+      const action = app.pendingAction || app.mode;
+      startJob(action, {{ dry_run: false, confirm_flash: true, confirm_erase: action === 'clean_gpt' }});
     }});
 
     $('btn-cancel-job').addEventListener('click', async () => {{

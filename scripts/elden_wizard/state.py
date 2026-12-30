@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path
+import sys
 import tempfile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -55,10 +56,24 @@ class WizardState:
         if state_file.is_file():
             try:
                 raw = json.loads(state_file.read_text(encoding="utf-8"))
-                valid = {f.name for f in cls.__dataclass_fields__.values()}
-                for k, v in raw.items():
-                    if k in valid:
-                        setattr(st, k, v)
+                if not isinstance(raw, dict):
+                    raise ValueError(f"expected JSON object, got {type(raw).__name__}")
+                defaults = cls(work_dir=str(work_dir))
+                for f in cls.__dataclass_fields__.values():
+                    if f.name not in raw:
+                        continue
+                    v = raw[f.name]
+                    expected = getattr(defaults, f.name)
+                    if isinstance(expected, bool):
+                        if not isinstance(v, bool):
+                            raise TypeError(f"field '{f.name}' must be bool, got {type(v).__name__}")
+                    elif isinstance(expected, str):
+                        if not isinstance(v, str):
+                            raise TypeError(f"field '{f.name}' must be str, got {type(v).__name__}")
+                    elif isinstance(expected, list):
+                        if not isinstance(v, list) or not all(isinstance(item, str) for item in v):
+                            raise TypeError(f"field '{f.name}' must be list[str], got {type(v).__name__}")
+                    setattr(st, f.name, v)
                 st.work_dir = str(work_dir)
                 # Older wizards saved paths under work/ and out/ before the files were moved.
                 if st.disk_img and Path(st.disk_img).parent.name == "volumes":
@@ -68,8 +83,12 @@ class WizardState:
                                       ("desktop_collection", "out/driver-inputs/desktop_collection.bin")):
                         if not Path(getattr(st, attr)).is_file() and (base / rel).is_file():
                             setattr(st, attr, str(base / rel))
-            except Exception:
-                pass
+            except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                print(
+                    f"[WARN] 读取 {state_file} 失败（{exc}），已重置为默认状态（slot=a, unlocked_bl=False），请核对槽位与设置。",
+                    file=sys.stderr,
+                )
+                return cls(work_dir=str(work_dir))
         return st
 
     def record_assembly(self, work: Path, *, dry_run: bool = False) -> None:

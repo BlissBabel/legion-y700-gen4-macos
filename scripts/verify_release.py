@@ -36,8 +36,14 @@ import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
 
+_CALLER_ROOT = Path(__file__).absolute().parent.parent
 _ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CONFIG = _ROOT / "config/elden_config.toml" if (_ROOT / "config/elden_config.toml").is_file() else _ROOT / "elden_config.toml"
+if (_CALLER_ROOT / "config/elden_config.toml").is_file():
+    DEFAULT_CONFIG = _CALLER_ROOT / "config/elden_config.toml"
+elif (_CALLER_ROOT / "elden_config.toml").is_file():
+    DEFAULT_CONFIG = _CALLER_ROOT / "elden_config.toml"
+else:
+    DEFAULT_CONFIG = _ROOT / "config/elden_config.toml" if (_ROOT / "config/elden_config.toml").is_file() else _ROOT / "elden_config.toml"
 DRIVER_RE = re.compile(rb"org\.erhai\.driver\.[A-Za-z0-9_]+")
 
 # User-tunable profile boot-arg keys: matched by key presence + dedicated format/safety range

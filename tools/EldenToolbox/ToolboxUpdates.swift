@@ -166,14 +166,58 @@ struct ComponentPackage: Sendable {
         return Self(catalog: catalog, zipDigest: String(digest))
     }
 
-    static func latest() async throws -> Self {
-        let url = releases.appendingPathComponent("latest/download/SHA256SUMS.txt")
-        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+    private static let mirrors = ["https://gh-proxy.org/", "https://wget.la/", "https://hk.gh-proxy.org/"]
+
+    private static func fetch<T>(_ url: URL, load: (URL) async throws -> T) async throws -> T {
+        let sources = [url] + mirrors.compactMap { URL(string: $0 + url.absoluteString) }
+        var lastError: Error = UpdateError("没有可用的下载源。")
+        for source in sources {
+            try Task.checkCancellation()
+            do {
+                return try await load(source)
+            } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    private static func readMetadata(_ url: URL) async throws -> Data {
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
             throw UpdateError("无法获取组件更新清单。")
         }
-        return try parseRelease(data)
+        return data
+    }
+
+    static func latest(read: (URL) async throws -> Data = readMetadata) async throws -> Self {
+        let direct = releases.appendingPathComponent("latest/download/SHA256SUMS.txt")
+        do {
+            return try parseRelease(try await read(direct))
+        } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+        }
+        // The installer runs with admin rights. Anchor mirrored metadata in GitHub's release digest.
+        struct Release: Decodable {
+            struct Asset: Decodable { let name: String; let digest: String? }
+            let tag_name: String
+            let assets: [Asset]
+        }
+        let api = URL(string: "https://api.github.com/repos/chenyuhao0628/legion-y700-gen4-macos/releases/latest")!
+        let info = try JSONDecoder().decode(Release.self, from: try await read(api))
+        guard let digest = info.assets.first(where: { $0.name == "SHA256SUMS.txt" })?.digest else {
+            throw UpdateError("官方发布记录缺少组件清单摘要。")
+        }
+        let pinned = releases.appendingPathComponent("download/\(info.tag_name)/SHA256SUMS.txt")
+        return try await fetch(pinned) { source in
+            let data = try await read(source)
+            guard "sha256:" + sha256(data) == digest else { throw UpdateError("组件清单与官方摘要不一致。") }
+            let package = try parseRelease(data)
+            guard package.catalog.tag == info.tag_name else { throw UpdateError("组件清单版本不匹配。") }
+            return package
+        }
     }
 
     private static func sha256(_ data: Data) -> String {
@@ -189,11 +233,20 @@ struct ComponentPackage: Sendable {
     private func download(to directory: URL, digest: String) async throws -> URL {
         let name = Self.zipName(catalog.tag)
         let url = Self.releases.appendingPathComponent("download/\(catalog.tag)/\(name)")
-        let (zip, response) = try await URLSession.shared.download(from: url)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw UpdateError("工具箱下载失败，请稍后重试。")
+        let zip = try await Self.fetch(url) { source in
+            let (file, response) = try await URLSession.shared.download(for: URLRequest(url: source, timeoutInterval: 30))
+            do {
+                guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+                    throw UpdateError("工具箱下载失败，请稍后重试。")
+                }
+                try Self.verify(file, digest: digest)
+                return file
+            } catch {
+                try? FileManager.default.removeItem(at: file)
+                throw error
+            }
         }
-        try Self.verify(zip, digest: digest)
+        defer { try? FileManager.default.removeItem(at: zip) }
         return try unpack(zip, into: directory)
     }
 

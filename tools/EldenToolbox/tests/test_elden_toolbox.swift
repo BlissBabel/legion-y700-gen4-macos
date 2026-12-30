@@ -54,7 +54,7 @@ struct TestEldenToolbox {
         precondition(!FileManager.default.fileExists(atPath: plist.path))
     }
 
-    static func testComponentUpdates() throws {
+    static func testComponentUpdates() async throws {
         let revision = String(repeating: "a", count: 64)
         let digest = String(repeating: "b", count: 64)
         let revisions = Dictionary(uniqueKeysWithValues: ToolCode.allCases.map { ($0.rawValue, revision) })
@@ -66,6 +66,28 @@ struct TestEldenToolbox {
         let line = "# elden-components-v1 \(String(decoding: json, as: UTF8.self))\n"
         let package = try ComponentPackage.parseRelease(Data((sums + line).utf8))
         precondition(package.zipDigest == digest)
+        let body = Data((sums + line).utf8)
+        let hash = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+        let releaseJSON = try JSONSerialization.data(withJSONObject: [
+            "tag_name": package.catalog.tag, "assets": [["name": "SHA256SUMS.txt", "digest": "sha256:" + hash]]
+        ])
+        let recovered = try await ComponentPackage.latest { url in
+            switch url.host {
+            case "github.com": throw URLError(.timedOut)
+            case "api.github.com": return releaseJSON
+            case "gh-proxy.org": return Data((sums + line + "# stale\n").utf8)
+            case "wget.la": return body
+            default: fatalError("Unexpected source")
+            }
+        }
+        precondition(recovered.catalog == package.catalog)
+        do {
+            _ = try await ComponentPackage.latest { url in
+                if url.host == "github.com" { throw URLError(.timedOut) }
+                return url.host == "api.github.com" ? releaseJSON : Data((sums + line + "# stale\n").utf8)
+            }
+            fatalError("Accepted unverified mirror metadata")
+        } catch is UpdateError {}
         for invalid in [sums, line, sums + sums + line, sums + line + line, sums + line.replacingOccurrences(of: "ota", with: "x")] {
             precondition((try? ComponentPackage.parseRelease(Data(invalid.utf8))) == nil)
         }
@@ -170,7 +192,7 @@ struct TestEldenToolbox {
         print("PASS: missing OTA, old installs, newer components, partial failure and retry")
     }
 
-    static func main() throws {
+    static func main() async throws {
         let digestInput = Data("elden.0v0.live/hardware/sm8750/v1/".utf8) + Data([0x78,0x56,0x34,0x12])
         let hardware = try EldenHardware.format(Array(SHA256.hash(data: digestInput)))
         precondition(hardware == "sm8750-v1-24952f8f98f4a97b3b5f2a34859aaf4a0308d5b180b57f499181f5c486ca1544")
@@ -183,7 +205,7 @@ struct TestEldenToolbox {
                         intent.replacingOccurrences(of:"TB322FC",with:"other"),intent.replacingOccurrences(of:"{",with:#"{"command":"write","#)] {
             precondition((try? InstallIntent.read(Data(invalid.utf8))) == nil)
         }
-        try testComponentUpdates()
+        try await testComponentUpdates()
         try testAlignment()
         try testAutostart()
         // 1. Parse probe JSON cleanly (including noisy leading stdout lines)

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional existing GitHub Release tag (e.g. v1.0.3-elden) to upload built apps to"
+        description: "Optional existing GitHub Release tag (e.g. v1.0.4-elden) to upload built apps to"
         required: false
         default: ""
   push:
@@ -41,6 +41,9 @@ jobs:
           # 1. Stage standalone wizard scripts + bundled public AOSP testkey
           cp elden.py elden_gui.py "$REPO_DST/"
           cp -R keys config boards scripts templates "$REPO_DST/"
+          mkdir -p "$REPO_DST/.agents/skills" "$REPO_DST/docs"
+          cp -R .agents/skills/elden-installer "$REPO_DST/.agents/skills/"
+          cp docs/AI_AGENT_PLAYBOOK.md docs/THIRD_PARTY_ANDROID_PORTS.md docs/FIRST_INSTALL.md docs/MULTI_OS_GUIDE.zh.md docs/TROUBLESHOOTING.md "$REPO_DST/docs/"
           mkdir -p "$REPO_DST/patches" "$REPO_DST/tools/EldenOta"
           cp -R patches/v1.0.0-elden "$REPO_DST/patches/"
           cp tools/EldenOta/elden-self-update.py "$REPO_DST/tools/EldenOta/"
@@ -179,6 +182,11 @@ jobs:
 
           # 3. Stage standalone wizard scripts + bundled public AOSP testkey
           Copy-Item elden.py, elden_gui.py -Destination $appDir -Force
+          $skillDir = Join-Path $appDir ".agents/skills"
+          $docDir = Join-Path $appDir "docs"
+          New-Item -ItemType Directory -Force -Path $skillDir, $docDir | Out-Null
+          Copy-Item .agents/skills/elden-installer -Destination $skillDir -Recurse -Force
+          Copy-Item docs/AI_AGENT_PLAYBOOK.md, docs/THIRD_PARTY_ANDROID_PORTS.md, docs/FIRST_INSTALL.md, docs/MULTI_OS_GUIDE.zh.md, docs/TROUBLESHOOTING.md -Destination $docDir -Force
           foreach ($d in @('keys', 'config', 'boards', 'scripts', 'templates')) {
             Copy-Item $d -Destination (Join-Path $appDir $d) -Recurse -Force
           }

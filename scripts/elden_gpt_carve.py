@@ -172,6 +172,14 @@ def load_protected_contract(board_toml: Path) -> list[dict]:
 
 def inspect_lun0_gpt(gpt_main_bytes: bytes, board_toml: Path = DEFAULT_BOARD_TOML) -> dict:
     """Validate a LUN0 primary GPT binary and verify sda1..sda15 match board.toml."""
+    info = read_lun0_metadata(gpt_main_bytes, board_toml)
+    validate_lun0_ranges(info)
+    return info
+
+
+def read_lun0_metadata(gpt_main_bytes: bytes, board_toml: Path = DEFAULT_BOARD_TOML, *,
+                       rebuild_userdata: bool = False) -> dict:
+    """Read checked headers, entries and board geometry. Ranges still need validation."""
     if len(gpt_main_bytes) < PRIMARY_GPT_BYTES or len(gpt_main_bytes) % SECTOR_SIZE != 0:
         raise ValueError(
             f"GPT image size {len(gpt_main_bytes)} must be >= {PRIMARY_GPT_BYTES} B (6x4K sectors) "
@@ -237,8 +245,8 @@ def inspect_lun0_gpt(gpt_main_bytes: bytes, board_toml: Path = DEFAULT_BOARD_TOM
             partitions.append(ent)
 
     expected_prot = load_protected_contract(board_toml)
-    if len(partitions) < 16:
-        raise ValueError(f"Expected at least 16 partitions (sda1..sda16) on TB322FC LUN0, found {len(partitions)}")
+    if len(partitions) < len(expected_prot):
+        raise ValueError("REDLINE MISMATCH: missing protected LUN0 partitions")
 
     for exp, got in zip(expected_prot, partitions[:15]):
         if (
@@ -253,19 +261,21 @@ def inspect_lun0_gpt(gpt_main_bytes: bytes, board_toml: Path = DEFAULT_BOARD_TOM
                 f"expected ({exp['name']!r}, {exp['first']}..{exp['last']})"
             )
 
-    p16 = partitions[15]
-    if p16["number"] != 16 or p16["name"] != "userdata" or p16["first_lba"] != USERDATA_FIRST_LBA:
-        raise ValueError(
-            f"Unexpected sda16 entry: got ({p16['name']!r}, {p16['first_lba']}..{p16['last_lba']}), "
-            f"expected ('userdata', {USERDATA_FIRST_LBA}..)"
-        )
+    if not rebuild_userdata:
+        if len(partitions) < 16:
+            raise ValueError("Missing sda16 userdata entry")
+        p16 = partitions[15]
+        if p16["number"] != 16 or p16["name"] != "userdata" or p16["first_lba"] != USERDATA_FIRST_LBA:
+            raise ValueError(
+                f"Unexpected sda16 entry: got ({p16['name']!r}, {p16['first_lba']}..{p16['last_lba']}), "
+                f"expected ('userdata', {USERDATA_FIRST_LBA}..)"
+            )
 
     if backup_lba != last_usable + 5:
         raise ValueError(
             f"Unexpected backup_lba={backup_lba} vs last_usable_lba={last_usable} (expected last_usable + 5)"
         )
 
-    _validate_ranges(partitions, first_usable, last_usable)
     total_sectors = backup_lba + 1
     approx_gb = round((total_sectors * SECTOR_SIZE) / 1_000_000_000)
     if total_sectors > 180_000_000:
@@ -291,6 +301,14 @@ def inspect_lun0_gpt(gpt_main_bytes: bytes, board_toml: Path = DEFAULT_BOARD_TOM
     }
 
 
+class PartitionOverlap(ValueError):
+    pass
+
+
+def validate_lun0_ranges(info: dict) -> None:
+    _validate_ranges(info["partitions"], info["first_usable_lba"], info["last_usable_lba"])
+
+
 def _validate_ranges(partitions: list[dict], first: int, last: int) -> None:
     seen = set()
     previous = None
@@ -302,7 +320,7 @@ def _validate_ranges(partitions: list[dict], first: int, last: int) -> None:
         if not first <= part["first_lba"] <= part["last_lba"] <= last:
             raise ValueError(f"{name} 分区范围超出可用空间")
         if previous and part["first_lba"] <= previous["last_lba"]:
-            raise ValueError(f"{previous['name']} 与 {name} 分区重叠")
+            raise PartitionOverlap(f"{previous['name']} 与 {name} 分区重叠")
         previous = part
 
 
@@ -368,6 +386,79 @@ def validate_backup_gpt(primary: bytes, backup: bytes, info: dict) -> None:
         raise ValueError("Backup GPT header, geometry or CRC32 does not match the primary GPT")
 
 
+def _refresh_gpt_crc(buf: bytearray, entries: int, header: int, size: int) -> None:
+    struct.pack_into("<I", buf, header + 88, _crc32(buf[entries : entries + size]))
+    struct.pack_into("<I", buf, header + 16, 0)
+    struct.pack_into("<I", buf, header + 16, _crc32(buf[header : header + GPT_HEADER_SIZE]))
+
+
+def clean_install_input(primary: bytes, info: dict, board_toml: Path = DEFAULT_BOARD_TOML) -> bytes:
+    """After mirror verification, normalize only userdata crossing a known Elden ESP in memory."""
+    try:
+        validate_lun0_ranges(info)
+        return primary
+    except PartitionOverlap:
+        parts = info["partitions"]
+        tail = sorted(parts[16:], key=lambda p: p["first_lba"])
+        userdata = parts[15]
+        if not tail or tail[0]["name"] != "macos_esp" or userdata["last_lba"] < tail[0]["first_lba"]:
+            raise
+    _validate_ranges(parts[:16], info["first_usable_lba"], info["last_usable_lba"])
+    supported = {"macos_esp", "macos_nvram", "macos", "linux_rootfs", "linux_data", "shared_data"}
+    extra = {p["name"] for p in tail} - supported
+    if extra:
+        raise ValueError(f"重叠布局中有无法自动处理的分区 {', '.join(sorted(extra))}，请先备份。")
+
+    # Feed the normal planners a strict copy. Preserve the actual pair for diagnosis and readback.
+    buf = bytearray(primary)
+    entries = 2 * SECTOR_SIZE
+    struct.pack_into("<Q", buf, entries + 15 * GPT_ENTRY_SIZE + 40, tail[0]["first_lba"] - 1)
+    _refresh_gpt_crc(buf, entries, SECTOR_SIZE, info["num_entries"] * GPT_ENTRY_SIZE)
+    normalized = bytes(buf)
+    checked = inspect_lun0_gpt(normalized, board_toml)
+    installed_partitions(checked, allow_legacy_shared=True)
+    return normalized
+
+
+def clean_stock_gpt_pair(
+    primary: bytes,
+    backup: bytes,
+    *,
+    board_toml: Path = DEFAULT_BOARD_TOML,
+) -> tuple[bytes, bytes]:
+    """Rebuild only the mutable entries of a verified pair for explicit deep cleaning."""
+    from multiboot.os_catalog import GUID_ANDROID_USERDATA
+
+    info = read_lun0_metadata(primary, board_toml, rebuild_userdata=True)
+    validate_backup_gpt(primary, backup, info)
+    start = 2 * SECTOR_SIZE
+    offset = 15 * GPT_ENTRY_SIZE
+    entries = bytearray(4 * SECTOR_SIZE)
+    entries[:offset] = primary[start : start + offset]
+    original = _unpack_entry(primary[start + offset : start + offset + GPT_ENTRY_SIZE], 16)
+    if original and original["name"] == "userdata" and uuid.UUID(original["unique_guid"]).int:
+        unique = uuid.UUID(original["unique_guid"])
+        attrs = original["attrs"]
+    else:
+        unique = _deterministic_part_guid(uuid.UUID(info["disk_guid"]), "userdata", USERDATA_FIRST_LBA)
+        attrs = 0
+    entries[offset : offset + GPT_ENTRY_SIZE] = _pack_entry(
+        uuid.UUID(GUID_ANDROID_USERDATA), unique, USERDATA_FIRST_LBA, info["last_usable_lba"], attrs, "userdata",
+    )
+
+    size = info["num_entries"] * GPT_ENTRY_SIZE
+    main = bytearray(primary[:start]) + entries
+    tail = entries + backup[-SECTOR_SIZE:]
+    _refresh_gpt_crc(main, start, SECTOR_SIZE, size)
+    _refresh_gpt_crc(tail, 0, len(entries), size)
+    primary_out, backup_out = bytes(main), bytes(tail)
+    checked = inspect_lun0_gpt(primary_out, board_toml)
+    validate_backup_gpt(primary_out, backup_out, checked)
+    if checked["partitions"][15]["last_lba"] != checked["last_usable_lba"]:
+        raise AssertionError("clean stock GPT did not restore userdata to last usable LBA")
+    return primary_out, backup_out
+
+
 def export_shared_data_repair(primary: bytes, backup: bytes, output: Path, *,
                               board_toml: Path = DEFAULT_BOARD_TOML) -> None:
     """Issue #31. Export corrected copies of a matched GPT pair without regenerating the layout."""
@@ -383,9 +474,7 @@ def export_shared_data_repair(primary: bytes, backup: bytes, output: Path, *,
     def corrected(data: bytes, entries: int, header: int) -> bytes:
         buf = bytearray(data)
         buf[entries + offset : entries + offset + 16] = GUID_LINUX_FS.bytes_le
-        struct.pack_into("<I", buf, header + 88, _crc32(buf[entries : entries + size]))
-        struct.pack_into("<I", buf, header + 16, 0)
-        struct.pack_into("<I", buf, header + 16, _crc32(buf[header : header + GPT_HEADER_SIZE]))
+        _refresh_gpt_crc(buf, entries, header, size)
         return bytes(buf)
 
     main = corrected(primary[:PRIMARY_GPT_BYTES], 2 * SECTOR_SIZE, SECTOR_SIZE)
