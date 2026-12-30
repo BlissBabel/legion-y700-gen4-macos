@@ -545,7 +545,7 @@ index 6fc7f5b..1edf1cd 100644
 @@ -5904,6 +6080,15 @@ __attribute__((noinline)) void psTurn()
         awdlActive ? "AWDL active" : "machdep.sm8750_wifi_ps");
  }
-
+ 
 +void level8Tqm(const char *why)
 +{
 +  for (uint32_t reason = 0; reason <= kDpTqmReasonMask; ++reason) {
@@ -1424,7 +1424,7 @@ index d198968..f7a4d8c 100644
  }  // namespace a80211
  }  // namespace sm8750wifi
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
-index 444b2cc..fc950c9 100644
+index 444b2cc..597d0c5 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
 +++ b/drivers/soc/wifi/Sm8750Wifi/WifiAssoc.h
 @@ -469,6 +469,10 @@ inline uint32_t assocBuildVdevStartEx(WmiWriter &w, uint8_t *buffer, uint32_t ca
@@ -1438,7 +1438,15 @@ index 444b2cc..fc950c9 100644
    return wmiEnd(w);
  }
  
-@@ -753,9 +757,12 @@ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capa
+@@ -745,6 +749,7 @@ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capa
+     wmiPut(vht, 1, assoc.vhtRxMcs);
+     wmiPut(vht, 2, assoc.vhtTxMaxRate);
+     wmiPut(vht, 3, assoc.vhtTxMcs);
++    wmiPut(vht, 4, 0xffu);   // tx_max_mcs_nss (ath12k/mac.c)
+   }
+   const uint32_t heMaps = (assoc.qos && assoc.he) ? (assoc.heMcsCount <= 2 ? assoc.heMcsCount : 2u) : 0u;
+   uint8_t *heSets = wmiTlv(w, kWmiTagArrayStruct, 12u * heMaps);
+@@ -753,9 +758,12 @@ inline uint32_t assocBuildPeerAssoc(WmiWriter &w, uint8_t *buffer, uint32_t capa
      wmiPut(heSets, 3u * i + 1, assoc.heRxMcs[i]);
      wmiPut(heSets, 3u * i + 2, assoc.heTxMcs[i]);
    }
@@ -1452,6 +1460,72 @@ index 444b2cc..fc950c9 100644
    return wmiEnd(w);
  }
  
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiDot11.h b/drivers/soc/wifi/Sm8750Wifi/WifiDot11.h
+index ed77623..0a7298d 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiDot11.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiDot11.h
+@@ -141,10 +141,13 @@ struct AssocRequest {
+   bool pmkidSet = false;
+   bool saeH2e = false;
+   // the spectrum-management pair (5 GHz, when the network sets capability bit 8): our power range and the channels we have
++  static constexpr uint32_t kMaxChannelTuples = 8;
+   int8_t minPowerDbm = 0, maxPowerDbm = 20;
+   uint8_t firstChannel = 36, channelCount = 0;
++  uint8_t channelTuples[kMaxChannelTuples * 2] = {};
++  uint8_t channelTupleCount = 0;  // when non-zero, overrides single (firstChannel, channelCount)
+   // boot 10r: this station's HT and VHT capability elements and WMM's information element (what WifiHtVht.h chose)
+-  bool ht = false, vht = false, wmm = false;
++  bool ht = false, ht40 = true, vht = false, wmm = false;
+   uint32_t vhtCap = kOwnVhtCap;
+   const HeCaps *he = nullptr;
+ };
+@@ -169,12 +172,17 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
+   uint8_t rates[16] = {};
+   const uint32_t rateCount = dot11OfferRates(*r.net, r.band5, rates, sizeof rates);
+   const uint32_t supported = rateCount > 8 ? 8 : rateCount, extended = rateCount - supported;
+-  const bool spectrum = r.band5 && (r.net->capability & kDot11CapSpectrumMgmt) && r.channelCount;
++  const uint32_t chTuplePairs = r.channelTupleCount
++                                    ? (r.channelTupleCount <= AssocRequest::kMaxChannelTuples
++                                           ? uint32_t(r.channelTupleCount)
++                                           : AssocRequest::kMaxChannelTuples)
++                                    : (r.channelCount ? 1u : 0u);
++  const bool spectrum = r.band5 && (r.net->capability & kDot11CapSpectrumMgmt) && chTuplePairs;
+   const uint32_t rsnBodyBytes = r.pmkidSet ? 38u : 20u;
+   const bool emitRsnxe = r.rsn && r.saeH2e;
+   uint32_t bytes = kDot11HeaderBytes + 4 + 2 + r.ssidLength + 2 + supported + (extended ? 2 + extended : 0) +
+                    (r.rsn ? 2 + rsnBodyBytes : 0) + (emitRsnxe ? uint32_t(sizeof kOwnSaeRsnxe) : 0) +
+-                   (spectrum ? 4 + 4 : 0) + (r.ht ? 2 + kDot11HtCapBytes : 0) +
++                   (spectrum ? 4 + 2 + chTuplePairs * 2 : 0) + (r.ht ? 2 + kDot11HtCapBytes : 0) +
+                    (r.vht ? 2 + kDot11VhtCapBytes : 0) + (r.wmm ? 2 + 7 : 0) + (r.he ? 2 + heIeSize(*r.he) : 0);
+   if (capacity < bytes) return 0;
+   header(f, kDot11AssocRequest, r.bssid, r.own, r.bssid, r.seq);
+@@ -200,9 +208,13 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
+     f[at++] = uint8_t(r.minPowerDbm);
+     f[at++] = uint8_t(r.maxPowerDbm);
+     f[at++] = kDot11ElementSupportedChannels;
+-    f[at++] = 2;
+-    f[at++] = r.firstChannel;
+-    f[at++] = r.channelCount;
++    f[at++] = uint8_t(chTuplePairs * 2);
++    if (r.channelTupleCount) {
++      for (uint32_t i = 0; i < chTuplePairs * 2; ++i) f[at++] = r.channelTuples[i];
++    } else {
++      f[at++] = r.firstChannel;
++      f[at++] = r.channelCount;
++    }
+   }
+   if (r.rsn) {
+     // version 1, group suite, one pairwise suite, one AKM, RSN capabilities, and optional SAE PMKID
+@@ -236,7 +248,8 @@ inline uint32_t dot11BuildAssocRequest(uint8_t *f, uint32_t capacity, const Asso
+     f[at++] = kDot11HtCapBytes;
+     uint8_t *body = f + at;
+     for (uint32_t i = 0; i < kDot11HtCapBytes; ++i) body[i] = 0;
+-    put16(body, kOwnHtCap);
++    const uint16_t htCap = r.ht40 ? kOwnHtCap : uint16_t(kOwnHtCap & ~(kDot11HtCap40 | kDot11HtCapSgi40));
++    put16(body, htCap);
+     body[2] = kOwnAmpduParams;
+     body[3] = 0xff;                      // receive MCS 0-7
+     body[4] = 0xff;                      // and 8-15
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiDp.h b/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
 index 3f49666..71cc222 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiDp.h
@@ -1911,6 +1985,58 @@ index 3f49666..71cc222 100644
  }
  
  }  // namespace sm8750wifi
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHe.h b/drivers/soc/wifi/Sm8750Wifi/WifiHe.h
+index 2522e43..94361d7 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiHe.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiHe.h
+@@ -156,6 +156,8 @@ inline const char *wmiHeRadioCaps(HeRadio &r, const uint8_t *v, uint32_t bytes)
+   const unsigned tx = unsigned(__builtin_popcount(r.txChains));
+   const unsigned rx = unsigned(__builtin_popcount(r.rxChains));
+   if (!tx || !rx || tx > 2 || rx > 2) return "chains";
++  // HE PHY byte 5 bits 0..2 encode sounding dimensions up to 80 MHz, minus one.
++  c.phy[5] = uint8_t((c.phy[5] & ~0x07u) | (tx - 1));
+   c.rx[0] = wmiHeMcs(uint16_t(r.mcs), rx);
+   c.tx[0] = wmiHeMcs(uint16_t(r.mcs), tx);
+   if (c.rx[0] == 0xffff || c.tx[0] == 0xffff) return "mcs80";
+diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHtVht.h b/drivers/soc/wifi/Sm8750Wifi/WifiHtVht.h
+index 78a5d35..d41b74d 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/WifiHtVht.h
++++ b/drivers/soc/wifi/Sm8750Wifi/WifiHtVht.h
+@@ -31,10 +31,13 @@ constexpr uint16_t kOwnVhtMcsMap = 0xfffa;  // streams 1 and 2: MCS 0-9; 3-8: no
+ inline uint32_t ownVhtCapFromFw(uint32_t fwVhtCaps)
+ {
+   if (!fwVhtCaps) return kOwnVhtCap;
+-  uint32_t cap = fwVhtCaps & (kDot11VhtCapMaxMpduMask | kDot11VhtCapRxLdpc | kDot11VhtCapSgi80 | kDot11VhtCapAmpduMask);
++  uint32_t cap = fwVhtCaps & (kDot11VhtCapMaxMpduMask | kDot11VhtCapRxLdpc | kDot11VhtCapSgi80 |
++                              kDot11VhtCapSgi160 | kDot11VhtCapAmpduMask);
+   if ((cap & kDot11VhtCapMaxMpduMask) == kDot11VhtCapMaxMpduMask)
+     cap = (cap & ~kDot11VhtCapMaxMpduMask) | kDot11VhtCapMaxMpdu11454;  // code 3 is reserved in IEEE 802.11ac
+   if (fwVhtCaps & kDot11VhtCapRxStbcMask) cap |= kDot11VhtCapRxStbc1;
++  const uint32_t width = fwVhtCaps & kDot11VhtCapWidthMask;
++  if (width == kDot11VhtCap160 || width == kDot11VhtCap160And80p80) cap |= kDot11VhtCap160;
+   return cap;
+ }
+ 
+@@ -89,7 +92,8 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
+ {
+   using namespace phydetail;
+   PhyChoice c;
+-  c.ownVhtCap = ownVhtCapFromFw(fwVhtCaps);
++  // VHT-only joins top out at 80 MHz. Restore wide capabilities only on a selected HE160 channel.
++  c.ownVhtCap = ownVhtCapFromFw(fwVhtCaps) & ~(kDot11VhtCapWidthMask | kDot11VhtCapSgi160);
+   c.phyMode = band5 ? kWmiModeLegacy5 : kWmiModeLegacy24;
+   if (wish == kPhyLegacy) return c;
+   if (!net.htCapSeen || !net.htOpSeen) {
+@@ -282,7 +286,8 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
+     c.phyMode = kWmiModeHe160;
+     c.centerFreq = centers.primary80;
+     c.centerFreq2 = centers.wide;
+-    c.peerFlags |= kWmiPeerFlagHe | kWmiPeerFlag80 | kWmiPeerFlag160Mhz;
++    c.ownVhtCap = ownVhtCapFromFw(vhtCaps);
++    c.peerFlags = (c.peerFlags & ~kWmiPeerFlag80) | kWmiPeerFlagHe | kWmiPeerFlag160Mhz;
+     c.wideNss = wideNss;
+     c.peerHeMcsCount = 2;
+     c.heBwRxNssOverride = (1u << 31) | ((wideNss - 1u) & 7u);
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h b/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
 index 1816f7e..1524381 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiHtt.h
@@ -2061,9 +2187,9 @@ index 376824e..accd14f 100644
    f.csumFlags = control ? 0 : uint8_t(csumFlags & SM8750_WIFI_CSUM_MASK);
    f.traffic = traffic;
 @@ -475,11 +502,20 @@ inline bool netQueueResume(NetQueue &q)
-
+ 
  inline const NetFrame *netQueuePeek(const NetQueue &q) { return q.head == q.tail ? nullptr : &q.slot[q.tail]; }
-
+ 
 +// Called only for a pending PTK. A rekey's M4 can be behind ordinary data.
 +inline bool netQueueHasHandshake(const NetQueue &q)
 +{
@@ -2106,7 +2232,7 @@ index 376824e..accd14f 100644
  // The owner returns to RX, completions and station control between slices. A blocked head
 @@ -637,10 +683,11 @@ inline bool netKeysOffer(NetKeys &k, const sm8750_wifi_8021x_key &key, uint32_t
  }
-
+ 
  // The next firmware key to send now, if any: pairwise first, group only after pairwise completes.
 -inline const sm8750_wifi_8021x_key *netKeysNext(const NetKeys &k, uint32_t *seq)
 +inline const sm8750_wifi_8021x_key *netKeysNext(const NetKeys &k, uint32_t *seq, bool handshakePending = false)
@@ -2157,7 +2283,7 @@ index 0000000..2680f2c
 +
 +}  // namespace sm8750wifi
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiSta.h b/drivers/soc/wifi/Sm8750Wifi/WifiSta.h
-index cfb6449..0bf0f0e 100644
+index cfb6449..e1be0e0 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/WifiSta.h
 +++ b/drivers/soc/wifi/Sm8750Wifi/WifiSta.h
 @@ -44,7 +44,7 @@ enum StaStep : int {
@@ -2167,7 +2293,7 @@ index cfb6449..0bf0f0e 100644
 -  kStaErrDisconnected = -10, kStaErrStopped = -11, kStaErrMemory = -12,
 +  kStaErrDisconnected = -10, kStaErrStopped = -11, kStaErrMemory = -12, kStaErrHeRates = -13,
  };
-
+ 
  // sm8750-wifi-l7 (a bitmask; a decimal value is always safe to write)
 @@ -166,6 +166,7 @@ inline const char *staErrorName(int error)
    case kStaErrStartRefused: return "the firmware refused to start the device";
@@ -2186,28 +2312,71 @@ index cfb6449..0bf0f0e 100644
    uint16_t authStatus = 0, assocStatus = 0, aid = 0, assocCapability = 0;
    Dot11Answer assocAnswer;
    uint32_t authMs = 0, assocMs = 0;
-@@ -951,9 +954,14 @@ inline bool postAssoc(Sta &s)
+@@ -334,8 +337,8 @@ struct Sta {
+   uint64_t associatedAt = 0;
+   uint32_t disconnect = kStaDiscNone, disconnectReason = 0, disconnectMs = 0;
+   // the teardown
+-  bool stopAsked = false, deauthSent = false, downSent = false, peerDeleteSent = false, peerDeleted = false, stopSent = false,
+-       vdevStopped = false;
++  bool stopAsked = false, txRecoveryDeauth = false, deauthSent = false, downSent = false, peerDeleteSent = false,
++       peerDeleted = false, stopSent = false, vdevStopped = false;
+   uint32_t tdPhase = 0;
+   uint64_t teardownWait = 0;
+   // PMF (802.11w) per-association state
+@@ -951,10 +954,46 @@ inline bool postAssoc(Sta &s)
    }
    r.saeH2e = s.saeActive && s.saeH2e;
    r.maxPowerDbm = int8_t(s.choice.powerDbm);
 -  // the supported channels of the spectrum-management pair: the 5 GHz sub-band the network is in, four channels of 20 MHz
 -  r.firstChannel = uint8_t(s.choice.channel >= 149 ? 149 : s.choice.channel >= 100 ? 100 : s.choice.channel >= 52 ? 52 : 36);
 -  r.channelCount = uint8_t(s.choice.channel >= 149 ? 5 : s.choice.channel >= 100 ? 12 : 4);
-+  if (s.phy.bw160) {
-+    // The full contiguous channel, including when the primary is in the upper 80 MHz.
-+    r.firstChannel = uint8_t((s.phy.centerFreq2 - 70 - 5000) / 5);
-+    r.channelCount = 8;
-+  } else {
-+    r.firstChannel = uint8_t(s.choice.channel >= 149 ? 149 : s.choice.channel >= 100 ? 100 : s.choice.channel >= 52 ? 52 : 36);
-+    r.channelCount = uint8_t(s.choice.channel >= 149 ? 5 : s.choice.channel >= 100 ? 12 : 4);
++  if (s.choice.band5 && s.env.reg && s.env.reg->seen) {
++    const bool allowRadar = (s.options.flags & kStaFlagRadarOk) != 0;
++    uint8_t runFirst = 0, runCount = 0, prevCh = 0;
++    auto flushRun = [&] {
++      if (!runCount || r.channelTupleCount >= AssocRequest::kMaxChannelTuples) return;
++      r.channelTuples[r.channelTupleCount * 2] = runFirst;
++      r.channelTuples[r.channelTupleCount * 2 + 1] = runCount;
++      ++r.channelTupleCount;
++      runFirst = runCount = 0;
++    };
++    for (uint32_t freq : kAssocChannels5) {
++      RegChannel ch;
++      if (!regChannel(*s.env.reg, freq, ch) || !ch.allowed || (!allowRadar && ch.radar)) {
++        flushRun();
++        continue;
++      }
++      const uint8_t num = uint8_t((freq - 5000) / 5);
++      if (runCount && num == uint8_t(prevCh + 4)) {
++        ++runCount;
++      } else {
++        flushRun();
++        runFirst = num;
++        runCount = 1;
++      }
++      prevCh = num;
++    }
++    flushRun();
++  }
++  if (!r.channelTupleCount) {
++    if (s.phy.bw160) {
++      // The full contiguous channel, including when the primary is in the upper 80 MHz.
++      r.firstChannel = uint8_t((s.phy.centerFreq2 - 70 - 5000) / 5);
++      r.channelCount = 8;
++    } else {
++      r.firstChannel = uint8_t(s.choice.channel >= 149 ? 149 : s.choice.channel >= 100 ? 100 : s.choice.channel >= 52 ? 52 : 36);
++      r.channelCount = uint8_t(s.choice.channel >= 149 ? 5 : s.choice.channel >= 100 ? 12 : 4);
++    }
 +  }
    r.ht = s.phy.kind != kPhyLegacy;
++  r.ht40 = s.phy.bw40;
    r.vht = (s.phy.peerFlags & kWmiPeerFlagVht) != 0;
    r.vhtCap = s.phy.ownVhtCap;
-@@ -972,6 +980,49 @@ inline uint32_t phyMode(const Sta &s)
+   r.he = s.phy.kind == kPhyHe ? &s.phy.ownHe : nullptr;
+@@ -972,6 +1011,49 @@ inline uint32_t phyMode(const Sta &s)
    return kWmiModeLegacy24Cck;
  }
-
+ 
 +// VDEV_START tuned the BSS channel. The peer may confirm fewer streams or a
 +// narrower operating width. Finalize it once for MU mode, PEER_ASSOC and link metrics.
 +inline bool confirmHePeer(Sta &s)
@@ -2254,7 +2423,7 @@ index cfb6449..0bf0f0e 100644
  inline bool postPeerAssoc(Sta &s)
  {
    PeerAssoc a;
-@@ -1008,22 +1059,13 @@ inline bool postPeerAssoc(Sta &s)
+@@ -1008,22 +1090,13 @@ inline bool postPeerAssoc(Sta &s)
      a.vhtTxMaxRate = s.phy.vhtTxMaxRate;
      a.vhtTxMcs = s.phy.vhtTxMcs;
      if (s.phy.kind == kPhyHe) {
@@ -2279,10 +2448,10 @@ index cfb6449..0bf0f0e 100644
        a.heCapPhy[0] = heGet32(peer.phy);
        a.heCapPhy[1] = heGet32(peer.phy + 4);
        a.heCapPhy[2] = uint32_t(peer.phy[8]) | uint32_t(peer.phy[9]) << 8 | uint32_t(peer.phy[10]) << 16;
-@@ -1041,6 +1083,34 @@ inline bool postPeerAssoc(Sta &s)
+@@ -1041,6 +1114,34 @@ inline bool postPeerAssoc(Sta &s)
    return post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return assocBuildPeerAssoc(w, b, c, a); });
  }
-
+ 
 +inline uint32_t vdevHeOps(const Sta &s)
 +{
 +  return s.assocAnswer.heOp.seen ? s.assocAnswer.heOp.params : s.choice.net.heOp.params;
@@ -2314,7 +2483,7 @@ index cfb6449..0bf0f0e 100644
  inline bool postVdevStart(Sta &s)
  {
    // boot 10r: the candidate's HT/VHT choice, made here (its first use) and kept for the association and the peer's
-@@ -1459,6 +1529,10 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
+@@ -1459,6 +1560,10 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
        s.assocCapability = a.capability;
        enter(s, kStaPeerAssoc, nowMs, s.options.stepMs);
        if (s.phy.kind == kPhyHe) {
@@ -2325,7 +2494,7 @@ index cfb6449..0bf0f0e 100644
          // Set HE MU mode before WMI_PEER_ASSOC (ath12k_bss_assoc, mac.c:3728-3787, 3988-3995).
          s.heMuSent = true;
          s.peerAssocSent = false;
-@@ -1559,19 +1633,19 @@ inline void staGroupFrames(Sta &s, uint32_t read, uint32_t missed, uint32_t keyI
+@@ -1559,19 +1664,19 @@ inline void staGroupFrames(Sta &s, uint32_t read, uint32_t missed, uint32_t keyI
    StaGroupWatch &g = s.group;
    if (s.step != kStaAssociated || !g.keyed) return;
    if (read) {
@@ -2348,7 +2517,7 @@ index cfb6449..0bf0f0e 100644
        (s.groupLostAt && nowMs - s.groupLostAt < kGroupHoldOffMs))
      return;
    s.groupLostAt = nowMs;
-@@ -1799,16 +1873,29 @@ inline int staRun(Sta &s, uint64_t nowMs)
+@@ -1799,16 +1904,29 @@ inline int staRun(Sta &s, uint64_t nowMs)
      if (s.peerAssocConf || nowMs > s.deadline) {
        if (!s.peerAssocConf) say(s, kStaRepPeerAssocConf, 0, uint32_t(nowMs - s.sentAt));
        enter(s, kStaVdevUp, nowMs, s.options.stepMs);
@@ -2384,12 +2553,23 @@ index cfb6449..0bf0f0e 100644
      if (!s.rsn) {
        enter(s, kStaAuthorize, nowMs, s.options.stepMs);
        const uint32_t vdev = s.options.vdevId;
+@@ -1842,7 +1960,9 @@ inline int staRun(Sta &s, uint64_t nowMs)
+     switch (s.tdPhase) {
+     case 0:
+       s.tdPhase = 1;
+-      if (s.vdevUp && (!s.disconnect || s.disconnect == kStaDiscSaQuery || s.disconnect == kStaDiscGroupKey) &&
++      if (s.vdevUp &&
++          (!s.disconnect || s.disconnect == kStaDiscSaQuery || s.disconnect == kStaDiscGroupKey ||
++           (s.disconnect == kStaDiscKickout && s.txRecoveryDeauth)) &&
+           (s.options.flags & kStaFlagDeauth) && s.env.frame[kStaFrameDeauth].va) {
+         const StaDma &d = s.env.frame[kStaFrameDeauth];
+         const bool protect = staPmfActive(s) && s.pmf.txProtected;
 diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiTxRecovery.h b/drivers/soc/wifi/Sm8750Wifi/WifiTxRecovery.h
 new file mode 100644
-index 0000000..8215cc1
+index 0000000..b6bce7d
 --- /dev/null
 +++ b/drivers/soc/wifi/Sm8750Wifi/WifiTxRecovery.h
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,84 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#pragma once
 +#include "WifiProfile.h"
@@ -2465,6 +2645,9 @@ index 0000000..8215cc1
 +    }
 +    deadline = 0;
 +    last = escalate ? Restart : Rejoin;
++    // Beacons and RX stayed live on this stalled link, so the AP may still hold the old session.
++    // Send a clean Deauth so strict APs and PMF sessions accept the immediate rejoin Auth.
++    s.txRecoveryDeauth = true;
 +    stadetail::loseAssociation(s, kStaDiscKickout, s.lastKickoutReason, now);
 +    return last;
 +  }
@@ -2537,6 +2720,40 @@ index c5d49ec..b5dcece 100644
      }
      const uint8_t *rateBytes = fixedOf(buffer, length, kWmiTagArrayByte, &size);
      CHECK(rateBytes && size == 8 && std::memcmp(rateBytes, rates, 8) == 0);
+diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/phy_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/phy_host.cpp
+index 3401288..1f36b8a 100644
+--- a/drivers/soc/wifi/Sm8750Wifi/tests/phy_host.cpp
++++ b/drivers/soc/wifi/Sm8750Wifi/tests/phy_host.cpp
+@@ -140,7 +140,7 @@ int main()
+     const uint32_t wcnFwVht = 0x339b79f2u;
+     const uint32_t expectedVht = kDot11VhtCapMaxMpdu11454 | kDot11VhtCapRxLdpc | kDot11VhtCapSgi80 | kDot11VhtCapRxStbc1 |
+                                  (7u << kDot11VhtCapAmpduShift);
+-    CHECK(ownVhtCapFromFw(wcnFwVht) == expectedVht);
++    CHECK(ownVhtCapFromFw(wcnFwVht) == (expectedVht | kDot11VhtCapSgi160));
+     CHECK((ownVhtCapFromFw(0x02000033u) & kDot11VhtCapMaxMpduMask) == kDot11VhtCapMaxMpdu11454);
+     CHECK(((ownVhtCapFromFw(0x02000031u) & kDot11VhtCapAmpduMask) >> kDot11VhtCapAmpduShift) == 4u);
+     const PhyChoice vhtFw = phyChoose(ap, kPhyVht, 2, true, 5180, wcnFwVht);
+@@ -149,6 +149,11 @@ int main()
+     CHECK(dot11BuildAssocRequest(f, sizeof f, r) == len);
+     const uint32_t wireVht = uint32_t(vht[2]) | uint32_t(vht[3]) << 8 | uint32_t(vht[4]) << 16 | uint32_t(vht[5]) << 24;
+     CHECK(wireVht == expectedVht);
++    // Pure 20 MHz joins trim HT40 and SGI40 from advertised HT Capabilities.
++    r.ht40 = false;
++    CHECK(dot11BuildAssocRequest(f, sizeof f, r) == len);
++    CHECK((ht[2] | ht[3] << 8) == uint16_t(kOwnHtCap & ~(kDot11HtCap40 | kDot11HtCapSgi40)));
++    r.ht40 = true;
+     // too small a buffer: refused, not cut
+     CHECK(dot11BuildAssocRequest(f, len - 1, r) == 0);
+   }
+@@ -187,7 +192,7 @@ int main()
+     }
+     uint32_t vsize = 0;
+     const uint8_t *vrs = wmiFind(buf + kWmiCmdHeaderBytes, n - kWmiCmdHeaderBytes, kWmiTagVhtRateSet, &vsize);
+-    CHECK(vrs && wmiGet(vrs, 1) == 0xfffa && wmiGet(vrs, 3) == 0xfffa);
++    CHECK(vrs && wmiGet(vrs, 1) == 0xfffa && wmiGet(vrs, 3) == 0xfffa && wmiGet(vrs, 4) == 0xffu);
+     // without QoS the HT/VHT flags stay off (the firmware's own host sets them only for a WMM peer)
+     a.qos = false;
+     const uint32_t n2 = assocBuildPeerAssoc(w, buf, sizeof buf, a);
 diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/pmf_sae_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/pmf_sae_host.cpp
 index f882756..d281e86 100644
 --- a/drivers/soc/wifi/Sm8750Wifi/tests/pmf_sae_host.cpp
@@ -2743,10 +2960,10 @@ index 0000000..a7a42b5
 +}
 diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/tx_recovery_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/tx_recovery_host.cpp
 new file mode 100644
-index 0000000..7b85eda
+index 0000000..d20c0e2
 --- /dev/null
 +++ b/drivers/soc/wifi/Sm8750Wifi/tests/tx_recovery_host.cpp
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,123 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#include "WifiTxRecovery.h"
 +#include <cassert>
@@ -2784,8 +3001,21 @@ index 0000000..7b85eda
 +  assert(kick(0, 106) == Watch::Keep);
 +  assert(watch.observe(s, 0, 137, true, ++now) == Watch::Keep);
 +  assert(watch.observe(s, 0, 138, true, ++now) == Watch::Rejoin);
-+  assert(s.disconnect == kStaDiscKickout && s.step == kStaTeardown);
++  assert(s.disconnect == kStaDiscKickout && s.step == kStaTeardown && s.txRecoveryDeauth);
 +  assert(watch.observe(s, 0, 328, true, ++now) == Watch::Keep); // no duplicate teardown
++
++  // Active TxRecovery teardown must emit a Deauth frame when vdevUp and deauth DMA exist.
++  {
++    uint8_t ownMac[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
++    uint8_t deauthBuf[256] = {};
++    s.vdevUp = true;
++    s.options.flags = kStaFlagDeauth;
++    s.env.ownMac = ownMac;
++    s.env.frame[kStaFrameDeauth] = {deauthBuf, 0x10000, sizeof deauthBuf};
++    s.pace = 0;
++    staRun(s, now + 100);
++    assert(s.deauthSent && s.outLength > 0);
++  }
 +
 +  openPort(watch, s, 0, 328, 2);
 +  assert(kick(0, 434) == Watch::Keep);
@@ -2854,7 +3084,7 @@ index 0000000..7b85eda
 +  openPort(watch, s, 0, 100, 3);
 +  s.options.kickoutEnds = true;
 +  assert(kick(0, 100) == Watch::Keep);
-+  assert(s.disconnect == kStaDiscKickout && !s.kickouts);
++  assert(s.disconnect == kStaDiscKickout && !s.kickouts && !s.txRecoveryDeauth);
 +  std::puts("WIFI_TX_RECOVERY_PASS");
 +}
 diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/wifi_perf_host.cpp
@@ -3603,6 +3833,279 @@ index 4113066..7525191 100644
      for f in own:
          if f["name"] not in files or f["name"] == "amss20.bin" or f["size"] != files[f["name"]]["size"]:
              raise ValueError(f"{f['name']}: a model replaces a board file other than amss20.bin, of the same size")
+diff --git a/drivers/soc/wifi/tests/he.cpp b/drivers/soc/wifi/tests/he.cpp
+index 7ce830c..8536920 100644
+--- a/drivers/soc/wifi/tests/he.cpp
++++ b/drivers/soc/wifi/tests/he.cpp
+@@ -155,6 +155,7 @@ void testServiceReadyExt()
+   assert(sr.heRadio.vht5 == 0x339b79f2u);
+   assert((sr.heRadio.caps.phy[0] & (kHePhyCap0Bw80 | kHePhyCap0Bw160)) == (kHePhyCap0Bw80 | kHePhyCap0Bw160));
+   assert(sr.heRadio.caps.rx[0] == 0xfffau && sr.heRadio.caps.rx[1] == 0xfffau);
++  assert((sr.heRadio.caps.phy[5] & 7u) == 1u);
+   assert(sr.heRadio.caps.mac[0] == 0x01u && sr.heRadio.caps.mac[1] == 0x00u && sr.heRadio.caps.mac[4] == 0x40u &&
+          sr.heRadio.caps.mac[5] == 0x44u);
+   assert(sr.heRadio.covers(5210, 80));
+@@ -168,6 +169,13 @@ void testServiceReadyExt()
+   assert(wmiHeWideNss(0x1u, 2) == 1u);
+   assert(wmiHeWideNss(0x5u, 2) == 2u);
+   assert(wmiHeWideNss(0x3u, 2) == 0u);  // 3/4 ratio unsupported
++
++  auto row = makeMacRow(1, 1, 1, 1u << 5, 2, 3, 5180, 5825, 5);
++  row[20] = 2;  // only the second TX chain is populated
++  row[26] |= 0xff00u;
++  HeRadio single;
++  assert(!wmiHeRadioCaps(single, reinterpret_cast<const uint8_t *>(row.data()), uint32_t(row.size() * 4)));
++  assert(single.caps.phy[5] == 0xf8u);
+ }
+ 
+ }  // namespace
+diff --git a/drivers/soc/wifi/tests/he_assoc.cpp b/drivers/soc/wifi/tests/he_assoc.cpp
+index bf47bec..22bb4df 100644
+--- a/drivers/soc/wifi/tests/he_assoc.cpp
++++ b/drivers/soc/wifi/tests/he_assoc.cpp
+@@ -7,6 +7,7 @@
+ #include "WifiSta.h"
+ #include "WifiWmi.h"
+ 
++#include <algorithm>
+ #include <cassert>
+ #include <cstdint>
+ #include <cstring>
+@@ -163,6 +164,17 @@ void testScanParseAndChoice()
+   assert(c160.bw160 && c160.bw80);
+   assert(c160.phyMode == kWmiModeHe160);
+   assert(c160.centerFreq == 5210 && c160.centerFreq2 == 5250);
++  assert((c160.peerFlags & kWmiPeerFlag40) && !(c160.peerFlags & kWmiPeerFlag80));
++  assert((ownVhtCapFromFw(0x44) & 0x4c) == 0x44);
++  assert((ownVhtCapFromFw(0x48) & 0x4c) == 0x44); // discard 80+80, retain contiguous 160
++  assert((ownVhtCapFromFw(0x04) & 0x4c) == 0x04);
++  assert((c160.ownVhtCap & 0x4c) == 0x40); // SGI160 alone does not grant VHT160 width
++  assert(!(phyChoose(ap160, kPhyVht, 2, true, 5180, 0x44).ownVhtCap & 0x4c));
++  Sta invalid;
++  invalid.phy = c160;
++  invalid.assocAnswer.he = ap160.he;
++  invalid.assocAnswer.he.tx[0] = 0xffff;
++  assert(!stadetail::confirmHePeer(invalid));
+   assert((c160.peerFlags & (kWmiPeerFlagHe | kWmiPeerFlag160Mhz)) == (kWmiPeerFlagHe | kWmiPeerFlag160Mhz));
+   assert(c160.nss == 2 && c160.wideNss == 2 && c160.peerHeMcsCount == 2);
+   assert(c160.heBwRxNssOverride == 0x80000001u);
+@@ -313,19 +325,44 @@ void testAssocIeAndWmiBuilders()
+          wmiGet(heArr, 5) == c.peerHe.tx[1]);
+ }
+ 
+-void testStaHeJoinSequence()
++enum class Reply { Wide, SingleStream, Narrow, Missing, NoWideRx, NoWideTx, NarrowOperation };
++
++void testStaHeJoinSequence(Reply reply, uint8_t primary = 36, uint8_t security = Sm8750WifiSecOpen)
+ {
+-  const auto frame = buildHeBeacon(true);
++  const bool wpa2 = security == Sm8750WifiSecWpa2Psk;
++  auto frame = buildHeBeacon(true);
++  if (wpa2) {
++    frame[kDot11HeaderBytes + 10] = 0x31;
++    frame[kDot11HeaderBytes + 11] = 0x15;
++    frame.insert(frame.end(), {kDot11ElementRsn, 20, 1, 0, 0, 0x0f, 0xac, kRsnCipherCcmp,
++                               1, 0, 0, 0x0f, 0xac, kRsnCipherCcmp, 1, 0, 0, 0x0f, 0xac, kRsnAkmPsk, 0, 0});
++  }
+   ScanListWith<4> scan;
+   bool isProbe = false;
+   assert(wmiParseBeacon(scan.entries[0], frame.data(), uint32_t(frame.size()), isProbe));
+-  scan.entries[0].capability &= uint16_t(~kDot11CapPrivacy);  // open AP for sequence test
+-  scan.entries[0].freq = 5180;
+-  scan.entries[0].rssi = -45;
++  const bool wide = reply == Reply::Wide || reply == Reply::SingleStream;
++  const uint8_t first = primary >= 100 ? 100 : 36;
++  ScanEntry &ap = scan.entries[0];
++  if (!wpa2) ap.capability = kDot11CapEss | kDot11CapSpectrumMgmt;
++  ap.freq = 5000 + 5 * primary;
++  ap.htPrimary = ap.htOp[0] = primary;
++  ap.vhtOp[1] = ap.heOp.vht[1] = primary + 6;
++  ap.vhtOp[2] = ap.heOp.vht[2] = first + 14;
++  ap.rssi = -45;
+   scan.count = 1;
+ 
+-  const HeRadio radio = makeHeRadio(true);
+-  const RegDomain reg = makeReg5g(true);
++  HeRadio radio = makeHeRadio(true);
++  RegDomain reg = makeReg5g(true);
++  if (wpa2) {
++    // Exercise the firmware sample with SGI160 but no VHT width bits on the split 5 GHz band.
++    reg.alpha2[0] = 'C';
++    reg.alpha2[1] = 'N';
++    reg.rule[0] = {5170, 5250, 160, 20, 0};
++    reg.rule[1] = {5250, 5330, 160, 20, kRegRuleFlagRadar};
++  } else {
++    radio.vht5 |= kDot11VhtCap160;
++    reg.rule[reg.ruleCount++] = {5490, 5650, 160, 24, kRegRuleFlagRadar};
++  }
+   uint8_t ownMac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02};
+   uint8_t authBuf[256] = {}, assocBuf[512] = {}, deauthBuf[256] = {};
+   uint8_t reoqBuf[stadetail::kStaReoqBytes + 512] = {};
+@@ -349,9 +386,11 @@ void testStaHeJoinSequence()
+   Sta sta;
+   const uint8_t ssid[7] = {'t', 'e', 's', 't', '-', 'h', 'e'};
+   staBegin(sta, opt, env, 100);
+-  assert(staSetProfile(sta, ssid, 7, Sm8750WifiSecOpen, nullptr));
++  assert(staSetProfile(sta, ssid, 7, security, nullptr));
+ 
+   std::vector<uint32_t> cmds;
++  std::vector<uint32_t> params;
++  const uint32_t ops = reply == Reply::Missing ? ap.heOp.params : 0x19000021u;
+   uint32_t txCookie = 0, assocLen = 0;
+   uint64_t t = 100;
+   auto stepCmd = [&](std::vector<uint8_t> &msg) {
+@@ -362,11 +401,23 @@ void testStaHeJoinSequence()
+     if (id == kWmiCmdVdevSetParam) {
+       uint32_t sz = 0;
+       const uint8_t *p = wmiFind(tlvs, left, kWmiTagVdevSetParamCmd, &sz);
+-      if (p && wmiGet(p, 1) == kWmiVdevParamSetHeMuMode) {
++      assert(p && sz == 12);
++      params.push_back(wmiGet(p, 1));
++      if (wmiGet(p, 1) == kWmiVdevParamSetHeMuMode) {
+         // Must arrive before PEER_ASSOC.
+         for (uint32_t prev : cmds) assert(prev != kWmiCmdPeerAssoc);
+         assert(wmiGet(p, 2) == sta.phy.heMuMode);
++      } else if (wmiGet(p, 1) == 0x7e) {
++        assert(sta.vdevUp && !sta.authorized && wmiGet(p, 2) == 3);
++      } else {
++        assert(sta.vdevUp && !sta.authorized && wmiGet(p, 1) == 0x8003 && wmiGet(p, 2) == ops);
+       }
++    } else if (id == kWmiCmdPeerSetParam) {
++      uint32_t sz = 0;
++      const auto *p = wmiFind(tlvs, left, kWmiTagPeerSetParamCmd, &sz);
++      assert(p && sz == 20 && !std::memcmp(p + 4, ap.bssid, 6));
++      params.push_back(wmiGet(p, 3));
++      if (wmiGet(p, 3) == 1) assert(!sta.vdevUp && wmiGet(p, 4) == 0);
+     } else if (id == kWmiCmdVdevStart) {
+       uint8_t resp[4 + 4 + 6 * 4] = {};
+       auto put32 = [](uint8_t *p, uint32_t v) {
+@@ -401,6 +452,21 @@ void testStaHeJoinSequence()
+         assocLen = wmiGet(mc, 5);
+         ans[0] = uint8_t(kDot11FcTypeManagement | kDot11AssocResponse);
+         ans[kDot11HeaderBytes + 4] = 5;  // AID = 5
++        if (reply != Reply::Missing) {
++          HeCaps he = ap.he;
++          if (reply == Reply::Narrow) he.phy[0] &= ~kHePhyCap0Bw160;
++          if (reply == Reply::NoWideRx) he.rx[1] = 0xffff;
++          if (reply == Reply::NoWideTx) he.tx[1] = 0xffff;
++          if (reply == Reply::SingleStream) he.tx[1] = 0xfffe;
++          ans.push_back(kHeExtensionId);
++          ans.push_back(uint8_t(heIeSize(he)));
++          const size_t start = ans.size();
++          ans.resize(start + heIeSize(he));
++          heWriteCap(ans.data() + start, he);
++          ans.insert(ans.end(), {kHeExtensionId, 7, kHeExtOpId, 0x21, 0, 0, 0x19, 0xfc, 0xff});
++          if (reply == Reply::NarrowOperation)
++            ans.insert(ans.end(), {kDot11ElementVhtOperation, 5, 1, ap.vhtOp[1], 0, 0xfc, 0xff});
++        }
+       }
+       uint8_t rxBuf[192] = {};
+       const uint32_t paddedAns = (uint32_t(ans.size()) + 3u) & ~3u;
+@@ -410,6 +476,25 @@ void testStaHeJoinSequence()
+       std::memcpy(rxBuf + 4 + 12 * 4 + 4, ans.data(), ans.size());
+       staOnEvent(sta, kWmiEvtMgmtRx, rxBuf, 4 + 12 * 4 + 4 + paddedAns, t);
+     } else if (id == kWmiCmdPeerAssoc) {
++      uint32_t sz = 0;
++      const auto *peer = wmiFind(tlvs, left, kWmiTagPeerAssocCmd, &sz);
++      assert(peer && sz == 62 * 4);
++      const auto flags = wmiGet(peer, 5);
++      assert(bool(flags & kWmiPeerFlagNeedPtk4Way) == wpa2);
++      assert(bool(flags & kWmiPeerFlagAuth) == !wpa2);
++      assert(flags & kWmiPeerFlag40);
++      assert(bool(flags & kWmiPeerFlag80) == !wide && bool(flags & kWmiPeerFlag160Mhz) == wide);
++      assert(wmiGet(peer, 14) == (wide ? kWmiModeHe160 : kWmiModeHe80));
++      assert(wmiGet(peer, 12) == (reply == Reply::SingleStream ? 1u : 2u));
++      const uint32_t overrideNss = reply == Reply::SingleStream ? 0x80000000u : 0x80000001u;
++      assert(wmiGet(peer, 19) == (wide ? overrideNss : 0u));
++      assert(wmiGet(peer, 31) == (ops & 0x00ffffffu));
++      assert(bool(wmiGet(peer, 32) & kHePhyCap0Bw160) == wide);
++      assert(wmiGet(peer, 35) == (wide ? 2u : 1u));
++      const auto *rates = wmiFind(tlvs, left, kWmiTagArrayStruct, &sz);
++      assert(rates && sz == (wide ? 24u : 12u));
++      for (unsigned pos = 0; pos < sz / 4; pos += 3)
++        assert(wmiGet(rates, pos + 1) != 0xffff && wmiGet(rates, pos + 2) != 0xffff);
+       uint8_t conf[4 + 3 * 4] = {};
+       auto put32 = [](uint8_t *p, uint32_t v) {
+         for (unsigned i = 0; i < 4; ++i) p[i] = uint8_t(v >> (8 * i));
+@@ -424,30 +509,57 @@ void testStaHeJoinSequence()
+     staRun(sta, t);
+     if (sta.outLength) {
+       std::vector<uint8_t> m(sta.out, sta.out + sta.outLength);
++      staRun(sta, t + 1); // backpressure must not advance or replace the command
++      assert(sta.outLength == m.size() && !std::memcmp(sta.out, m.data(), m.size()));
+       staSent(sta, t);
+       stepCmd(m);
+     }
+   }
+   assert(sta.step == kStaAssociated);
+   assert(sta.heMuSent && sta.peerAssocSent);
+-  const uint32_t expectedVht = ownVhtCapFromFw(0x339b79f2u);
+-  assert(sta.phy.ownVhtCap == expectedVht);
++  assert(sta.rsn == wpa2 && sta.authorized == !wpa2);
++  std::vector<uint32_t> expectedParams = {0x8002, 1, 0x7e, 0x8003};
++  std::vector<uint32_t> tail = {kWmiCmdVdevSetParam, kWmiCmdPeerAssoc, kWmiCmdPeerSetParam,
++                                kWmiCmdVdevUp, kWmiCmdVdevSetParam, kWmiCmdVdevSetParam};
++  if (!wpa2) {
++    expectedParams.push_back(3);  // only an open station authorizes before the handshake
++    tail.push_back(kWmiCmdPeerSetParam);
++  }
++  assert(params == expectedParams);
++  assert(cmds.size() >= tail.size() && std::equal(tail.rbegin(), tail.rend(), cmds.rbegin()));
++  assert(phyMetrics(sta.phy, ap).bandwidthMhz == (wide ? 160 : 80));
++  assert(sta.phy.centerFreq == 5000u + 5u * ap.vhtOp[1]);
++  assert(sta.phy.centerFreq2 == (wide ? 5000u + 5u * (first + 14) : 0u));
++  const uint32_t expectedVht = ownVhtCapFromFw(radio.vht5);
+   // Inspect serialized wire Assoc Request in assocBuf to verify VHT Capabilities Info carries heRadio->vht5.
+   assert(assocLen > kDot11HeaderBytes + 4 && assocLen <= sizeof assocBuf);
+-  bool foundVhtIe = false;
++  bool foundVhtIe = false, foundChannels = false, foundRsn = false;
+   for (uint32_t pos = kDot11HeaderBytes + 4; pos + 2 <= assocLen;) {
+     const uint8_t ieId = assocBuf[pos], ieLen = assocBuf[pos + 1];
+     assert(pos + 2 + ieLen <= assocLen);
+-    if (ieId == kDot11ElementVhtCap) {
++    if (ieId == kDot11ElementRsn) {
++      assert(ieLen == 20 && assocBuf[pos + 13] == kRsnCipherCcmp && assocBuf[pos + 19] == kRsnAkmPsk);
++      foundRsn = true;
++    } else if (ieId == kDot11ElementSupportedChannels) {
++      assert(ieLen >= 2 && (ieLen % 2) == 0);
++      bool hasActiveWide = false;
++      for (uint32_t j = 0; j < ieLen; j += 2) {
++        if (assocBuf[pos + 2 + j] == first && assocBuf[pos + 3 + j] == 8) hasActiveWide = true;
++      }
++      if (wpa2) assert(ieLen == 2);
++      else assert(ieLen == 4);  // 36..64 and 100..128 from active regulatory domain
++      assert(hasActiveWide);
++      foundChannels = true;
++    } else if (ieId == kDot11ElementVhtCap) {
+       assert(ieLen == kDot11VhtCapBytes);
+       const uint32_t wireVht = uint32_t(assocBuf[pos + 2]) | uint32_t(assocBuf[pos + 3]) << 8 |
+                                uint32_t(assocBuf[pos + 4]) << 16 | uint32_t(assocBuf[pos + 5]) << 24;
+-      assert(wireVht == expectedVht);
++      assert(wireVht == expectedVht && (wireVht & 0x4c) == (wpa2 ? 0x40u : 0x44u));
+       foundVhtIe = true;
+     }
+     pos += 2u + ieLen;
+   }
+-  assert(foundVhtIe);
++  assert(foundVhtIe && foundChannels && foundRsn == wpa2);
+ }
+ 
+ void testScanAddMergesHe()
+@@ -505,6 +617,13 @@ int main()
+   testScanParseAndChoice();
+   testScanAddMergesHe();
+   testAssocIeAndWmiBuilders();
+-  testStaHeJoinSequence();
++  for (auto reply : {Reply::Wide, Reply::SingleStream, Reply::Narrow, Reply::Missing,
++                     Reply::NoWideRx, Reply::NoWideTx, Reply::NarrowOperation})
++    testStaHeJoinSequence(reply);
++  testStaHeJoinSequence(Reply::Wide, 52);
++  testStaHeJoinSequence(Reply::Wide, 100);
++  testStaHeJoinSequence(Reply::Wide, 116);
++  testStaHeJoinSequence(Reply::Wide, 36, Sm8750WifiSecWpa2Psk);
++  testStaHeJoinSequence(Reply::NoWideTx, 36, Sm8750WifiSecWpa2Psk);
+   return 0;
+ }
 diff --git a/drivers/soc/wifi/tooling/awdl-abi.py b/drivers/soc/wifi/tooling/awdl-abi.py
 index 7e3b402..99679dc 100755
 --- a/drivers/soc/wifi/tooling/awdl-abi.py
@@ -3896,334 +4399,3 @@ index 7e3b402..99679dc 100755
          elif args.command == 'check-kc':
              if len(args.paths) != 1:
                  sys.exit('check-kc requires KC.bin')
-diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHe.h b/drivers/soc/wifi/Sm8750Wifi/WifiHe.h
-index 2522e43..94361d7 100644
---- a/drivers/soc/wifi/Sm8750Wifi/WifiHe.h
-+++ b/drivers/soc/wifi/Sm8750Wifi/WifiHe.h
-@@ -156,6 +156,8 @@ inline const char *wmiHeRadioCaps(HeRadio &r, const uint8_t *v, uint32_t bytes)
-   const unsigned tx = unsigned(__builtin_popcount(r.txChains));
-   const unsigned rx = unsigned(__builtin_popcount(r.rxChains));
-   if (!tx || !rx || tx > 2 || rx > 2) return "chains";
-+  // HE PHY byte 5 bits 0..2 encode sounding dimensions up to 80 MHz, minus one.
-+  c.phy[5] = uint8_t((c.phy[5] & ~0x07u) | (tx - 1));
-   c.rx[0] = wmiHeMcs(uint16_t(r.mcs), rx);
-   c.tx[0] = wmiHeMcs(uint16_t(r.mcs), tx);
-   if (c.rx[0] == 0xffff || c.tx[0] == 0xffff) return "mcs80";
-diff --git a/drivers/soc/wifi/Sm8750Wifi/WifiHtVht.h b/drivers/soc/wifi/Sm8750Wifi/WifiHtVht.h
-index 78a5d35..d41b74d 100644
---- a/drivers/soc/wifi/Sm8750Wifi/WifiHtVht.h
-+++ b/drivers/soc/wifi/Sm8750Wifi/WifiHtVht.h
-@@ -31,10 +31,13 @@ constexpr uint16_t kOwnVhtMcsMap = 0xfffa;  // streams 1 and 2: MCS 0-9; 3-8: no
- inline uint32_t ownVhtCapFromFw(uint32_t fwVhtCaps)
- {
-   if (!fwVhtCaps) return kOwnVhtCap;
--  uint32_t cap = fwVhtCaps & (kDot11VhtCapMaxMpduMask | kDot11VhtCapRxLdpc | kDot11VhtCapSgi80 | kDot11VhtCapAmpduMask);
-+  uint32_t cap = fwVhtCaps & (kDot11VhtCapMaxMpduMask | kDot11VhtCapRxLdpc | kDot11VhtCapSgi80 |
-+                              kDot11VhtCapSgi160 | kDot11VhtCapAmpduMask);
-   if ((cap & kDot11VhtCapMaxMpduMask) == kDot11VhtCapMaxMpduMask)
-     cap = (cap & ~kDot11VhtCapMaxMpduMask) | kDot11VhtCapMaxMpdu11454;  // code 3 is reserved in IEEE 802.11ac
-   if (fwVhtCaps & kDot11VhtCapRxStbcMask) cap |= kDot11VhtCapRxStbc1;
-+  const uint32_t width = fwVhtCaps & kDot11VhtCapWidthMask;
-+  if (width == kDot11VhtCap160 || width == kDot11VhtCap160And80p80) cap |= kDot11VhtCap160;
-   return cap;
- }
-
-@@ -89,7 +92,8 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
- {
-   using namespace phydetail;
-   PhyChoice c;
--  c.ownVhtCap = ownVhtCapFromFw(fwVhtCaps);
-+  // VHT-only joins top out at 80 MHz. Restore wide capabilities only on a selected HE160 channel.
-+  c.ownVhtCap = ownVhtCapFromFw(fwVhtCaps) & ~(kDot11VhtCapWidthMask | kDot11VhtCapSgi160);
-   c.phyMode = band5 ? kWmiModeLegacy5 : kWmiModeLegacy24;
-   if (wish == kPhyLegacy) return c;
-   if (!net.htCapSeen || !net.htOpSeen) {
-@@ -282,7 +286,8 @@ inline PhyChoice phyChoose(const ScanEntry &net, uint32_t wish, uint32_t chains,
-     c.phyMode = kWmiModeHe160;
-     c.centerFreq = centers.primary80;
-     c.centerFreq2 = centers.wide;
--    c.peerFlags |= kWmiPeerFlagHe | kWmiPeerFlag80 | kWmiPeerFlag160Mhz;
-+    c.ownVhtCap = ownVhtCapFromFw(vhtCaps);
-+    c.peerFlags = (c.peerFlags & ~kWmiPeerFlag80) | kWmiPeerFlagHe | kWmiPeerFlag160Mhz;
-     c.wideNss = wideNss;
-     c.peerHeMcsCount = 2;
-     c.heBwRxNssOverride = (1u << 31) | ((wideNss - 1u) & 7u);
-diff --git a/drivers/soc/wifi/tests/he.cpp b/drivers/soc/wifi/tests/he.cpp
-index 7ce830c..8536920 100644
---- a/drivers/soc/wifi/tests/he.cpp
-+++ b/drivers/soc/wifi/tests/he.cpp
-@@ -155,6 +155,7 @@ void testServiceReadyExt()
-   assert(sr.heRadio.vht5 == 0x339b79f2u);
-   assert((sr.heRadio.caps.phy[0] & (kHePhyCap0Bw80 | kHePhyCap0Bw160)) == (kHePhyCap0Bw80 | kHePhyCap0Bw160));
-   assert(sr.heRadio.caps.rx[0] == 0xfffau && sr.heRadio.caps.rx[1] == 0xfffau);
-+  assert((sr.heRadio.caps.phy[5] & 7u) == 1u);
-   assert(sr.heRadio.caps.mac[0] == 0x01u && sr.heRadio.caps.mac[1] == 0x00u && sr.heRadio.caps.mac[4] == 0x40u &&
-          sr.heRadio.caps.mac[5] == 0x44u);
-   assert(sr.heRadio.covers(5210, 80));
-@@ -168,6 +169,13 @@ void testServiceReadyExt()
-   assert(wmiHeWideNss(0x1u, 2) == 1u);
-   assert(wmiHeWideNss(0x5u, 2) == 2u);
-   assert(wmiHeWideNss(0x3u, 2) == 0u);  // 3/4 ratio unsupported
-+
-+  auto row = makeMacRow(1, 1, 1, 1u << 5, 2, 3, 5180, 5825, 5);
-+  row[20] = 2;  // only the second TX chain is populated
-+  row[26] |= 0xff00u;
-+  HeRadio single;
-+  assert(!wmiHeRadioCaps(single, reinterpret_cast<const uint8_t *>(row.data()), uint32_t(row.size() * 4)));
-+  assert(single.caps.phy[5] == 0xf8u);
- }
-
- }  // namespace
-diff --git a/drivers/soc/wifi/tests/he_assoc.cpp b/drivers/soc/wifi/tests/he_assoc.cpp
-index bf47bec..1f8eb65 100644
---- a/drivers/soc/wifi/tests/he_assoc.cpp
-+++ b/drivers/soc/wifi/tests/he_assoc.cpp
-@@ -7,6 +7,7 @@
- #include "WifiSta.h"
- #include "WifiWmi.h"
-
-+#include <algorithm>
- #include <cassert>
- #include <cstdint>
- #include <cstring>
-@@ -163,6 +164,17 @@ void testScanParseAndChoice()
-   assert(c160.bw160 && c160.bw80);
-   assert(c160.phyMode == kWmiModeHe160);
-   assert(c160.centerFreq == 5210 && c160.centerFreq2 == 5250);
-+  assert((c160.peerFlags & kWmiPeerFlag40) && !(c160.peerFlags & kWmiPeerFlag80));
-+  assert((ownVhtCapFromFw(0x44) & 0x4c) == 0x44);
-+  assert((ownVhtCapFromFw(0x48) & 0x4c) == 0x44); // discard 80+80, retain contiguous 160
-+  assert((ownVhtCapFromFw(0x04) & 0x4c) == 0x04);
-+  assert((c160.ownVhtCap & 0x4c) == 0x40); // SGI160 alone does not grant VHT160 width
-+  assert(!(phyChoose(ap160, kPhyVht, 2, true, 5180, 0x44).ownVhtCap & 0x4c));
-+  Sta invalid;
-+  invalid.phy = c160;
-+  invalid.assocAnswer.he = ap160.he;
-+  invalid.assocAnswer.he.tx[0] = 0xffff;
-+  assert(!stadetail::confirmHePeer(invalid));
-   assert((c160.peerFlags & (kWmiPeerFlagHe | kWmiPeerFlag160Mhz)) == (kWmiPeerFlagHe | kWmiPeerFlag160Mhz));
-   assert(c160.nss == 2 && c160.wideNss == 2 && c160.peerHeMcsCount == 2);
-   assert(c160.heBwRxNssOverride == 0x80000001u);
-@@ -313,19 +325,44 @@ void testAssocIeAndWmiBuilders()
-          wmiGet(heArr, 5) == c.peerHe.tx[1]);
- }
-
--void testStaHeJoinSequence()
-+enum class Reply { Wide, SingleStream, Narrow, Missing, NoWideRx, NoWideTx, NarrowOperation };
-+
-+void testStaHeJoinSequence(Reply reply, uint8_t primary = 36, uint8_t security = Sm8750WifiSecOpen)
- {
--  const auto frame = buildHeBeacon(true);
-+  const bool wpa2 = security == Sm8750WifiSecWpa2Psk;
-+  auto frame = buildHeBeacon(true);
-+  if (wpa2) {
-+    frame[kDot11HeaderBytes + 10] = 0x31;
-+    frame[kDot11HeaderBytes + 11] = 0x15;
-+    frame.insert(frame.end(), {kDot11ElementRsn, 20, 1, 0, 0, 0x0f, 0xac, kRsnCipherCcmp,
-+                               1, 0, 0, 0x0f, 0xac, kRsnCipherCcmp, 1, 0, 0, 0x0f, 0xac, kRsnAkmPsk, 0, 0});
-+  }
-   ScanListWith<4> scan;
-   bool isProbe = false;
-   assert(wmiParseBeacon(scan.entries[0], frame.data(), uint32_t(frame.size()), isProbe));
--  scan.entries[0].capability &= uint16_t(~kDot11CapPrivacy);  // open AP for sequence test
--  scan.entries[0].freq = 5180;
--  scan.entries[0].rssi = -45;
-+  const bool wide = reply == Reply::Wide || reply == Reply::SingleStream;
-+  const uint8_t first = primary >= 100 ? 100 : 36;
-+  ScanEntry &ap = scan.entries[0];
-+  if (!wpa2) ap.capability = kDot11CapEss | kDot11CapSpectrumMgmt;
-+  ap.freq = 5000 + 5 * primary;
-+  ap.htPrimary = ap.htOp[0] = primary;
-+  ap.vhtOp[1] = ap.heOp.vht[1] = primary + 6;
-+  ap.vhtOp[2] = ap.heOp.vht[2] = first + 14;
-+  ap.rssi = -45;
-   scan.count = 1;
-
--  const HeRadio radio = makeHeRadio(true);
--  const RegDomain reg = makeReg5g(true);
-+  HeRadio radio = makeHeRadio(true);
-+  RegDomain reg = makeReg5g(true);
-+  if (wpa2) {
-+    // Exercise the firmware sample with SGI160 but no VHT width bits on the split 5 GHz band.
-+    reg.alpha2[0] = 'C';
-+    reg.alpha2[1] = 'N';
-+    reg.rule[0] = {5170, 5250, 160, 20, 0};
-+    reg.rule[1] = {5250, 5330, 160, 20, kRegRuleFlagRadar};
-+  } else {
-+    radio.vht5 |= kDot11VhtCap160;
-+    reg.rule[reg.ruleCount++] = {5490, 5650, 160, 24, kRegRuleFlagRadar};
-+  }
-   uint8_t ownMac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02};
-   uint8_t authBuf[256] = {}, assocBuf[512] = {}, deauthBuf[256] = {};
-   uint8_t reoqBuf[stadetail::kStaReoqBytes + 512] = {};
-@@ -349,9 +386,11 @@ void testStaHeJoinSequence()
-   Sta sta;
-   const uint8_t ssid[7] = {'t', 'e', 's', 't', '-', 'h', 'e'};
-   staBegin(sta, opt, env, 100);
--  assert(staSetProfile(sta, ssid, 7, Sm8750WifiSecOpen, nullptr));
-+  assert(staSetProfile(sta, ssid, 7, security, nullptr));
-
-   std::vector<uint32_t> cmds;
-+  std::vector<uint32_t> params;
-+  const uint32_t ops = reply == Reply::Missing ? ap.heOp.params : 0x19000021u;
-   uint32_t txCookie = 0, assocLen = 0;
-   uint64_t t = 100;
-   auto stepCmd = [&](std::vector<uint8_t> &msg) {
-@@ -362,11 +401,23 @@ void testStaHeJoinSequence()
-     if (id == kWmiCmdVdevSetParam) {
-       uint32_t sz = 0;
-       const uint8_t *p = wmiFind(tlvs, left, kWmiTagVdevSetParamCmd, &sz);
--      if (p && wmiGet(p, 1) == kWmiVdevParamSetHeMuMode) {
-+      assert(p && sz == 12);
-+      params.push_back(wmiGet(p, 1));
-+      if (wmiGet(p, 1) == kWmiVdevParamSetHeMuMode) {
-         // Must arrive before PEER_ASSOC.
-         for (uint32_t prev : cmds) assert(prev != kWmiCmdPeerAssoc);
-         assert(wmiGet(p, 2) == sta.phy.heMuMode);
-+      } else if (wmiGet(p, 1) == 0x7e) {
-+        assert(sta.vdevUp && !sta.authorized && wmiGet(p, 2) == 3);
-+      } else {
-+        assert(sta.vdevUp && !sta.authorized && wmiGet(p, 1) == 0x8003 && wmiGet(p, 2) == ops);
-       }
-+    } else if (id == kWmiCmdPeerSetParam) {
-+      uint32_t sz = 0;
-+      const auto *p = wmiFind(tlvs, left, kWmiTagPeerSetParamCmd, &sz);
-+      assert(p && sz == 20 && !std::memcmp(p + 4, ap.bssid, 6));
-+      params.push_back(wmiGet(p, 3));
-+      if (wmiGet(p, 3) == 1) assert(!sta.vdevUp && wmiGet(p, 4) == 0);
-     } else if (id == kWmiCmdVdevStart) {
-       uint8_t resp[4 + 4 + 6 * 4] = {};
-       auto put32 = [](uint8_t *p, uint32_t v) {
-@@ -401,6 +452,21 @@ void testStaHeJoinSequence()
-         assocLen = wmiGet(mc, 5);
-         ans[0] = uint8_t(kDot11FcTypeManagement | kDot11AssocResponse);
-         ans[kDot11HeaderBytes + 4] = 5;  // AID = 5
-+        if (reply != Reply::Missing) {
-+          HeCaps he = ap.he;
-+          if (reply == Reply::Narrow) he.phy[0] &= ~kHePhyCap0Bw160;
-+          if (reply == Reply::NoWideRx) he.rx[1] = 0xffff;
-+          if (reply == Reply::NoWideTx) he.tx[1] = 0xffff;
-+          if (reply == Reply::SingleStream) he.tx[1] = 0xfffe;
-+          ans.push_back(kHeExtensionId);
-+          ans.push_back(uint8_t(heIeSize(he)));
-+          const size_t start = ans.size();
-+          ans.resize(start + heIeSize(he));
-+          heWriteCap(ans.data() + start, he);
-+          ans.insert(ans.end(), {kHeExtensionId, 7, kHeExtOpId, 0x21, 0, 0, 0x19, 0xfc, 0xff});
-+          if (reply == Reply::NarrowOperation)
-+            ans.insert(ans.end(), {kDot11ElementVhtOperation, 5, 1, ap.vhtOp[1], 0, 0xfc, 0xff});
-+        }
-       }
-       uint8_t rxBuf[192] = {};
-       const uint32_t paddedAns = (uint32_t(ans.size()) + 3u) & ~3u;
-@@ -410,6 +476,25 @@ void testStaHeJoinSequence()
-       std::memcpy(rxBuf + 4 + 12 * 4 + 4, ans.data(), ans.size());
-       staOnEvent(sta, kWmiEvtMgmtRx, rxBuf, 4 + 12 * 4 + 4 + paddedAns, t);
-     } else if (id == kWmiCmdPeerAssoc) {
-+      uint32_t sz = 0;
-+      const auto *peer = wmiFind(tlvs, left, kWmiTagPeerAssocCmd, &sz);
-+      assert(peer && sz == 62 * 4);
-+      const auto flags = wmiGet(peer, 5);
-+      assert(bool(flags & kWmiPeerFlagNeedPtk4Way) == wpa2);
-+      assert(bool(flags & kWmiPeerFlagAuth) == !wpa2);
-+      assert(flags & kWmiPeerFlag40);
-+      assert(bool(flags & kWmiPeerFlag80) == !wide && bool(flags & kWmiPeerFlag160Mhz) == wide);
-+      assert(wmiGet(peer, 14) == (wide ? kWmiModeHe160 : kWmiModeHe80));
-+      assert(wmiGet(peer, 12) == (reply == Reply::SingleStream ? 1u : 2u));
-+      const uint32_t overrideNss = reply == Reply::SingleStream ? 0x80000000u : 0x80000001u;
-+      assert(wmiGet(peer, 19) == (wide ? overrideNss : 0u));
-+      assert(wmiGet(peer, 31) == (ops & 0x00ffffffu));
-+      assert(bool(wmiGet(peer, 32) & kHePhyCap0Bw160) == wide);
-+      assert(wmiGet(peer, 35) == (wide ? 2u : 1u));
-+      const auto *rates = wmiFind(tlvs, left, kWmiTagArrayStruct, &sz);
-+      assert(rates && sz == (wide ? 24u : 12u));
-+      for (unsigned pos = 0; pos < sz / 4; pos += 3)
-+        assert(wmiGet(rates, pos + 1) != 0xffff && wmiGet(rates, pos + 2) != 0xffff);
-       uint8_t conf[4 + 3 * 4] = {};
-       auto put32 = [](uint8_t *p, uint32_t v) {
-         for (unsigned i = 0; i < 4; ++i) p[i] = uint8_t(v >> (8 * i));
-@@ -424,30 +509,50 @@ void testStaHeJoinSequence()
-     staRun(sta, t);
-     if (sta.outLength) {
-       std::vector<uint8_t> m(sta.out, sta.out + sta.outLength);
-+      staRun(sta, t + 1); // backpressure must not advance or replace the command
-+      assert(sta.outLength == m.size() && !std::memcmp(sta.out, m.data(), m.size()));
-       staSent(sta, t);
-       stepCmd(m);
-     }
-   }
-   assert(sta.step == kStaAssociated);
-   assert(sta.heMuSent && sta.peerAssocSent);
--  const uint32_t expectedVht = ownVhtCapFromFw(0x339b79f2u);
--  assert(sta.phy.ownVhtCap == expectedVht);
-+  assert(sta.rsn == wpa2 && sta.authorized == !wpa2);
-+  std::vector<uint32_t> expectedParams = {0x8002, 1, 0x7e, 0x8003};
-+  std::vector<uint32_t> tail = {kWmiCmdVdevSetParam, kWmiCmdPeerAssoc, kWmiCmdPeerSetParam,
-+                                kWmiCmdVdevUp, kWmiCmdVdevSetParam, kWmiCmdVdevSetParam};
-+  if (!wpa2) {
-+    expectedParams.push_back(3);  // only an open station authorizes before the handshake
-+    tail.push_back(kWmiCmdPeerSetParam);
-+  }
-+  assert(params == expectedParams);
-+  assert(cmds.size() >= tail.size() && std::equal(tail.rbegin(), tail.rend(), cmds.rbegin()));
-+  assert(phyMetrics(sta.phy, ap).bandwidthMhz == (wide ? 160 : 80));
-+  assert(sta.phy.centerFreq == 5000u + 5u * ap.vhtOp[1]);
-+  assert(sta.phy.centerFreq2 == (wide ? 5000u + 5u * (first + 14) : 0u));
-+  const uint32_t expectedVht = ownVhtCapFromFw(radio.vht5);
-   // Inspect serialized wire Assoc Request in assocBuf to verify VHT Capabilities Info carries heRadio->vht5.
-   assert(assocLen > kDot11HeaderBytes + 4 && assocLen <= sizeof assocBuf);
--  bool foundVhtIe = false;
-+  bool foundVhtIe = false, foundChannels = false, foundRsn = false;
-   for (uint32_t pos = kDot11HeaderBytes + 4; pos + 2 <= assocLen;) {
-     const uint8_t ieId = assocBuf[pos], ieLen = assocBuf[pos + 1];
-     assert(pos + 2 + ieLen <= assocLen);
--    if (ieId == kDot11ElementVhtCap) {
-+    if (ieId == kDot11ElementRsn) {
-+      assert(ieLen == 20 && assocBuf[pos + 13] == kRsnCipherCcmp && assocBuf[pos + 19] == kRsnAkmPsk);
-+      foundRsn = true;
-+    } else if (ieId == kDot11ElementSupportedChannels) {
-+      assert(ieLen == 2 && assocBuf[pos + 2] == first && assocBuf[pos + 3] == 8);
-+      foundChannels = true;
-+    } else if (ieId == kDot11ElementVhtCap) {
-       assert(ieLen == kDot11VhtCapBytes);
-       const uint32_t wireVht = uint32_t(assocBuf[pos + 2]) | uint32_t(assocBuf[pos + 3]) << 8 |
-                                uint32_t(assocBuf[pos + 4]) << 16 | uint32_t(assocBuf[pos + 5]) << 24;
--      assert(wireVht == expectedVht);
-+      assert(wireVht == expectedVht && (wireVht & 0x4c) == (wpa2 ? 0x40u : 0x44u));
-       foundVhtIe = true;
-     }
-     pos += 2u + ieLen;
-   }
--  assert(foundVhtIe);
-+  assert(foundVhtIe && foundChannels && foundRsn == wpa2);
- }
-
- void testScanAddMergesHe()
-@@ -505,6 +610,13 @@ int main()
-   testScanParseAndChoice();
-   testScanAddMergesHe();
-   testAssocIeAndWmiBuilders();
--  testStaHeJoinSequence();
-+  for (auto reply : {Reply::Wide, Reply::SingleStream, Reply::Narrow, Reply::Missing,
-+                     Reply::NoWideRx, Reply::NoWideTx, Reply::NarrowOperation})
-+    testStaHeJoinSequence(reply);
-+  testStaHeJoinSequence(Reply::Wide, 52);
-+  testStaHeJoinSequence(Reply::Wide, 100);
-+  testStaHeJoinSequence(Reply::Wide, 116);
-+  testStaHeJoinSequence(Reply::Wide, 36, Sm8750WifiSecWpa2Psk);
-+  testStaHeJoinSequence(Reply::NoWideTx, 36, Sm8750WifiSecWpa2Psk);
-   return 0;
- }
-diff --git a/drivers/soc/wifi/Sm8750Wifi/tests/phy_host.cpp b/drivers/soc/wifi/Sm8750Wifi/tests/phy_host.cpp
-index 3401288..862bc8c 100644
---- a/drivers/soc/wifi/Sm8750Wifi/tests/phy_host.cpp
-+++ b/drivers/soc/wifi/Sm8750Wifi/tests/phy_host.cpp
-@@ -140,7 +140,7 @@ int main()
-     const uint32_t wcnFwVht = 0x339b79f2u;
-     const uint32_t expectedVht = kDot11VhtCapMaxMpdu11454 | kDot11VhtCapRxLdpc | kDot11VhtCapSgi80 | kDot11VhtCapRxStbc1 |
-                                  (7u << kDot11VhtCapAmpduShift);
--    CHECK(ownVhtCapFromFw(wcnFwVht) == expectedVht);
-+    CHECK(ownVhtCapFromFw(wcnFwVht) == (expectedVht | kDot11VhtCapSgi160));
-     CHECK((ownVhtCapFromFw(0x02000033u) & kDot11VhtCapMaxMpduMask) == kDot11VhtCapMaxMpdu11454);
-     CHECK(((ownVhtCapFromFw(0x02000031u) & kDot11VhtCapAmpduMask) >> kDot11VhtCapAmpduShift) == 4u);
-     const PhyChoice vhtFw = phyChoose(ap, kPhyVht, 2, true, 5180, wcnFwVht);

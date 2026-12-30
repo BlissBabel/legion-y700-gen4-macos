@@ -1886,6 +1886,7 @@ guards = [
   "patches/v1.0.0-elden/06-wifi.patch::token:gTxRecovery.observe",
   "patches/v1.0.0-elden/06-wifi.patch::token:Sm8750WifiTxRecoveryV2",
   "patches/v1.0.0-elden/06-wifi.patch::token:deadline = restartAfter;",
+  "patches/v1.0.0-elden/06-wifi.patch::token:txRecoveryDeauth",
   "patches/v1.0.0-elden/06-wifi.patch::token:testTqmReasons",
   "patches/v1.0.0-elden/06-wifi.patch::token:HiddenInterface",
   "patches/v1.0.0-elden/08-build-tools-and-signing.patch::token:Sm8750SkywalkPacketPool",
@@ -2114,5 +2115,7 @@ guards = [
   "run_upstream_host_tests.sh::suite:wifi_sta_host",
   "patches/v1.0.0-elden/06-wifi.patch::token:confirmHePeer(s)",
   "patches/v1.0.0-elden/06-wifi.patch::token:Sm8750WifiHePeerV1",
+  "patches/v1.0.0-elden/06-wifi.patch::token:channelTupleCount",
+  "patches/v1.0.0-elden/06-wifi.patch::token:tx_max_mcs_nss",
   "test_prebuilt_and_macos_assembly.py::test_driver_check_distinguishes_current_build_from_legacy_archive",
 ]
