@@ -23,6 +23,10 @@ from elden_wizard.firehose import FIREHOSE_CANDIDATES, first_valid_firehose, rea
 
 
 CONFIG = SCRIPTS.parent / "config/elden_config.toml"
+NVRAM_SECTORS = 2048
+NVRAM_BYTES = NVRAM_SECTORS * gpt.SECTOR_SIZE
+NVRAM_HEAD_SECTORS = 2
+NVRAM_MIN_START_SECTOR = 6_000_000
 
 
 def sha256(path: Path) -> str:
@@ -66,6 +70,68 @@ def stage_clean_gpt(stage: Path, primary: bytes, backup: bytes) -> Path:
     ET.indent(root)
     ET.ElementTree(root).write(xml, encoding="utf-8", xml_declaration=True)
     return xml
+
+
+def inspect_nvram_for_boot_guard_reset(primary: bytes, tail: bytes) -> dict:
+    """Validate LUN0 Primary+Backup GPT and locate the exact 8 MiB macos_nvram partition (Pitfall #151)."""
+    try:
+        info = gpt.inspect_lun0_gpt(primary)
+    except gpt.PartitionOverlap as exc:
+        raise gpt.PartitionOverlap(
+            f"检测到本机分区表存在重叠异常（{exc}），无法单独重置启动保护；请返回首页点「清理脏分区表（恢复原厂 16 分区布局）」后再重装。"
+        ) from exc
+    gpt.validate_backup_gpt(primary, tail, info)
+    nvram = next((p for p in info["partitions"] if p["name"] == "macos_nvram"), None)
+    if nvram is None:
+        raise ValueError("当前平板分区表中未找到 macos_nvram 启动保护分区（说明平板尚未安装 macOS，请返回首页点「给新平板装系统」）。")
+    if str(nvram["type_guid"]).upper() != str(gpt.GUID_MACOS_NVRAM).upper():
+        raise ValueError(
+            f"macos_nvram 分区类型 GUID 异常（{nvram['type_guid']}，预期 {gpt.GUID_MACOS_NVRAM}），已拒绝写入。"
+        )
+    start = int(nvram["first_lba"])
+    count = int(nvram["num_sectors"])
+    if start < NVRAM_MIN_START_SECTOR:
+        raise ValueError(f"macos_nvram 起始扇区 {start} 落入原厂保护区，已拒绝写入。")
+    if count != NVRAM_SECTORS:
+        raise ValueError(f"macos_nvram 容量异常（{count} 扇区，预期 {NVRAM_SECTORS} 扇区 = 8 MiB），已拒绝写入。")
+    return {
+        "sku_guess": info["sku_guess"],
+        "start_sector": start,
+        "end_sector": int(nvram["last_lba"]),
+        "num_sectors": count,
+        "type_guid": nvram["type_guid"],
+        "gpt_digest": hashlib.sha256(primary + tail).hexdigest(),
+    }
+
+
+def read_nvram_head(folder: Path, firehose: Path, qdl: str, start_sector: int, run) -> bytes:
+    """Read-only diagnostic snapshot of the first 8 KiB (2 boot-guard slots) of macos_nvram."""
+    if start_sector < NVRAM_MIN_START_SECTOR:
+        raise ValueError(f"Refusing to read macos_nvram below {NVRAM_MIN_START_SECTOR}: {start_sector}")
+    loader = stage_firehose_for_qdl(firehose, folder, dry_run=False)
+    head_name = "macos_nvram_head.bin"
+    try:
+        run([qdl, "-R", "-s", "ufs", loader, "read", f"0/{start_sector}+{NVRAM_HEAD_SECTORS}", head_name], cwd=folder)
+    finally:
+        (folder / loader).unlink(missing_ok=True)
+    head = (folder / head_name).read_bytes()
+    if len(head) != NVRAM_HEAD_SECTORS * gpt.SECTOR_SIZE:
+        raise ValueError(f"{head_name} 读取长度异常（{len(head)} B）。")
+    return head
+
+
+def stage_reset_boot_guard(stage: Path, primary: bytes, tail: bytes) -> tuple[Path, dict]:
+    """Stage an exact 8 MiB zeroed macos_nvram.img targeting ONLY this tablet's verified macos_nvram LBA."""
+    meta = inspect_nvram_for_boot_guard_reset(primary, tail)
+    nvram_img = stage / "macos_nvram.img"
+    with nvram_img.open("wb") as stream:
+        stream.truncate(NVRAM_BYTES)
+    root = ET.Element("data")
+    _program(root, "macos_nvram", nvram_img, 0, meta["start_sector"], NVRAM_SECTORS)
+    xml = stage / "reset_boot_guard.xml"
+    ET.indent(root)
+    ET.ElementTree(root).write(xml, encoding="utf-8", xml_declaration=True)
+    return xml, meta
 
 
 def stage_slot_cleanup(stage: Path, slot: str | None, gpt4: Path,
@@ -124,6 +190,7 @@ def stage_plan(stage: Path, slot: str, stock_boot: Path, gpt4: Path | None,
 def execute_plan(xml: Path, *, config: Path, qdl: str, firehose: Path | None,
                  serial: str, flash: bool, run, gpt4: Path | None = None,
                  clean_source: tuple[bytes, bytes] | None = None,
+                 nvram_source: tuple[bytes, bytes] | None = None,
                  recheck_slot: Callable[[], None] | None = None) -> None:
     stage = xml.parent
     targets = ET.parse(xml).findall("program")
@@ -132,11 +199,19 @@ def execute_plan(xml: Path, *, config: Path, qdl: str, firehose: Path | None,
     if clean_source is not None:
         if [item.get("label") for item in targets] != ["BackupGPT", "PrimaryGPT"]:
             raise ValueError("清理任务只能写入本机 LUN0 尾表和主表。")
+    elif nvram_source is not None:
+        if (
+            [item.get("label") for item in targets] != ["macos_nvram"]
+            or targets[0].get("physical_partition_number") != "0"
+            or targets[0].get("num_partition_sectors") != str(NVRAM_SECTORS)
+            or int(targets[0].get("start_sector", "0")) < NVRAM_MIN_START_SECTOR
+        ):
+            raise ValueError("启动保护重置任务只能写入本机 8 MiB macos_nvram 分区。")
     elif any(item.get("label") in ("boot_a", "boot_b") for item in targets):
         verify.append("--allow-boot-a")
     if gpt4:
         verify.extend(["--gpt4", str(gpt4)])
-    if len(targets) > 1:
+    if len(targets) > 1 or nvram_source is not None:
         verify.append("--custom-gpt")
     run(verify)
     if firehose is None:
@@ -162,11 +237,12 @@ def execute_plan(xml: Path, *, config: Path, qdl: str, firehose: Path | None,
     run([qdl, "-n", *args], cwd=stage)
     if not flash:
         return
-    if clean_source is not None:
+    if clean_source is not None or nvram_source is not None:
         from elden_wizard.backup import read_lun0_pair
+        expected_gpt = clean_source if clean_source is not None else nvram_source
         with tempfile.TemporaryDirectory(dir=stage) as tmp:
             live = read_lun0_pair(Path(tmp), stage / loader, qdl, run)
-        if live != clean_source:
+        if live != expected_gpt:
             raise ValueError("本机分区表与确认页不符，请返回重新读取。")
     if recheck_slot is not None:
         recheck_slot()
@@ -192,6 +268,8 @@ def main() -> None:
     parser.add_argument("--allow-stock-oem", action="store_true")
     parser.add_argument("--firehose", type=Path, default=os.getenv("ELDEN_FIREHOSE") or None)
     parser.add_argument("--serial", default=os.getenv("ELDEN_EDL_SERIAL", ""))
+    parser.add_argument("--reset-boot-guard", action="store_true",
+                        help="Reset ONLY 8 MiB macos_nvram Boot Guard counters (fixes 'macOS' returned: Not Found)")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     config = Path(os.getenv("ELDEN_CONFIG", CONFIG))
@@ -209,6 +287,33 @@ def main() -> None:
 
     def run(cmd, **kwargs):
         subprocess.run(cmd, check=True, **kwargs)
+
+    if args.reset_boot_guard:
+        qdl = shutil.which("qdl")
+        if not qdl and not args.dry_run:
+            raise FileNotFoundError("qdl")
+        with tempfile.TemporaryDirectory(dir=work, prefix="reset-nvram-") as tmp:
+            tmp_dir = Path(tmp)
+            if args.restore_gpt is not None and args.gpt_backup is not None:
+                primary = args.restore_gpt.read_bytes()
+                tail = args.gpt_backup.read_bytes()
+            else:
+                if fh is None:
+                    raise ValueError("Missing Firehose loader")
+                if not qdl:
+                    raise FileNotFoundError("qdl")
+                from elden_wizard.backup import read_lun0_pair
+                primary, tail = read_lun0_pair(tmp_dir, fh, qdl, run)
+            xml, meta = stage_reset_boot_guard(tmp_dir, primary, tail)
+            execute_plan(
+                xml, config=config, qdl=qdl or "qdl", firehose=fh if qdl else None,
+                serial=args.serial, flash=not args.dry_run, run=run, nvram_source=(primary, tail),
+            )
+            if args.dry_run:
+                print(f"[DRY-RUN PASS] Boot Guard reset verified for macos_nvram LBA {meta['start_sector']} (8 MiB)")
+            else:
+                print(f"PASS macos_nvram Boot Guard cleared (LBA {meta['start_sector']}, 8 MiB SHA-256 readback OK)")
+        return
 
     with tempfile.TemporaryDirectory(dir=work, prefix="restore-") as tmp:
         xml = stage_plan(Path(tmp), args.slot, args.boot_img or work / "boot.img", args.gpt4,

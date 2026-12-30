@@ -141,8 +141,15 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn('data-mode="clean_slot"', html)
         self.assertIn('data-mode="clean_gpt"', html)
         self.assertIn("preview_clean_gpt", html)
+        self.assertIn('data-mode="reset_boot_guard"', html)
+        self.assertIn("preview_reset_boot_guard", html)
+        self.assertIn('id="boot-guard-guide"', html)
+        self.assertIn('id="boot-guard-next-guide"', html)
+        self.assertIn("进不去 macOS / 提示 Not Found？一键修复", html)
+        self.assertIn("一键自动检测并修复", html)
+        self.assertIn("startJob('reset_boot_guard', { dry_run: false, confirm_flash: true, preview_id: data.job_id })", html)
         self.assertIn("app.cleanPreview?.slot_scan", html)
-        self.assertIn("if (isCleanup() && !app.cleanPreview) app.mode = 'tablet_installer'", html)
+        self.assertIn("if (isDirect9008Tool() && !app.cleanPreview) app.mode = 'tablet_installer'", html)
         self.assertIn("单系统 macOS 引导", html)
         self.assertNotIn("回收分区", html)
         self.assertNotIn("空间已释放", html)
@@ -443,6 +450,8 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
             ("clean_slot", {}),
             ("preview_clean_gpt", {}),
             ("clean_gpt", {"confirm_flash": True, "confirm_erase": True}),
+            ("preview_reset_boot_guard", {}),
+            ("reset_boot_guard", {"confirm_flash": True}),
             ("update_macos", {"ota_channel": "dbg3", "ssh_host": "user@tablet.local"}),
             ("tablet_installer", {"slot": "a", "unlocked_bl": False}),
             ("pc_install", {"preset": "android-linux-macos", "android_gib": 128, "linux_gib": 96, "include_linux_rootfs": True}),
@@ -949,6 +958,121 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
             self.assertIn("Backup GPT", result["error"])
             self.assertEqual(events.count("write"), 2)
 
+    def test_pitfall151_reset_boot_guard_preview_confirmation_and_nvram_only(self):
+        import shutil
+        import subprocess
+        import xml.etree.ElementTree as ET
+        from unittest import mock
+        import elden_gpt_carve as gpt
+        import elden_restore
+        from _gpt_fixtures import make_synthetic_stock_lun0_gpt
+
+        # Test on a carved dual-boot GPT (works across 256/512/1TB and custom layouts)
+        stock = make_synthetic_stock_lun0_gpt()
+        carved = gpt.carve_lun0_gpt(stock, userdata_gib=64)
+        source = (carved["primary_blob"], carved["backup_blob"])
+        nvram_start = carved["layout"]["macos_nvram"]["start_sector"]
+        self.assertEqual(carved["layout"]["macos_nvram"]["num_sectors"], 2048)
+
+        # Negative counterexamples: stock GPT without macos_nvram must be rejected
+        stock_primary, stock_backup = gpt.clean_stock_gpt_pair(carved["primary_blob"], carved["backup_blob"])
+        with self.assertRaisesRegex(ValueError, "macos_nvram"):
+            elden_restore.inspect_nvram_for_boot_guard_reset(stock_primary, stock_backup)
+
+        loader = self.work_dir / "prog_firehose_ddr.elf"
+        loader.write_bytes(make_loader())
+        cfg = {"firehose_path": str(loader)}
+        live = source
+        nvram_head = b"\x42" * 64 + bytes(8192 - 64)
+        events = []
+        bad_readback = False
+
+        def qdl(job, cmd, *, cwd=None, dry_run=False):
+            self.assertFalse(dry_run)
+            if cmd[0] == sys.executable:
+                self.assertIn("--custom-gpt", cmd)
+                self.assertNotIn("--allow-boot-a", cmd)
+                xml = Path(cmd[cmd.index("--xml") + 1])
+                progs = list(ET.parse(xml).getroot())
+                self.assertEqual([p.get("label") for p in progs], ["macos_nvram"])
+                self.assertEqual(progs[0].get("start_sector"), str(nvram_start))
+                self.assertEqual(progs[0].get("num_partition_sectors"), "2048")
+                subprocess.run(cmd, check=True, capture_output=True)
+                events.append("verify")
+                return
+            if cmd[-1] == "read_lun0.xml":
+                self.assertIn("-R", cmd)
+                items = ET.parse(cwd / cmd[-1]).getroot()
+                for item, blob in zip(items, live):
+                    (cwd / item.get("filename")).write_bytes(blob)
+                events.append("read_gpt")
+                return
+            if "read" in cmd and "write" not in cmd:
+                self.assertIn("-R", cmd)
+                self.assertEqual(cmd[cmd.index("read"):], ["read", f"0/{nvram_start}+2", "macos_nvram_head.bin"])
+                (cwd / "macos_nvram_head.bin").write_bytes(nvram_head)
+                events.append("read_nvram")
+                return
+            # Final write MUST NOT pass -R (auto-reboots straight into UniXNU -> macOS)
+            self.assertNotIn("-R", cmd)
+            self.assertEqual(cmd[cmd.index("write"):], [
+                "write", f"0/{nvram_start}", "macos_nvram.img",
+                "read", f"0/{nvram_start}+2048", "readback_macos_nvram.img",
+            ])
+            nvram_bytes = (cwd / "macos_nvram.img").read_bytes()
+            self.assertEqual(len(nvram_bytes), 8 * 1024 * 1024)
+            self.assertEqual(nvram_bytes, bytes(8 * 1024 * 1024))
+            if "-n" in cmd:
+                events.append("dry")
+            else:
+                self.assertEqual(events[-3:], ["verify", "dry", "read_gpt"])
+                events.append("write")
+            rb = cwd / "readback_macos_nvram.img"
+            self.assertFalse(rb.exists())
+            shutil.copyfile(cwd / "macos_nvram.img", rb)
+            if bad_readback and "-n" not in cmd:
+                rb.write_bytes(b"corrupt")
+
+        with mock.patch.object(gui.JobRecord, "run_subproc", qdl):
+            preview = self._run_job_to_completion("preview_reset_boot_guard", cfg)
+            self.assertEqual(preview["status"], "done", preview)
+            self.assertEqual(events, ["read_gpt", "read_nvram"])
+            self.assertIn("检测到启动保护状态记录", preview["summary"])
+            folder = Path(preview["out_dir"])
+            self.assertEqual((folder / "macos_nvram_head.bin").read_bytes(), nvram_head)
+            self.assertFalse((folder / "prog_firehose_staged.elf").exists())
+
+            # Missing confirm_flash must be refused
+            denied = self._run_job_to_completion("reset_boot_guard", dict(cfg, preview_id=preview["job_id"]))
+            self.assertEqual(denied["status"], "error")
+            self.assertNotIn("write", events)
+
+            # Live GPT drift between preview and flash must be refused
+            carved_other = gpt.carve_lun0_gpt(stock, userdata_gib=96)
+            live = (carved_other["primary_blob"], carved_other["backup_blob"])
+            request = dict(cfg, preview_id=preview["job_id"], confirm_flash=True)
+            stale = self._run_job_to_completion("reset_boot_guard", request)
+            self.assertIn("确认页不符", stale["error"])
+            self.assertNotIn("write", events)
+
+            # Bad SHA-256 readback must fail
+            live = source
+            bad_readback = True
+            failed = self._run_job_to_completion("reset_boot_guard", request)
+            self.assertIn("回读 SHA-256", failed["error"])
+
+            # Happy path: exact 8 MiB zero write + SHA-256 readback + auto-reboot
+            bad_readback = False
+            ok = self._run_job_to_completion("reset_boot_guard", request)
+            self.assertEqual(ok["status"], "done", ok)
+            self.assertEqual(events[-4:], ["verify", "dry", "read_gpt", "write"])
+            self.assertIn("自动重启", ok["summary"])
+
+            # Tampered backup GPT between preview and flash must be refused
+            (folder / "gpt_backup0.bin").write_bytes(bytes(len(source[1])))
+            tampered = self._run_job_to_completion("reset_boot_guard", request)
+            self.assertIn("备份已变化", tampered["error"])
+
     def test_firehose_selection_and_job_start_reject_renamed_abl(self) -> None:
         from test_avb_downgrade_diag import _build_synthetic_abl_pe
 
@@ -966,7 +1090,8 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertFalse(result["firehose"]["ok"])
         self.assertIn("LinuxLoader", result["firehose"]["error"])
         before = self.ctrl.state.firehose_path
-        for action in ("backup_9008", "pc_install", "tablet_installer", "restore_android", "preview_clean_gpt", "clean_gpt"):
+        for action in ("backup_9008", "pc_install", "tablet_installer", "restore_android",
+                       "preview_clean_gpt", "clean_gpt", "preview_reset_boot_guard", "reset_boot_guard"):
             with self.subTest(action=action):
                 code, result = self._post("/api/job/start", {"action": action, "config": cfg}, token=self.token)
                 self.assertEqual(code, 400, result)

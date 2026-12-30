@@ -2662,6 +2662,44 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             assert extracted_chain is not None
             self.assertEqual(hashlib.sha256(extracted_chain.read_bytes()).hexdigest(), expected_stock_sha)
 
+    def test_pitfall151_on_device_esp_boot_prev_bin_and_update_zeros_nvram(self) -> None:
+        """Pitfall #151: fresh on-device ESP write seeds EFI/DARWIN/BOOT.PREV.BIN, update preserves
+        previous BOOT.BIN as BOOT.PREV.BIN, and mode='update' clears macos_nvram Boot Guard counters."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            esp_root = root / "esp"
+            esp_root.mkdir()
+            efi = root / "UniXNU.efi"
+            boot_v1 = root / "BOOT_v1.BIN"
+            boot_v2 = root / "BOOT_v2.BIN"
+            ver = root / "VERSION"
+            efi.write_bytes(b"EFI-V1")
+            boot_v1.write_bytes(b"BOOT-V1-PAYLOAD")
+            boot_v2.write_bytes(b"BOOT-V2-PAYLOAD")
+            ver.write_text('{"v":1}\n', encoding="utf-8")
+
+            # 1. Fresh install: BOOT.BIN and BOOT.PREV.BIN are both seeded with v1
+            ENG._atomic_write_esp_payload(
+                esp_root,
+                {"unixnu_efi": efi, "boot_bin": boot_v1, "version_file": ver, "scan_files": {}},
+            )
+            self.assertEqual((esp_root / "EFI/DARWIN/BOOT.BIN").read_bytes(), b"BOOT-V1-PAYLOAD")
+            self.assertEqual((esp_root / "EFI/DARWIN/BOOT.PREV.BIN").read_bytes(), b"BOOT-V1-PAYLOAD")
+
+            # 2. Update: BOOT.BIN becomes v2 while previous v1 is preserved in BOOT.PREV.BIN
+            ENG._atomic_write_esp_payload(
+                esp_root,
+                {"unixnu_efi": efi, "boot_bin": boot_v2, "version_file": ver, "scan_files": {}},
+            )
+            self.assertEqual((esp_root / "EFI/DARWIN/BOOT.BIN").read_bytes(), b"BOOT-V2-PAYLOAD")
+            self.assertEqual((esp_root / "EFI/DARWIN/BOOT.PREV.BIN").read_bytes(), b"BOOT-V1-PAYLOAD")
+
+            # 3. Verify run_on_device_install source clears macos_nvram right after ESP commit in mode == "update"
+            eng_src = (REPO_ROOT / "scripts/installer/elden_on_device_engine.py").read_text(encoding="utf-8")
+            anchor = eng_src.index("_atomic_write_esp_payload(esp_rw, assembled)")
+            self.assertIn('if cfg.mode == "update":', eng_src[anchor : anchor + 220])
+            self.assertIn("ops.zero_nvram()", eng_src[anchor : anchor + 320])
+
 
 if __name__ == "__main__":
     unittest.main()

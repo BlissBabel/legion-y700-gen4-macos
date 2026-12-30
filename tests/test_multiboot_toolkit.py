@@ -714,6 +714,30 @@ class TestBootHookAndDoctorE2E(unittest.TestCase):
                 doc_bad["errors"],
             )
 
+    def test_pitfall151_multiboot_esp_seeds_boot_prev_bin(self):
+        """Pitfall #151: multiboot ESP staging must seed EFI/DARWIN/BOOT.PREV.BIN alongside BOOT.BIN."""
+        from multiboot.esp_packager import stage_multiboot_esp_and_kits
+
+        stock = make_synthetic_stock_lun0_gpt()
+        plan = carve_multiboot_gpt(stock, ["android", "macos"], sizing=MultiBootSizing(android_gib=128))
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            boot_bin = out_dir / "BOOT.BIN"
+            boot_bin.write_bytes(b"ELDEN-BOOT-BIN-TEST-PAYLOAD")
+            unixnu = out_dir / "UniXNU.efi"
+            unixnu.write_bytes(b"MZ" + b"\x00" * 128)
+            manifest = stage_multiboot_esp_and_kits(
+                out_dir=out_dir / "stage",
+                layout=plan["layout"],
+                unixnu_efi_path=unixnu,
+                boot_bin_path=boot_bin,
+                build_esp_fat=False,
+            )
+            esp_root = Path(manifest["esp_root"])
+            self.assertEqual((esp_root / "EFI/DARWIN/BOOT.BIN").read_bytes(), boot_bin.read_bytes())
+            self.assertEqual((esp_root / "EFI/DARWIN/BOOT.PREV.BIN").read_bytes(), boot_bin.read_bytes())
+            self.assertIn("/EFI/DARWIN/BOOT.PREV.BIN", manifest["esp_files"])
+
     def test_privacy_and_spdx_compliance_on_multiboot_files(self):
         import re
         import check_docs_and_pitfalls as cdp

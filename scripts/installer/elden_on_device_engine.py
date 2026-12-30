@@ -750,11 +750,14 @@ class DeviceOps:
 
 
 def _atomic_write_esp_payload(esp_root: Path, assembled: dict) -> None:
-    """Install UniXNU.efi, BOOT.BIN, VERSION, optional touch.bin/unixnu.toml/Ext4Dxe.efi/erhai-sensors.pack, and scan/* onto macos_esp with backup & rollback on failure."""
+    """Install UniXNU.efi, BOOT.BIN, BOOT.PREV.BIN, VERSION, optional touch.bin/unixnu.toml/Ext4Dxe.efi/erhai-sensors.pack, and scan/* onto macos_esp with backup & rollback on failure."""
+    new_boot = Path(assembled["boot_bin"])
+    boot_dst = esp_root / "EFI/DARWIN/BOOT.BIN"
+    prev_dst = esp_root / "EFI/DARWIN/BOOT.PREV.BIN"
     targets = [
         (assembled["unixnu_efi"], esp_root / "EFI/BOOT/BOOTAA64.EFI"),
         (assembled["unixnu_efi"], esp_root / "EFI/UniXNU/UniXNU.efi"),
-        (assembled["boot_bin"], esp_root / "EFI/DARWIN/BOOT.BIN"),
+        (new_boot, boot_dst),
         (assembled["version_file"], esp_root / "EFI/DARWIN/VERSION"),
     ]
     if assembled.get("unixnu_toml"):
@@ -771,6 +774,24 @@ def _atomic_write_esp_payload(esp_root: Path, assembled: dict) -> None:
     backups: list[tuple[Path, Path | None]] = []
     bak_dir = esp_root / BACKUP_REL / "esp-prev"
     bak_dir.mkdir(parents=True, exist_ok=True)
+    # Pitfall #151: preserve prior BOOT.BIN as BOOT.PREV.BIN on updates, or seed BOOT.PREV.BIN on
+    # fresh installs when ESP has sufficient headroom so 2 interrupted boots never lock onto Not Found.
+    prev_src: Path | None = None
+    if boot_dst.is_file():
+        staged_prev = bak_dir / "boot-prev-source.bin"
+        shutil.copyfile(boot_dst, staged_prev)
+        prev_src = staged_prev
+    elif not prev_dst.is_file():
+        prev_src = new_boot
+    if prev_src is not None and prev_src.is_file():
+        try:
+            free_b = shutil.disk_usage(esp_root).free
+        except OSError:
+            free_b = 0
+        reclaim_b = prev_dst.stat().st_size if prev_dst.is_file() else 0
+        need_b = prev_src.stat().st_size + new_boot.stat().st_size + 32 * 1024 * 1024
+        if free_b + reclaim_b >= need_b:
+            targets.append((prev_src, prev_dst))
     try:
         for src, dst in targets:
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1217,6 +1238,9 @@ def run_on_device_install(
                 bdir.mkdir(parents=True, exist_ok=True)
                 ref_sha = save_android_reference(bdir, active_slot, best_ref) if best_ref else None
                 _atomic_write_esp_payload(esp_rw, assembled)
+            if cfg.mode == "update":
+                # Pitfall #151: clear stale Boot Guard counters after committing updated BOOT.BIN/BOOT.PREV.BIN.
+                ops.zero_nvram()
 
         boot_sha = ti.flash_boot_a_with_readback(boot_dev, final_boot, dry_run=cfg.dry_run)
         slot_marked = False

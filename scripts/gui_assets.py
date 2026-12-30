@@ -1302,6 +1302,30 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
                 </div>
               </button>
 
+              <button type="button" class="action-card" data-mode="reset_boot_guard">
+                <div class="action-icon ic-blue" aria-hidden="true">
+                  <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                    <path d="M9 12l2 2 4-4"></path>
+                  </svg>
+                </div>
+                <div class="action-body">
+                  <div class="action-title-row">
+                    <h3>进不去 macOS / 提示 Not Found？一键修复</h3>
+                    <span class="badge info">无损 · 5 秒</span>
+                  </div>
+                  <p class="action-desc">开机点 macOS 没有白条、立刻弹出 <code>'macOS' returned: Not Found</code> 时点这里。全自动解除开机锁定，不丢任何文件。</p>
+                  <div class="tag-row">
+                    <span class="mini-tag">数据全保留</span>
+                    <span class="mini-tag">自动识别分区</span>
+                    <span class="mini-tag">修完自动开机</span>
+                  </div>
+                </div>
+                <div class="action-chevron" aria-hidden="true">
+                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+                </div>
+              </button>
+
               <button type="button" class="action-card" data-mode="restore_android">
                 <div class="action-icon ic-orange" aria-hidden="true">
                   <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -1349,6 +1373,15 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             </div>
 
             <div id="env-missing-box" class="callout warn hidden"></div>
+
+            <!-- Beginner-first plain-language guide (ONLY shown in reset_boot_guard!) -->
+            <div id="boot-guard-guide" class="callout ok hidden" style="margin-bottom: 12px;">
+              <strong>别慌，你的 macOS、安卓和所有文件都完好无损！</strong><br>
+              <span style="font-size:12px; color:var(--text-2); line-height:1.6;">
+                当平板连续 2 次没正常进入 macOS（例如中途断电、强行关机或上次中断）时，开机保护会自动锁住 macOS 入口，点 macOS 就会立刻弹出 <code>'macOS' returned: Not Found</code>。<br>
+                <strong>接下来只需 2 步：</strong>① 确认下方已选好 9008 引导文件（以前装过会自动填好；没选过点「从线刷包目录导入」自动找）；② 把平板彻底关机，<strong>只按住「音量加」插长边口</strong>连电脑，亮绿灯后点右下角<strong>「一键自动检测并修复」</strong>，约 5 秒自动修好并重启！
+              </span>
+            </div>
 
             <!-- 9008 guide & one-click backup -->
             <div class="card" id="sec-firehose">
@@ -1684,6 +1717,15 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               <strong>6 秒刷入后会发生什么？</strong><br>
               平板自动重启约 16 秒后，屏幕直接进入 3K 中文触控界面：自动读取本机固件 → 点选双/三/单系统并调比例 → 连 Wi-Fi 全自动装齐！
             </div>
+            <div id="boot-guard-next-guide" class="callout ok hidden">
+              <strong>✓ 修复完成！接下来平板上会发生什么？</strong><br>
+              <span style="font-size:12px; color:var(--text-2); line-height:1.65;">
+                1. 平板正在自动重启，约 10 秒后会重新出现开机系统选择画面；<br>
+                2. 直接点 <strong>macOS</strong>，这次会正常出现白色进度条并进入登录界面（系统与个人文件全部保留）；<br>
+                3. <strong>温馨提醒</strong>：看到白色进度条时请保持电量充足、耐心等待 1～2 分钟，中途不要强行关机；进入登录界面后系统会自动解除计数；<br>
+                4. 如果点 macOS 后<strong>出现了白色进度条但跑完又重启</strong>（不再是秒报 Not Found），说明系统盘需要修复，请返回首页点「给新平板装系统」→ 在平板屏幕上选「更新 / 重装 macOS」。
+              </span>
+            </div>
 
             <div class="card">
               <div class="card-head"><h3>即将执行的清单</h3></div>
@@ -1849,6 +1891,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         {{ id: 'prep', title: '连接平板', sub: '只读备份主表和尾表' }},
         {{ id: 'run', title: '确认清理', sub: '重建分区表并回读' }},
       ],
+      reset_boot_guard: [
+        {{ id: 'home', title: '选择操作', sub: '修复 macOS Not Found' }},
+        {{ id: 'prep', title: '连线并一键修复', sub: '自动识别并无损解除锁定' }},
+        {{ id: 'run', title: '自动修复与重启', sub: '校验回读并自动开机' }},
+      ],
       restore_android: [
         {{ id: 'home', title: '选择操作', sub: '点卡片直接开始' }},
         {{ id: 'prep', title: '原厂备份', sub: '引导与分区表' }},
@@ -1991,6 +2038,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         if (app.mode === 'clean_slot') $('btn-next').textContent = '只读检测分区和引导 →';
         $('backup-inline-box').classList.add('hidden');
         if (app.mode === 'clean_gpt') $('btn-next').textContent = '只读备份并查看清理范围 →';
+        if (app.mode === 'reset_boot_guard') $('btn-next').textContent = '一键自动检测并修复 →';
         refreshPrepVisibility();
         updateCoachBanners();
       }}
@@ -2006,10 +2054,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     function refreshPrepVisibility() {{
       const isUpd = app.mode === 'update_macos';
       const isRes = app.mode === 'restore_android';
-      const isClean = isCleanup();
+      const isDirect9008 = isDirect9008Tool();
+      $('boot-guard-guide').classList.toggle('hidden', app.mode !== 'reset_boot_guard');
       $('sec-firehose').classList.toggle('hidden', isUpd);
-      $('sec-backups').classList.toggle('hidden', isUpd || isClean);
-      $('backup-row').classList.toggle('hidden', isClean);
+      $('sec-backups').classList.toggle('hidden', isUpd || isDirect9008);
+      $('backup-row').classList.toggle('hidden', isDirect9008);
       $('sec-update-inputs').classList.toggle('hidden', !isUpd);
       const showTables = !isUpd && (!isRes || $('chk-restore-gpt').checked);
       $('fld-gpt0').classList.toggle('hidden', !showTables);
@@ -2024,6 +2073,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         restore_android: ['选好原厂备份，准备还原安卓', '写回原厂引导与分区表后会自动逐字节回读校验，确保完好无损。'],
         clean_slot: ['清理系统分区与引导', '连接 9008 后，先备份分区表和两槽引导，再选择要移除的分区表项或备用引导。'],
         clean_gpt: ['清理脏分区表', '先读取本机主表和尾表，检查原厂保护区。下一步确认清空数据后才会写入。'],
+        reset_boot_guard: ['进不去 macOS / 提示 Not Found？一键修复', '无需备份文件、不碰系统与个人数据，连上 9008 点一下就会自动检测、无损解除锁定并重启。'],
       }};
       $('prep-title').textContent = heads[app.mode][0];
       $('prep-desc').textContent = heads[app.mode][1];
@@ -2163,14 +2213,18 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           actBtn.disabled = app.winDrvBusy;
           actBtn.classList.remove('hidden');
           nextBlockReason = isMissing ? '请先一键安装 9008 WinUSB 驱动' : '请先一键切换 WinUSB 驱动';
-        }} else if (!fhVal && (!unlocked || app.mode === 'restore_android' || isCleanup())) {{
+        }} else if (!fhVal && (!unlocked || app.mode === 'restore_android' || isDirect9008Tool())) {{
           txt.textContent = '当前只需做这一步：选取 prog_firehose_ddr.elf 高通引导文件（或点下方从线刷包目录导入）。';
           dot.textContent = '1';
           nextBlockReason = '请先选取高通引导文件';
-        }} else if (isCleanup()) {{
+        }} else if (isDirect9008Tool()) {{
           stepReady = canBackup;
-          nextBlockReason = '等待平板进入 9008 模式…';
-          txt.textContent = canBackup ? '已连接。点击下方按钮读取本机分区表。' : nextBlockReason;
+          nextBlockReason = app.mode === 'reset_boot_guard'
+            ? '第 2 步：平板彻底关机后只按住「音量加」插长边口连电脑（亮绿灯后自动解锁）'
+            : '等待平板进入 9008 模式…';
+          txt.textContent = canBackup
+            ? (app.mode === 'reset_boot_guard' ? '✓ 平板已连上！点右下角「一键自动检测并修复」，约 5 秒全自动完成且不丢数据。' : '已连接。点击下方按钮读取本机分区表。')
+            : nextBlockReason;
           dot.textContent = canBackup ? '✓' : '2';
         }} else if (unlockedFastbootOnly) {{
           stepReady = true;
@@ -2249,7 +2303,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       const fhVal = $('inp-firehose').value.trim();
       const unlockedFastbootOnly = app.mode === 'tablet_installer' && unlocked && !fhVal;
       const need9008 = (app.mode === 'tablet_installer' && !unlockedFastbootOnly)
-        || app.mode === 'restore_android' || isCleanup();
+        || app.mode === 'restore_android' || isDirect9008Tool();
       const radar = $('edl-radar-run');
       const rTxt = $('edl-radar-run-text');
       const btn = $('btn-next');
@@ -2284,6 +2338,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         restore_android: '开始还原原厂安卓',
         clean_slot: '核对清理范围…',
         clean_gpt: '清理脏分区表',
+        reset_boot_guard: '一键重置启动保护并重启',
       }};
 
       radar.classList.toggle('hidden', !need9008);
@@ -2420,12 +2475,16 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       return app.mode === 'clean_gpt' || app.mode === 'clean_slot';
     }}
 
+    function isDirect9008Tool() {{
+      return isCleanup() || app.mode === 'reset_boot_guard';
+    }}
+
     function collectConfig() {{
       if (app.mode === 'clean_slot') {{
         return {{ mode: app.mode, firehose_path: $('inp-firehose').value.trim(),
           preview_id: app.cleanPreview?.job_id, target_slot: app.targetSlot, partition_numbers: app.partitionNumbers }};
       }}
-      if (app.mode === 'clean_gpt') {{
+      if (app.mode === 'clean_gpt' || app.mode === 'reset_boot_guard') {{
         return {{ mode: app.mode, firehose_path: $('inp-firehose').value.trim(), preview_id: app.cleanPreview?.job_id }};
       }}
       return {{
@@ -2524,6 +2583,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         restore_android: ['准备就绪 · 1 分钟还原原厂安卓', '写回后自动逐字节回读核对 SHA-256。'],
         clean_slot: ['选择要移除的分区表项或备用引导', '移除分区表项仅释放为未分配空闲区（不会自动扩容安卓或 macOS，需重新分区或新建分区后方可使用）。安卓数据区与现役 macOS 套件受保护。'],
         clean_gpt: ['恢复原厂 16 分区布局', app.cleanPreview?.summary || '请先返回上一步读取本机分区表。'],
+        reset_boot_guard: [
+          app.jobDone ? '修复完成 · 平板正在自动重启' : '正在一键修复 macOS 启动保护',
+          app.cleanPreview?.summary || '请先返回上一步连接 9008 并开始自动修复。',
+        ],
       }};
       $('run-title').textContent = titles[cfg.mode][0];
       $('run-desc').textContent = titles[cfg.mode][1];
@@ -2533,6 +2596,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       }}
       const nextPreview = $('tablet-next-preview');
       nextPreview.classList.toggle('hidden', cfg.mode !== 'tablet_installer');
+      $('boot-guard-next-guide').classList.toggle('hidden', !(cfg.mode === 'reset_boot_guard' && app.jobDone));
       if (cfg.mode === 'tablet_installer') {{
         nextPreview.className = 'callout ' + (unlockedFastbootOnly ? 'warn' : 'ok');
         nextPreview.innerHTML = unlockedFastbootOnly
@@ -2550,10 +2614,14 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         ['写入范围', '仅主表和尾表，保留当前引导（若当前为单系统 macOS 引导，清理后请接着走「恢复原厂安卓系统」写回原厂 boot，或直接刷入触控安装器）'],
         ['数据影响', '安卓用户数据可能丢失，macOS、Linux、共享盘及其他额外分区将被移除。'],
         ['原表诊断备份', app.cleanPreview?.out_dir || '（尚未读取）'],
+      ] : cfg.mode === 'reset_boot_guard' ? [
+        ['写入范围', '仅清零 8 MiB macos_nvram 启动保护计数分区，完成后逐字节回读校验并自动重启'],
+        ['数据影响', '完全无损：不触碰原厂保护区、安卓数据、macOS 系统盘与个人文件、开机菜单或引导'],
+        ['诊断快照备份', app.cleanPreview?.out_dir || '（尚未读取）'],
       ] : [
         ['绿锁签名密钥', cfg.unlocked_bl ? (cfg.firehose_path ? '已解锁 Bootloader（9008 6 秒直刷）' : '已解锁 Bootloader（制备镜像，手动 Fastboot）') : '内置公开 AOSP 密钥（免下载）'],
       ];
-      if (cfg.mode !== 'update_macos' && !isCleanup()) {{
+      if (cfg.mode !== 'update_macos' && !isDirect9008Tool()) {{
         items.push(['目标槽位', cfg.slot.toUpperCase() + ' 槽']);
         items.push(['原厂引导备份', cfg.stock_boot || (unlockedFastbootOnly ? '（未选，制备镜像可留空）' : '（未选，请返回上一步）')]);
       }}
@@ -2730,7 +2798,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         $('backup-inline-box').classList.remove('hidden');
         $('backup-inline-msg').classList.add('hidden');
         $('backup-inline-label').textContent = action === 'preview_clean_gpt'
-          ? '正在只读备份本机主表和尾表…' : '正在只读备份原厂分区表与引导…';
+          ? '正在只读备份本机主表和尾表…'
+          : (action === 'preview_reset_boot_guard'
+              ? '正在只读读取分区表并定位启动保护分区…'
+              : '正在只读备份原厂分区表与引导…');
         $('backup-inline-prog').value = 8;
         $('backup-inline-pct').textContent = '8%';
         $('btn-backup-run').disabled = true;
@@ -2791,9 +2862,13 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             msg.classList.remove('hidden', 'ok', 'warn', 'danger');
             if (data.status === 'done') {{
               msg.classList.add('ok');
-              if (isCleanup()) {{
+              if (isDirect9008Tool()) {{
                 app.cleanPreview = data;
                 goStepIndex(app.stepIdx + 1);
+                if (app.mode === 'reset_boot_guard') {{
+                  // True one-click for beginners: lossless 8 MiB Boot Guard reset runs immediately after verified preview!
+                  startJob('reset_boot_guard', {{ dry_run: false, confirm_flash: true, preview_id: data.job_id }});
+                }}
                 return;
               }}
               msg.textContent = data.summary || '已备份本机引导和分区表，请核对下方体检结果。';
@@ -2874,6 +2949,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           (app.targetSlot ? '该槽将在 LUN4 分区表中标记为不可启动并清空引导，依赖该槽的系统将无法启动。' : '');
         $('confirm-scope').textContent = '我已核对以上清理范围';
         $('btn-dlg-ok').textContent = '确认清理所选项';
+      }} else if (action === 'reset_boot_guard') {{
+        $('clean-gpt-note').classList.remove('hidden');
+        $('clean-gpt-note').textContent = (app.cleanPreview?.summary || '') + '本操作完全无损，完成后将自动重启平板。';
+        $('confirm-scope').textContent = '我已确认仅清零 8 MiB 启动保护分区并自动重启';
+        $('btn-dlg-ok').textContent = '确认重置启动保护';
       }}
       document.querySelectorAll('.confirm-chk').forEach((c) => {{ c.checked = false; }});
       $('btn-dlg-ok').disabled = true;
@@ -3032,8 +3112,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         }} else {{
           openConfirmDialog(app.mode);
         }}
-      }} else if (isCleanup()) {{
-        startJob(app.mode === 'clean_slot' ? 'preview_clean_slot' : 'preview_clean_gpt', {{ dry_run: false }}, {{ inlineBackup: true }});
+      }} else if (isDirect9008Tool()) {{
+        const prevAct = app.mode === 'clean_slot'
+          ? 'preview_clean_slot'
+          : (app.mode === 'reset_boot_guard' ? 'preview_reset_boot_guard' : 'preview_clean_gpt');
+        startJob(prevAct, {{ dry_run: false }}, {{ inlineBackup: true }});
       }} else {{
         goStepIndex(app.stepIdx + 1);
       }}
@@ -3289,13 +3372,13 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     $('btn-tools-close').addEventListener('click', () => $('dlg-tools').close());
     $('btn-tool-toolkit').addEventListener('click', () => {{
       $('dlg-tools').close();
-      if (isCleanup() && !app.cleanPreview) app.mode = 'tablet_installer';
+      if (isDirect9008Tool() && !app.cleanPreview) app.mode = 'tablet_installer';
       goStepIndex(currentFlow().length - 1);
       startJob('sync_toolkit', {{ ssh_host: $('inp-tool-ssh').value.trim(), dry_run: false }});
     }});
     $('btn-tool-blackbox').addEventListener('click', () => {{
       $('dlg-tools').close();
-      if (isCleanup() && !app.cleanPreview) app.mode = 'tablet_installer';
+      if (isDirect9008Tool() && !app.cleanPreview) app.mode = 'tablet_installer';
       goStepIndex(currentFlow().length - 1);
       startJob('blackbox_logs', {{ ssh_host: $('inp-tool-ssh').value.trim(), dry_run: false }});
     }});

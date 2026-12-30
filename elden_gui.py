@@ -849,7 +849,8 @@ class WizardController:
 
     def start_job(self, action: str, cfg: dict[str, Any]) -> str:
         uses_loader = action in ("backup_9008", "tablet_installer", "pc_install", "restore_android",
-                                 "preview_clean_gpt", "clean_gpt", "preview_clean_slot", "clean_slot")
+                                 "preview_clean_gpt", "clean_gpt", "preview_clean_slot", "clean_slot",
+                                 "preview_reset_boot_guard", "reset_boot_guard")
         if uses_loader and "firehose_path" in cfg:
             loader = str(cfg.get("firehose_path") or "").strip()
             if loader:
@@ -892,6 +893,8 @@ class WizardController:
                 self._exec_clean_slot(job, cfg, dry_run=dry_run)
             elif job.action in ("preview_clean_gpt", "clean_gpt"):
                 self._exec_clean_gpt(job, cfg, dry_run=dry_run)
+            elif job.action in ("preview_reset_boot_guard", "reset_boot_guard"):
+                self._exec_reset_boot_guard(job, cfg, dry_run=dry_run)
             elif job.action == "tablet_installer":
                 self._exec_tablet_installer(job, cfg, dry_run=dry_run)
             elif job.action == "pc_install":
@@ -1035,6 +1038,59 @@ class WizardController:
         job.summary = (
             "已恢复原厂 16 分区布局，主表和尾表回读一致。平板保留在 9008 模式。"
             "若原为单系统 macOS 引导，请接着走「恢复原厂安卓系统」写回原厂 boot，或直接刷入触控安装器。原始分区表已备份。"
+        )
+
+    def _exec_reset_boot_guard(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
+        import elden_restore
+
+        if dry_run:
+            job.summary = "预演流程：只读读取分区表并定位 8 MiB macos_nvram，复核红线，写零重置、SHA-256 回读并自动重启。"
+            job.log(job.summary)
+            return
+        fh = self._require_path(cfg.get("firehose_path", ""), "Firehose 引导文件", dry_run=False)
+        qdl = _resolve_qdl_executable()
+        if job.action == "preview_reset_boot_guard":
+            folder = backup.new_backup_dir(self.work_dir)
+            job.out_dir = str(folder)
+            job.log(f"启动保护诊断备份：{folder}")
+            job.set_progress(25, "正在只读读取本机分区表…")
+            primary, tail = backup.read_lun0_pair(folder, fh, qdl, job.run_subproc)
+            job.set_progress(55, "正在定位并核验 8 MiB macos_nvram 启动保护分区…")
+            meta = elden_restore.inspect_nvram_for_boot_guard_reset(primary, tail)
+            job.set_progress(80, "正在只读备份启动保护前 8 KiB 状态槽位…")
+            head = elden_restore.read_nvram_head(folder, fh, qdl, meta["start_sector"], job.run_subproc)
+            has_records = any(head)
+            job.gpt_digest = meta["gpt_digest"]
+            state_desc = "检测到启动保护状态记录" if has_records else "前 8 KiB 当前为空（仍可安全全分区清零）"
+            job.summary = (
+                f"本机 {meta['sku_guess']}，已定位 macos_nvram（LBA {meta['start_sector']}，8 MiB），{state_desc}。"
+                "重置仅清零该 8 MiB 计数分区，不触碰原厂保护区、系统盘与个人文件。"
+            )
+            return
+
+        preview = self.jobs.get(cfg.get("preview_id"))
+        if (cfg.get("confirm_flash") is not True
+                or not preview or preview.action != "preview_reset_boot_guard" or preview.status != "done"
+                or not preview.gpt_digest):
+            raise ValueError("请先读取本机分区表并核验启动保护分区。")
+        folder = Path(preview.out_dir)
+        job.out_dir = str(folder)
+        primary = (folder / "gpt_main0.bin").read_bytes()
+        tail = (folder / "gpt_backup0.bin").read_bytes()
+        if hashlib.sha256(primary + tail).hexdigest() != preview.gpt_digest:
+            raise ValueError("原始分区表备份已变化，请返回重新读取。")
+        job.log(f"启动保护诊断备份：{folder}")
+        job.set_progress(30, "正在生成 8 MiB 全零启动保护重置镜像并校验红线…")
+        with tempfile.TemporaryDirectory(dir=self.work_dir, prefix="reset-nvram-") as tmp:
+            xml, meta = elden_restore.stage_reset_boot_guard(Path(tmp), primary, tail)
+            job.set_progress(60, f"正在复核分区表、清零 macos_nvram（LBA {meta['start_sector']}）并回读校验…")
+            elden_restore.execute_plan(
+                xml, config=DEFAULT_CONFIG, qdl=qdl, firehose=fh, serial="", flash=True,
+                run=job.run_subproc, nvram_source=(primary, tail),
+            )
+        job.summary = (
+            "已完成 macOS 启动保护重置并通过 8 MiB 全零回读校验，平板正在自动重启！"
+            "现在开机菜单可直接点选 macOS 进入系统（所有系统与个人文件均完好保留）。"
         )
 
     def _exec_tablet_installer(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:

@@ -2036,3 +2036,21 @@ guards = [
   "test_on_device_installer.py::test_pitfall150_embedded_android_seed_end_to_end_and_fail_closed",
 ]
 
+[[pitfalls]]
+id = 151
+workspace_ids = []
+severity = "P0"
+subsystem = "boot_guard_prev_bin_lockout"
+summary = "Fresh ESP images staged only EFI/DARWIN/BOOT.BIN without EFI/DARWIN/BOOT.PREV.BIN, and on-device installer update mode did not zero macos_nvram. After any 2 failed or interrupted boots before first LoginWindow health-check (e.g. accidental power-off or pre-Pitfall-#118 sparse repair), macos_nvram Boot Guard reaches boot_bin>=2 and DarwinLoader falls back to missing BOOT.PREV.BIN, permanently locking users onto \"'macOS' returned: Not Found\" even after the underlying cause is resolved. Fix: seed EFI/DARWIN/BOOT.PREV.BIN on fresh installs (and back up prior BOOT.BIN + zero macos_nvram on on-device updates) across prepare_stage2b.py, multiboot/esp_packager.py, and elden_on_device_engine.py, and provide a 1-click lossless Boot Guard reset flow (preview_reset_boot_guard / reset_boot_guard) across elden_restore.py, elden_gui.py, scripts/gui_assets.py, elden.py, and docs/TROUBLESHOOTING.md."
+enforcement = "automated_guard"
+guards = [
+  "scripts/prepare_stage2b.py::token:BOOT.PREV.BIN",
+  "scripts/multiboot/esp_packager.py::token:BOOT.PREV.BIN",
+  "scripts/installer/elden_on_device_engine.py::token:EFI/DARWIN/BOOT.PREV.BIN",
+  "scripts/elden_restore.py::stage_reset_boot_guard",
+  "docs/TROUBLESHOOTING.md::token:'macOS' returned: Not Found",
+  "test_elden_gui_and_bundled_key.py::test_pitfall151_reset_boot_guard_preview_confirmation_and_nvram_only",
+  "test_on_device_installer.py::test_pitfall151_on_device_esp_boot_prev_bin_and_update_zeros_nvram",
+  "test_multiboot_toolkit.py::test_pitfall151_multiboot_esp_seeds_boot_prev_bin",
+]
+

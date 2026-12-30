@@ -474,6 +474,14 @@ def build_esp_fat(
     subprocess.run([mcopy, "-o", "-i", str(esp_path), str(unixnu_efi), "::/EFI/UNIXNU/UniXNU.efi"], check=True)
     subprocess.run([mcopy, "-o", "-i", str(esp_path), str(toml_tmp), "::/EFI/UNIXNU/unixnu.toml"], check=True)
     subprocess.run([mcopy, "-o", "-i", str(esp_path), str(boot_bin), "::/EFI/DARWIN/BOOT.BIN"], check=True)
+    # Seed BOOT.PREV.BIN alongside BOOT.BIN when ESP has sufficient headroom so 2 interrupted first boots
+    # never lock users onto "'macOS' returned: Not Found" (Pitfall #151); first OTA atomically replaces it.
+    boot_size = boot_bin.stat().st_size
+    esp_bytes = esp_mib * MIB
+    if (esp_mib >= 512 and boot_size * 3 + 64 * MIB <= esp_bytes) or (
+        esp_mib < 512 and boot_size * 2 + 16 * MIB <= esp_bytes
+    ):
+        subprocess.run([mcopy, "-o", "-i", str(esp_path), str(boot_bin), "::/EFI/DARWIN/BOOT.PREV.BIN"], check=True)
     if esp_mib >= 512:
         subprocess.run([mcopy, "-o", "-i", str(esp_path), str(boot_bin), "::/EFI/UNIXNU/BOOT.BIN"], check=True)
     if sensors_pack:
