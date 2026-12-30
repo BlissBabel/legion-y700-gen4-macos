@@ -34,6 +34,7 @@ highlights = [
   { summary = "新增 HVX 量化矩阵向量计算与基于实际耗时的 GPU/HVX/HMX 自适应调度", ref = "#25" },
   { summary = "防止休眠唤醒后重复切换登录会话，修复锁屏接管失败与黑屏问题", ref = "#30" },
   { summary = "支持 TinyASR 离线语音输入、多语言模型下载及中英文自动识别", ref = "#66" },
+  { summary = "feat(updates): 支持公益站镜像下载、失败换源确认及客户端并发限制", ref = "#68" },
 ]
 
 [[contributors]]
@@ -87,4 +88,5 @@ github = "znc15"
 roles = ["code"]
 highlights = [
   { summary = "安装应用包时剥离构建机遗留的属主信息，并将属主设为目标用户", ref = "#56" },
+  { summary = "perf(status,bench): admit eco touch boost floors, add Liquid Glass warmup stage, and fluidity benchmark", ref = "#73" },
 ]
