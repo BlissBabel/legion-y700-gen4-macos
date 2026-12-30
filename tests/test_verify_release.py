@@ -3509,6 +3509,26 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         ):
             self.assertIn(tok, p06, f"06-dp.patch missing Pitfall #112 guard: {tok}")
 
+    def test_pitfall152_policy_no_kernel_dw_force_idle_guard(self) -> None:
+        """Pitfall #152: Sm8750Policy.cpp must never write IODisplayWrangler IORequestIdle from kernel_task."""
+        patch_all = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.0.0-elden")
+        self.assertEqual(vr.check_policy_no_kernel_dw_force_idle_patch(patch_all), [])
+        self.assertTrue(vr.check_policy_no_kernel_dw_force_idle_patch(""))
+
+        pol_sec = vr._extract_patch_section(patch_all, "drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp") or ""
+        self.assertTrue(pol_sec)
+        bad_wrangler = patch_all.replace(
+            pol_sec,
+            pol_sec + '\n+        dict->setObject("IORequestIdle", kOSBooleanTrue);\n',
+            1,
+        )
+        errs = vr.check_policy_no_kernel_dw_force_idle_patch(bad_wrangler)
+        self.assertTrue(any("IORequestIdle" in e for e in errs), errs)
+
+        bad_no_seq = patch_all.replace("sm8750-policy-display-sleep-seq", "sm8750-policy-removed")
+        errs_seq = vr.check_policy_no_kernel_dw_force_idle_patch(bad_no_seq)
+        self.assertTrue(any("sm8750-policy-display-sleep-seq" in e for e in errs_seq), errs_seq)
+
 
 if __name__ == "__main__":
     unittest.main()

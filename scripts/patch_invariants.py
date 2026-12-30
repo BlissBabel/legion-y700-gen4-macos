@@ -1127,3 +1127,26 @@ def check_hidpi_ubwc_override_patch(patch_text: str) -> list[str]:
         errors.append("UBWC HIDPI GUARD: dpu_flip_host.cpp missing testScaledUbwc250() regression test (Pitfall #87)")
     return errors
 
+
+def check_policy_no_kernel_dw_force_idle_patch(patch_text: str) -> list[str]:
+    """Ensure Sm8750Policy.cpp never writes IODisplayWrangler::IORequestIdle from kernel_task
+    (DW forceIdle desyncs WindowServer/IOMFB on subsequent wake, leaving the panel stuck black)
+    and instead hands off display-only sleep via sm8750-policy-display-sleep-seq (Pitfall #152)."""
+    errors: list[str] = []
+    pol = _extract_patch_section(patch_text, "drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp")
+    if not pol:
+        errors.append("POLICY DISPLAY-SLEEP GUARD: missing Sm8750Policy.cpp in elden patch (Pitfall #152)")
+        return errors
+    pol_added = _active_diff_code(pol, added_only=True)
+    for banned in ("IORequestIdle", "IODisplayWrangler"):
+        if banned in pol_added:
+            errors.append(
+                f"POLICY DISPLAY-SLEEP GUARD: Sm8750Policy.cpp must not reference {banned} from kernel_task "
+                "(triggers DW forceIdle black-screen lockout on wake; hand off via sm8750-policy-display-sleep-seq, Pitfall #152)"
+            )
+    if "sm8750-policy-display-sleep-seq" not in pol_added:
+        errors.append(
+            "POLICY DISPLAY-SLEEP GUARD: Sm8750Policy.cpp missing sm8750-policy-display-sleep-seq userspace handoff (Pitfall #152)"
+        )
+    return errors
+

@@ -2054,3 +2054,15 @@ guards = [
   "test_multiboot_toolkit.py::test_pitfall151_multiboot_esp_seeds_boot_prev_bin",
 ]
 
+[[pitfalls]]
+id = 152
+workspace_ids = []
+severity = "P0"
+subsystem = "powerkey_display_sleep_wake_lockout"
+summary = "Calling IODisplayWrangler::setProperties(IORequestIdle=true) directly from kernel_task inside Sm8750Policy::perform() (Kind::displaySleep for power-key display-only mode and USB/DP dock kIOPMSleepNow downgrade) triggers 'DW forceIdle by process kernel_task from 0' behind SkyLight/WindowServer's back while simultaneously notifying elden-powerkey-sleep to invoke pmset displaysleepnow (_SLSDisplayManagerRequestDisplaysIdle). On subsequent lockscreen wake, backlight powers back on (CurrentPowerState=1) but IOMFB/WindowServer remains desynced (panel stuck black with frames-shown frozen and pmset displaysleepnow unresponsive until reboot). Fix: remove both kernel IODisplayWrangler IORequestIdle calls from Sm8750Policy.cpp and hand off display-only sleep exclusively via sm8750-policy-display-sleep-seq to elden-powerkey-sleep (SkyLight path)."
+enforcement = "automated_guard"
+guards = [
+  "patch_invariants.py::check_policy_no_kernel_dw_force_idle_patch",
+  "patches/v1.0.0-elden/05-power-charge-thermal.patch::token:userspace bridge",
+  "test_verify_release.py::test_pitfall152_policy_no_kernel_dw_force_idle_guard",
+]

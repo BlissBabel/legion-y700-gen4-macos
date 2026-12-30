@@ -735,6 +735,8 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             errors.extend(_pi.check_aw86937_haptics_bitfields_patch(patch_all))
             errors.extend(_pi.check_elden_pen_f1_and_sc8541_ibus_patch(patch_all))
             errors.extend(_pi.check_hidpi_ubwc_override_patch(patch_all))
+            if baseline != "v0.17.0-elden":
+                errors.extend(_pi.check_policy_no_kernel_dw_force_idle_patch(patch_all))
         launchd_roots = [repo_root / "scripts", repo_root / "tools"]
         if workspace_root is not None:
             launchd_roots.append(workspace_root.resolve() / "elden-9008/scripts")
