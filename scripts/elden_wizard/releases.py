@@ -7,13 +7,13 @@ from pathlib import Path
 import re
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Callable
 import urllib.error
 import urllib.request
 
 from .console import c_cyan, c_green, c_yellow, run_cmd
 from .network import (
-    DEFAULT_RELEASE_TAG, GITHUB_API_LATEST, GITHUB_REPO, _build_url_opener,
+    DEFAULT_RELEASE_TAG, GITHUB_API_LATEST, GITHUB_REPO, OFFICIAL_INDEX, _build_url_opener,
     _download_github_with_fallback, _release_download_url, _sha256_file,
     mirror_status_label, rewrite_github_url,
 )
@@ -63,7 +63,8 @@ def select_prebuilt_release_assets(release_json: dict[str, Any]) -> dict[str, st
 
 
 def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, local_dir: Path | None = None,
-                             expected_sums_sha256: str | None = None, dry_run: bool = False) -> Path:
+                             expected_sums_sha256: str | None = None, dry_run: bool = False,
+                             download: Callable[..., Path] = _download_github_with_fallback) -> Path:
     """Download (or verify local) Plan A prebuilt archives via active mirror/proxy and run compliance audit."""
     if local_dir is None and state.mirror_mode == "offline" and state.prebuilt_dir:
         local_dir = Path(state.prebuilt_dir)
@@ -88,7 +89,8 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
     print(f"  正在准备预编译包（版本 {rel_tag}，源：{mirror_status_label(state)}）...")
     if dry_run:
         mock_dir = Path(state.work_dir) / "prebuilt" / rel_tag
-        sample_url = rewrite_github_url(_release_download_url(rel_tag, "PREBUILT-SHA256SUMS"), state.mirror_mode, state.custom_mirror_prefix)
+        sample_url = OFFICIAL_INDEX if state.mirror_mode == "official" else rewrite_github_url(
+            _release_download_url(rel_tag, "PREBUILT-SHA256SUMS"), state.mirror_mode, state.custom_mirror_prefix)
         print(c_cyan(f"  [DRY-RUN] 将拉取并校验 {sample_url} -> {mock_dir}"))
         return mock_dir
 
@@ -118,7 +120,7 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     # Download PREBUILT-SHA256SUMS first (with automatic mirror failover) to skip verified cached archives
-    sums_path = _download_github_with_fallback(
+    sums_path = download(
         raw_urls["PREBUILT-SHA256SUMS"],
         dest_dir / "PREBUILT-SHA256SUMS",
         state=state,
@@ -134,7 +136,7 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
         if fpath.is_file() and _sha256_file(fpath) == expected[name]:
             print(c_green(f"  [缓存命中] {name} SHA-256 校验通过"))
             continue
-        _download_github_with_fallback(
+        download(
             raw_urls[name],
             fpath,
             state=state,

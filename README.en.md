@@ -106,6 +106,8 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 On existing installations, download **EldenToolbox** from the [latest release](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest). Open **组件与自启** → **一键对齐** to update installed tools, then check for system updates. Fresh installs include the toolbox.
 
+Choose the [official mirror](https://elden.0v0.live/download) or GitHub under **更新下载源** in the toolbox or EldenStatus.
+
 - **EldenStatus** ([tools/EldenStatus](tools/EldenStatus)): Menu bar control center for 60–165Hz refresh rate, separate battery/AC display & sleep policies, touchpad mode, 80%/bypass charging, firmware charge-limit unlock, 4-level flashlight, rotation lock, live dual-port wattage & temperature, and a default-off experimental NPU toggle.
 - **EldenKeyboard `v3.4`** ([tools/EldenKeyboard](tools/EldenKeyboard)): 6-row liquid-glass keyboard tuned for 8.8-inch screens (auto-hides when a physical keyboard is attached; Chromium/Electron/Spotlight focus support).
 - **EldenOta** ([tools/EldenOta](tools/EldenOta)): Safe on-device updater & automatic rollback — no 9008 cable needed for daily updates.

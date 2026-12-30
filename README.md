@@ -106,6 +106,8 @@
 
 已装 macOS 的用户从 [最新发布页](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest) 下载 **EldenToolbox** 独立压缩包，解压后打开「组件与自启」→「一键对齐」，再按提示检查系统更新。新装用户可以直接打开内置工具箱，按需安装以下组件。
 
+「更新下载源」可选官网镜像或 GitHub。
+
 - **EldenStatus**（[tools/EldenStatus](tools/EldenStatus)）：菜单栏控制中心——一键切 60–165Hz 刷新率、电池/插电独立息屏与休眠策略、触控板模式、80%/旁路充电保护、解除固件限充、四档手电筒、旋转锁、双口功率温控及默认关闭的实验性 NPU 开关。
 - **EldenKeyboard `v3.4`**（[tools/EldenKeyboard](tools/EldenKeyboard)）：专为 8.8 寸屏设计的 6 行液态玻璃软键盘，连实体键盘自动隐藏，兼容 Chrome/Edge/Electron/Spotlight。
 - **EldenOta**（[tools/EldenOta](tools/EldenOta)）：机内一键安全更新与自动回滚工具，日常升级不用再进 9008。

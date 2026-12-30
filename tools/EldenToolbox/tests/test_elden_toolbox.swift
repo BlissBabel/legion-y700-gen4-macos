@@ -71,7 +71,22 @@ struct TestEldenToolbox {
         let releaseJSON = try JSONSerialization.data(withJSONObject: [
             "tag_name": package.catalog.tag, "assets": [["name": "SHA256SUMS.txt", "digest": "sha256:" + hash]]
         ])
-        let recovered = try await ComponentPackage.latest { url in
+        let asset = OfficialRelease.Asset(name: "SHA256SUMS.txt",
+            path: "/downloads/\(package.catalog.tag)/\(hash)/SHA256SUMS.txt", sha256: hash, size: body.count)
+        let index = OfficialRelease(tag: package.catalog.tag, assets: [asset])
+        let official = try await ComponentPackage.mirroredRelease(index: index) { url in
+            if url.host == "api.github.com" { return releaseJSON }
+            precondition(url.host == "elden.0v0.live")
+            return body
+        }
+        precondition(official.source == .official && official.catalog == package.catalog)
+        do {
+            _ = try await ComponentPackage.mirroredRelease(index: index) { url in
+                url.host == "api.github.com" ? releaseJSON : Data((sums + line + "# stale\n").utf8)
+            }
+            fatalError("Accepted stale official mirror metadata")
+        } catch is UpdateError {}
+        let recovered = try await ComponentPackage.mirroredRelease { url in
             switch url.host {
             case "github.com": throw URLError(.timedOut)
             case "api.github.com": return releaseJSON
@@ -82,7 +97,7 @@ struct TestEldenToolbox {
         }
         precondition(recovered.catalog == package.catalog)
         do {
-            _ = try await ComponentPackage.latest { url in
+            _ = try await ComponentPackage.mirroredRelease { url in
                 if url.host == "github.com" { throw URLError(.timedOut) }
                 return url.host == "api.github.com" ? releaseJSON : Data((sums + line + "# stale\n").utf8)
             }
@@ -192,7 +207,50 @@ struct TestEldenToolbox {
         print("PASS: missing OTA, old installs, newer components, partial failure and retry")
     }
 
-    static func main() async throws {
+    @MainActor
+    static func testDownloads() async throws {
+        let tag = "v1.0.3-elden"
+        let sha = String(repeating: "a", count: 64)
+        let name = "EldenToolbox-\(tag)-macos-arm64.zip"
+        let path = "/downloads/\(tag)/\(sha)/\(name)"
+        func release(_ path: String?) -> OfficialRelease {
+            OfficialRelease(tag: tag, assets: [.init(name: name, path: path, sha256: sha, size: 1234)])
+        }
+        let (url, _) = try release(path).asset(name, tag: tag, digest: sha)
+        precondition(url.absoluteString == OfficialRelease.origin + path)
+        precondition((try? release(nil).asset(name)) == nil)
+        precondition((try? release("https://example.org" + path).asset(name)) == nil)
+        precondition((try? release(path).asset(name, tag: "v1.0.2-elden")) == nil)
+        precondition((try? release(path).asset(name, digest: String(repeating: "b", count: 64))) == nil)
+        precondition(UpdateSource.official.arguments == ["--mirror", "official"])
+        precondition(UpdateSource.configured.arguments.isEmpty)
+
+        var attempts = [UpdateSource]()
+        do {
+            try await UpdateSource.official.retrying(ask: { _ in false }) { source -> Void in
+                attempts.append(source)
+                throw UpdateSource.Failure(source, "timeout")
+            }
+            fatalError("cancel should stop the download")
+        } catch is CancellationError {}
+        precondition(attempts == [.official])
+        attempts.removeAll()
+        try await UpdateSource.direct.retrying(ask: { $0.alternative == .official }) { source in
+            attempts.append(source)
+            if source == .direct { throw UpdateSource.Failure(source, "timeout") }
+        }
+        precondition(attempts == [.direct, .official])
+        let lock = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: lock) }
+        let first = try DownloadSlot.acquire(lock)
+        precondition((try? DownloadSlot.acquire(lock)) == nil)
+        close(first)
+        close(try DownloadSlot.acquire(lock))
+        print("PASS: pinned official assets, cancellation, approved retry and shared download lock")
+    }
+
+    @MainActor
+    static func testDeviceConnect() throws {
         let digestInput = Data("elden.0v0.live/hardware/sm8750/v1/".utf8) + Data([0x78,0x56,0x34,0x12])
         let hardware = try EldenHardware.format(Array(SHA256.hash(data: digestInput)))
         precondition(hardware == "sm8750-v1-24952f8f98f4a97b3b5f2a34859aaf4a0308d5b180b57f499181f5c486ca1544")
@@ -212,6 +270,13 @@ struct TestEldenToolbox {
                         intent.replacingOccurrences(of:"TB322FC",with:"other"),intent.replacingOccurrences(of:"{",with:#"{"command":"write","#)] {
             precondition((try? InstallIntent.read(Data(invalid.utf8))) == nil)
         }
+        print("PASS: hardware digest, installation plan, driver versions and layout checks")
+    }
+
+    @MainActor
+    static func main() async throws {
+        try testDeviceConnect()
+        try await testDownloads()
         try await testComponentUpdates()
         try testAlignment()
         try testAutostart()

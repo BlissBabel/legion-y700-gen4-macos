@@ -99,13 +99,19 @@ class WizardState:
         if not dry_run:
             self.mark_step("assemble_done")
 
+    def preserve_mirror(self) -> None:
+        # Keep this per-run snapshot outside the serialized dataclass fields.
+        self._saved_mirror = self.mirror_mode
+
     def save(self) -> Path:
         wd = Path(self.work_dir)
         wd.mkdir(parents=True, exist_ok=True)
         path = wd / "wizard_state.json"
         with tempfile.TemporaryDirectory(dir=wd, prefix=".state-") as stage:
             tmp = Path(stage) / path.name
-            tmp.write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            data = asdict(self)
+            data["mirror_mode"] = getattr(self, "_saved_mirror", self.mirror_mode)
+            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             tmp.replace(path)
         return path
 
