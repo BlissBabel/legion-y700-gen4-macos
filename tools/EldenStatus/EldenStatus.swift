@@ -3833,10 +3833,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
 @main
 struct EldenStatusMain {
-    private static func probeAutomationStatus(bundleId: String) -> String {
+    private static func ensureSystemEventsRunning(timeoutSec: TimeInterval = 1.5) {
+        let bid = "com.apple.systemevents"
+        if !NSRunningApplication.runningApplications(withBundleIdentifier: bid).isEmpty {
+            return
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-g", "-j", "-b", bid]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        while Date() < deadline {
+            if !NSRunningApplication.runningApplications(withBundleIdentifier: bid).isEmpty {
+                usleep(80_000)
+                return
+            }
+            usleep(50_000)
+        }
+    }
+
+    private static func probeAutomationStatus(bundleId: String, askUserIfNeeded: Bool = false) -> String {
+        if askUserIfNeeded && bundleId == "com.apple.systemevents" {
+            ensureSystemEventsRunning()
+        }
         let target = NSAppleEventDescriptor(bundleIdentifier: bundleId)
         guard let desc = target.aeDesc else { return "unknown" }
-        let status = AEDeterminePermissionToAutomateTarget(desc, typeWildCard, typeWildCard, false)
+        var status = AEDeterminePermissionToAutomateTarget(desc, typeWildCard, typeWildCard, askUserIfNeeded)
+        if status == OSStatus(procNotFound) && bundleId == "com.apple.systemevents" {
+            ensureSystemEventsRunning()
+            status = AEDeterminePermissionToAutomateTarget(desc, typeWildCard, typeWildCard, askUserIfNeeded)
+        }
         switch status {
         case noErr: return "granted"
         case OSStatus(errAEEventNotPermitted): return "denied"
@@ -3852,13 +3881,40 @@ struct EldenStatusMain {
             let ax = AXIsProcessTrusted()
             let post = CGPreflightPostEventAccess()
             let listen = CGPreflightListenEventAccess()
-            let auto = probeAutomationStatus(bundleId: "com.apple.systemevents")
+            let auto = probeAutomationStatus(bundleId: "com.apple.systemevents", askUserIfNeeded: false)
             let payload = "{\"bundleId\":\"org.elden.EldenStatus\",\"axTrusted\":\(ax),\"postEvent\":\(post),\"listenEvent\":\(listen),\"automation\":\"\(auto)\"}\n"
             if let idx = CommandLine.arguments.firstIndex(of: "--probe-permissions-file"),
                idx + 1 < CommandLine.arguments.count {
                 try? payload.write(toFile: CommandLine.arguments[idx + 1], atomically: true, encoding: .utf8)
             } else {
                 print(payload, terminator: "")
+            }
+            exit(0)
+        }
+        if CommandLine.arguments.contains("--request-automation-only") ||
+           CommandLine.arguments.contains("--request-automation-file") {
+            let outFile: String? = {
+                if let idx = CommandLine.arguments.firstIndex(of: "--request-automation-file"),
+                   idx + 1 < CommandLine.arguments.count {
+                    return CommandLine.arguments[idx + 1]
+                }
+                return nil
+            }()
+            if let outFile {
+                try? "asking\n".write(toFile: outFile, atomically: true, encoding: .utf8)
+            }
+            let result = probeAutomationStatus(bundleId: "com.apple.systemevents", askUserIfNeeded: true)
+            if let outFile {
+                try? (result + "\n").write(toFile: outFile, atomically: true, encoding: .utf8)
+            } else {
+                print(result)
+            }
+            exit(result == "granted" ? 0 : 1)
+        }
+        if CommandLine.arguments.contains("--request-input-monitoring-only") {
+            if !CGPreflightListenEventAccess() {
+                _ = CGRequestListenEventAccess()
+                usleep(250_000)
             }
             exit(0)
         }

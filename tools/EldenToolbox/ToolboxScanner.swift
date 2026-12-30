@@ -386,6 +386,97 @@ enum ToolboxScanner {
 
     // MARK: - Actions
 
+    static func openPermission(_ item: PermissionItem, completion: @escaping @MainActor () -> Void = {}) {
+        guard item.status != .granted else {
+            openTarget(item.target)
+            return
+        }
+        switch item.id {
+        case "kb_accessibility":
+            DispatchQueue.global(qos: .userInitiated).async {
+                let kbApp = "/Applications/EldenKeyboard.app"
+                if fileExists(kbApp) {
+                    _ = runCapture("/usr/bin/open", ["-n", "-g", "-W", kbApp, "--args", "--request-accessibility-only"], timeoutSec: 3.0)
+                }
+                Task { @MainActor in
+                    openTarget(.accessibility)
+                    completion()
+                }
+            }
+        case "pad_post_event":
+            DispatchQueue.global(qos: .userInitiated).async {
+                let padApp = "/Applications/EldenStatus.app/Contents/PlugIns/EldenPad.app"
+                if fileExists(padApp) {
+                    _ = runCapture("/usr/bin/open", ["-n", "-g", "-W", padApp, "--args", "--request-accessibility-only"], timeoutSec: 3.0)
+                }
+                Task { @MainActor in
+                    openTarget(.accessibility)
+                    completion()
+                }
+            }
+        case "status_input_monitoring":
+            DispatchQueue.global(qos: .userInitiated).async {
+                let statusApp = "/Applications/EldenStatus.app"
+                if fileExists(statusApp) {
+                    _ = runCapture("/usr/bin/open", ["-n", "-g", "-W", statusApp, "--args", "--request-input-monitoring-only"], timeoutSec: 3.0)
+                }
+                Task { @MainActor in
+                    openTarget(.inputMonitoring)
+                    completion()
+                }
+            }
+        case "status_automation":
+            DispatchQueue.global(qos: .userInitiated).async {
+                let statusApp = "/Applications/EldenStatus.app"
+                var result = ""
+                if fileExists(statusApp) {
+                    let token = "elden-auto-\(UUID().uuidString)"
+                    let tmpPath = NSTemporaryDirectory() + "\(token).txt"
+                    defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+                    _ = runCapture("/usr/bin/open", ["-n", "-g", "-W", statusApp, "--args", "--request-automation-file", tmpPath], timeoutSec: 60.0)
+                    let readState: () -> String = {
+                        (try? String(contentsOfFile: tmpPath, encoding: .utf8))?
+                            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    }
+                    result = readState()
+                    // On macOS 27, `open -W` may return early before the helper exits.
+                    // Wait briefly for the handshake marker ("asking"), then up to 60s for user consent.
+                    if result.isEmpty {
+                        let startDeadline = Date().addingTimeInterval(2.0)
+                        while Date() < startDeadline {
+                            usleep(100_000)
+                            result = readState()
+                            if !result.isEmpty { break }
+                        }
+                    }
+                    if result == "asking" {
+                        let promptDeadline = Date().addingTimeInterval(60.0)
+                        while Date() < promptDeadline {
+                            usleep(200_000)
+                            result = readState()
+                            if result != "asking" { break }
+                            let (rc, _) = runCapture("/usr/bin/pgrep", ["-f", token], timeoutSec: 1.0)
+                            if rc != 0 {
+                                result = readState()
+                                break
+                            }
+                        }
+                    }
+                }
+                let granted = (result == "granted")
+                Task { @MainActor in
+                    if !granted {
+                        openTarget(.automation)
+                    }
+                    completion()
+                }
+            }
+        default:
+            openTarget(item.target)
+            Task { @MainActor in completion() }
+        }
+    }
+
     static func openTarget(_ target: SettingsTarget) {
         switch target {
         case .unlockApp:

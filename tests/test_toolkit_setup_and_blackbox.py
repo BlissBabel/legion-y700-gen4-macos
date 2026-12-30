@@ -344,6 +344,129 @@ class TestToolkitInstallerAndBlackboxScripts(unittest.TestCase):
                 self.assertIn(str(dst), res_status.stdout)
             self.assertNotIn("/Applications/Elden", res_status.stdout)
 
+    def test_toolkit_installer_tcc_csreq_renewal(self) -> None:
+        import contextlib
+        import platform
+        import shutil
+        import sqlite3
+
+        inst = TOOLS_DIR / "install_elden_toolkit.sh"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_tools = root / "tools"
+            kbd_src = fake_tools / "EldenKeyboard/EldenKeyboard.app"
+            (kbd_src / "Contents/MacOS").mkdir(parents=True)
+            (kbd_src / "Contents/Info.plist").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+                '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                '<plist version="1.0"><dict>'
+                '<key>CFBundleExecutable</key><string>EldenKeyboard</string>'
+                '<key>CFBundleIdentifier</key><string>org.elden.EldenKeyboard</string>'
+                '<key>CFBundlePackageType</key><string>APPL</string>'
+                '</dict></plist>\n',
+                encoding="utf-8",
+            )
+            fake_inst = fake_tools / "install_elden_toolkit.sh"
+            fake_inst.write_bytes(inst.read_bytes())
+
+            apps_dir = root / "Apps"
+            env_dry = {**os.environ, "ELDEN_APPS_DIR": str(apps_dir)}
+            env_dry.pop("SUDO_USER", None)
+            res_dry = subprocess.run(
+                ["bash", str(fake_inst), "--dry-run", "--yes", "--update", "keyboard"],
+                capture_output=True,
+                text=True,
+                env=env_dry,
+            )
+            self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
+            if platform.system() == "Darwin":
+                self.assertIn("refresh existing TCC grants (auth_value=2 only)", res_dry.stdout)
+                self.assertIn(f"{apps_dir}/EldenKeyboard.app", res_dry.stdout)
+
+                # Live host SQLite + codesign/csreq check: updates ONLY pre-authorized auth_value=2 rows.
+                kbd_bin = kbd_src / "Contents/MacOS/EldenKeyboard"
+                shutil.copyfile("/usr/bin/true", kbd_bin)
+                kbd_bin.chmod(0o755)
+                subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", str(kbd_src)], check=True)
+
+                tcc_db = root / "TCC.db"
+                old_blob = bytes.fromhex("FADE0C0000000028000000010000000800000014" + "11" * 20)
+                other_blob = bytes.fromhex("FADE0C0000000028000000010000000800000014" + "22" * 20)
+                with contextlib.closing(sqlite3.connect(tcc_db)) as con:
+                    with con:
+                        con.execute(
+                            "CREATE TABLE access ("
+                            "service TEXT NOT NULL, client TEXT NOT NULL, client_type INTEGER NOT NULL, "
+                            "auth_value INTEGER NOT NULL, auth_reason INTEGER NOT NULL, auth_version INTEGER NOT NULL, "
+                            "csreq BLOB, indirect_object_identifier TEXT NOT NULL DEFAULT 'UNUSED', "
+                            "last_modified INTEGER NOT NULL DEFAULT 0, "
+                            "PRIMARY KEY (service, client, client_type, indirect_object_identifier))"
+                        )
+                        con.executemany(
+                            "INSERT INTO access (service, client, client_type, auth_value, auth_reason, auth_version, csreq) "
+                            "VALUES (?, ?, 0, ?, 4, 1, ?)",
+                            [
+                                ("kTCCServiceAccessibility", "org.elden.EldenKeyboard", 2, old_blob),
+                                ("kTCCServiceListenEvent", "org.elden.EldenKeyboard", 0, old_blob),
+                                ("kTCCServiceAccessibility", "com.example.Other", 2, other_blob),
+                            ],
+                        )
+
+                fake_bin = root / "bin"
+                fake_bin.mkdir()
+                for shim_name, body in (
+                    ("sudo", '#!/usr/bin/env bash\nexec "$@"\n'),
+                    ("chown", '#!/usr/bin/env bash\nexit 0\n'),
+                ):
+                    p = fake_bin / shim_name
+                    p.write_text(body, encoding="utf-8")
+                    p.chmod(0o755)
+
+                env_live = {
+                    **os.environ,
+                    "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                    "ELDEN_APPS_DIR": str(apps_dir),
+                    "ELDEN_TCC_DBS": str(tcc_db),
+                }
+                env_live.pop("SUDO_USER", None)
+                res_live = subprocess.run(
+                    ["bash", str(fake_inst), "--yes", "--update", "keyboard"],
+                    capture_output=True,
+                    text=True,
+                    env=env_live,
+                )
+                self.assertEqual(res_live.returncode, 0, res_live.stderr + res_live.stdout)
+                self.assertIn("已同步 1 条既有 TCC 授权签名", res_live.stdout)
+
+                with contextlib.closing(sqlite3.connect(tcc_db)) as con:
+                    rows = {
+                        (svc, cli): (val, blob)
+                        for svc, cli, val, blob in con.execute(
+                            "SELECT service, client, auth_value, csreq FROM access"
+                        )
+                    }
+                self.assertEqual(len(rows), 3)
+                # Granted row refreshed to new valid CSMAGIC_REQUIREMENT blob
+                val_ax, blob_ax = rows[("kTCCServiceAccessibility", "org.elden.EldenKeyboard")]
+                self.assertEqual(val_ax, 2)
+                self.assertNotEqual(blob_ax, old_blob)
+                self.assertTrue(blob_ax.startswith(bytes.fromhex("FADE0C00")))
+                # Denied row untouched (never escalates or alters non-granted rows)
+                self.assertEqual(rows[("kTCCServiceListenEvent", "org.elden.EldenKeyboard")], (0, old_blob))
+                # Unrelated app untouched
+                self.assertEqual(rows[("kTCCServiceAccessibility", "com.example.Other")], (2, other_blob))
+
+                # Re-running with identical binary is a no-op (0 rows updated)
+                res_again = subprocess.run(
+                    ["bash", str(fake_inst), "--yes", "--update", "keyboard"],
+                    capture_output=True,
+                    text=True,
+                    env=env_live,
+                )
+                self.assertEqual(res_again.returncode, 0, res_again.stderr + res_again.stdout)
+                self.assertNotIn("已同步", res_again.stdout)
+
     def test_blackbox_collector_dry_run_and_sanitizer(self) -> None:
         collector = SCRIPTS_DIR / "collect_blackbox_logs.sh"
         private_dir = "/" + "Users/" + "sampleuser/example-host.local"

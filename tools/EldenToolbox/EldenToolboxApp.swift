@@ -649,7 +649,7 @@ private struct PermissionRow: View {
                 if item.status != .notInstalled {
                     if item.status.needsAttention {
                         Button(item.target.actionLabel) {
-                            ToolboxScanner.openTarget(item.target)
+                            ToolboxScanner.openPermission(item) { vm.refresh() }
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(statusColor)
@@ -657,7 +657,7 @@ private struct PermissionRow: View {
                         .frame(minWidth: 66)
                     } else {
                         Button(item.status == .granted ? "查看" : item.target.actionLabel) {
-                            ToolboxScanner.openTarget(item.target)
+                            ToolboxScanner.openPermission(item) { vm.refresh() }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)

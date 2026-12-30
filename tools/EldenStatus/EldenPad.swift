@@ -456,6 +456,18 @@ if CommandLine.arguments.contains("--probe-permissions") ||
     exit(0)
 }
 
+if CommandLine.arguments.contains("--request-accessibility-only") {
+    if !CGPreflightPostEventAccess() {
+        _ = CGRequestPostEventAccess()
+    }
+    if !AXIsProcessTrusted() {
+        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+    }
+    usleep(250_000)
+    exit(0)
+}
+
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let driver = PadDriver()

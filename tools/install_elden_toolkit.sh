@@ -27,6 +27,7 @@ DRY_RUN=0
 ASSUME_YES=0
 STATUS_INSTALLED_IN_RUN=0
 UNLOCK_INSTALLED_IN_RUN=0
+TCC_REFRESH_APPS=()
 
 ALL_TOOLS=(toolbox status keyboard powerkey ota haptics unlock)
 
@@ -254,6 +255,123 @@ disable_system_daemon() {
   run_root launchctl disable "system/${label}" 2>/dev/null || true
 }
 
+queue_tcc_refresh_app() {
+  local app_path="$1"
+  local existing
+  [ -n "$app_path" ] || return 0
+  for existing in "${TCC_REFRESH_APPS[@]:-}"; do
+    if [ "$existing" = "$app_path" ]; then return 0; fi
+  done
+  TCC_REFRESH_APPS+=("$app_path")
+}
+
+extract_app_bundle_id() {
+  local app_path="$1"
+  local plist="$app_path/Contents/Info.plist"
+  local bid=""
+  [ -f "$plist" ] || return 1
+  if [ -x /usr/libexec/PlistBuddy ]; then
+    bid="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist" 2>/dev/null || true)"
+  fi
+  if [ -z "$bid" ] && [ -x /usr/bin/defaults ]; then
+    bid="$(/usr/bin/defaults read "$plist" CFBundleIdentifier 2>/dev/null || true)"
+  fi
+  [[ "$bid" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+  printf '%s\n' "$bid"
+}
+
+extract_app_csreq_hex() {
+  local app_path="$1"
+  local req_str tmp_req hex
+  req_str="$(/usr/bin/codesign -d -r- "$app_path" 2>&1 | /usr/bin/sed -n 's/^# designated => //p' | /usr/bin/head -n 1)"
+  [ -n "$req_str" ] || return 1
+  tmp_req="$(mktemp "${TMPDIR:-/tmp}/elden-csreq.XXXXXX")" || return 1
+  if ! /usr/bin/csreq -r="$req_str" -b "$tmp_req" >/dev/null 2>&1; then
+    rm -f "$tmp_req"
+    return 1
+  fi
+  hex="$(/usr/bin/od -An -tx1 "$tmp_req" 2>/dev/null | /usr/bin/tr -d ' \t\r\n' | /usr/bin/tr 'a-f' 'A-F')"
+  rm -f "$tmp_req"
+  [[ "$hex" =~ ^FADE0C00[0-9A-F]+$ ]] || return 1
+  printf '%s\n' "$hex"
+}
+
+discover_tcc_dbs() {
+  local db legacy_user p
+  if [ -n "${ELDEN_TCC_DBS:-}" ]; then
+    local IFS=':'
+    for db in $ELDEN_TCC_DBS; do
+      [ -f "$db" ] && printf 'test:%s\n' "$db"
+    done
+    return 0
+  fi
+  if [ -f "/Library/Application Support/com.apple.TCC/TCC.db" ]; then
+    printf 'system:%s\n' "/Library/Application Support/com.apple.TCC/TCC.db"
+  fi
+  legacy_user="$TARGET_HOME/Library/Application Support/com.apple.TCC/TCC.db"
+  if [ -f "$legacy_user" ]; then
+    printf 'user:%s\n' "$legacy_user"
+  fi
+  if [ -x /usr/sbin/lsof ] && [ "$TARGET_USER" != "root" ]; then
+    while IFS= read -r p; do
+      [ -f "$p" ] || continue
+      [ "$p" = "$legacy_user" ] && continue
+      printf 'user:%s\n' "$p"
+    done < <(/usr/sbin/lsof -Fn -a -c tccd -u "$TARGET_USER" 2>/dev/null | /usr/bin/sed -n 's/^n//p' | /usr/bin/grep '/TCC\.db$' | /usr/bin/sort -u || true)
+  fi
+}
+
+refresh_tcc_csreqs_after_install() {
+  [ "$(uname -s)" = Darwin ] || return 0
+  [ "${#TCC_REFRESH_APPS[@]}" -gt 0 ] || return 0
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[DRY-RUN][root] refresh existing TCC grants (auth_value=2 only) for: ${TCC_REFRESH_APPS[*]}"
+    return 0
+  fi
+  if [ ! -x /usr/bin/codesign ] || [ ! -x /usr/bin/csreq ] || [ ! -x /usr/bin/sqlite3 ] || [ ! -x /usr/bin/od ]; then
+    return 0
+  fi
+  local dbs=() line
+  while IFS= read -r line; do
+    [ -n "$line" ] && dbs+=("$line")
+  done < <(discover_tcc_dbs)
+  [ "${#dbs[@]}" -gt 0 ] || return 0
+
+  local sys_changed=0 usr_changed=0 total_changed=0
+  local app_path bid hex entry kind db_path sql changed
+  for app_path in "${TCC_REFRESH_APPS[@]}"; do
+    [ -d "$app_path" ] || continue
+    bid="$(extract_app_bundle_id "$app_path" || true)"
+    hex="$(extract_app_csreq_hex "$app_path" || true)"
+    [ -n "$bid" ] && [ -n "$hex" ] || continue
+    sql="PRAGMA busy_timeout = 3000; UPDATE access SET csreq = X'${hex}', last_modified = CAST(strftime('%s','now') AS INTEGER) WHERE client = '${bid}' AND client_type = 0 AND auth_value = 2 AND (csreq IS NULL OR upper(hex(csreq)) != '${hex}'); SELECT changes();"
+    for entry in "${dbs[@]}"; do
+      kind="${entry%%:*}"
+      db_path="${entry#*:}"
+      if [ "$kind" = "test" ]; then
+        changed="$(/usr/bin/sqlite3 -batch -noheader -init /dev/null "$db_path" "$sql" 2>/dev/null | /usr/bin/tail -n 1 || true)"
+      else
+        changed="$(run_root /usr/bin/sqlite3 -batch -noheader -init /dev/null "$db_path" "$sql" 2>/dev/null | /usr/bin/tail -n 1 || true)"
+      fi
+      if [[ "$changed" =~ ^[1-9][0-9]*$ ]]; then
+        total_changed=$((total_changed + changed))
+        if [ "$kind" = "system" ]; then sys_changed=1; fi
+        if [ "$kind" = "user" ]; then usr_changed=1; fi
+      fi
+    done
+  done
+
+  if [ "$sys_changed" -eq 1 ]; then
+    run_root launchctl kickstart -k system/com.apple.tccd.system 2>/dev/null || true
+  fi
+  if [ "$usr_changed" -eq 1 ]; then
+    run_as_user launchctl kickstart -k "gui/${TARGET_UID}/com.apple.tccd" 2>/dev/null || true
+  fi
+  if [ "$total_changed" -gt 0 ]; then
+    echo "    [权限续期] 已同步 ${total_changed} 条既有 TCC 授权签名（仅延续已授权项，未新增权限）"
+  fi
+}
+
 install_tool() {
   local item="$1"
   case "$item" in
@@ -268,8 +386,12 @@ install_tool() {
           return 1
         }
       fi
-      if [ "$tb_src" = "$APPS_DIR/EldenToolbox.app" ]; then return 0; fi
+      if [ "$tb_src" = "$APPS_DIR/EldenToolbox.app" ]; then
+        queue_tcc_refresh_app "$APPS_DIR/EldenToolbox.app"
+        return 0
+      fi
       install_user_app_bundle "$tb_src" "$APPS_DIR/EldenToolbox.app"
+      queue_tcc_refresh_app "$APPS_DIR/EldenToolbox.app"
       echo "    [提示] EldenToolbox.app 已装到 $APPS_DIR/EldenToolbox.app（可随时从启动台打开检查权限与组件）"
       ;;
 
@@ -291,6 +413,8 @@ install_tool() {
       plist_src="$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
 
       install_user_app_bundle "$app_src" "$APPS_DIR/EldenStatus.app"
+      queue_tcc_refresh_app "$APPS_DIR/EldenStatus.app"
+      queue_tcc_refresh_app "$APPS_DIR/EldenStatus.app/Contents/PlugIns/EldenPad.app"
       run_root install -d -m 755 /usr/local/bin
       run_root install -o root -g wheel -m 755 "$daemon_src" /usr/local/bin/elden-refreshd
       local warmup_src
@@ -312,6 +436,7 @@ install_tool() {
         return 1
       }
       install_user_app_bundle "$kbd_src" "$APPS_DIR/EldenKeyboard.app"
+      queue_tcc_refresh_app "$APPS_DIR/EldenKeyboard.app"
       if [ "$AUTOSTART_MODE" = "on" ]; then
         write_user_app_agent "org.elden.EldenKeyboard" "$APPS_DIR/EldenKeyboard.app/Contents/MacOS/EldenKeyboard"
       else
@@ -410,6 +535,7 @@ install_tool() {
       run_root rsync -ac --delete "$settings_src/" /Applications/EldenUnlock.app/
       run_root chown -R root:wheel /Applications/EldenUnlock.app
       run_root chmod -R u+rwX,go+rX,go-w /Applications/EldenUnlock.app
+      queue_tcc_refresh_app /Applications/EldenUnlock.app
       run_root rsync -ac --delete "$bundle_src/" /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle/
       run_root chown -R root:wheel /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
       run_root chmod -R 755 /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
@@ -844,6 +970,10 @@ for item in "${ITEMS[@]}"; do
     autostart-off) set_autostart "off" "$item" ;;
   esac
 done
+
+if [ "$ACTION" = "install" ] || [ "$ACTION" = "update" ]; then
+  refresh_tcc_csreqs_after_install
+fi
 
 # Resolve the shared login agent once, after both tools are in place, including dry runs.
 if [ "$ACTION" = install ] && { [ "$STATUS_INSTALLED_IN_RUN" -eq 1 ] || [ "$UNLOCK_INSTALLED_IN_RUN" -eq 1 ]; }; then
