@@ -7119,7 +7119,7 @@ index 0000000..7e1724e
 +
 +#endif /* MINIMAL_ASSETS_H */
 diff --git a/firmware/boot-manager/tests/test_boot_manager.c b/firmware/boot-manager/tests/test_boot_manager.c
-index 15b8863..bbf33a0 100644
+index 15b8863..d1a8d03 100644
 --- a/firmware/boot-manager/tests/test_boot_manager.c
 +++ b/firmware/boot-manager/tests/test_boot_manager.c
 @@ -13,15 +13,18 @@
@@ -7257,7 +7257,7 @@ index 15b8863..bbf33a0 100644
      /* 3. Touch/key parity tap resolution and absolute pointer coordinate scaling. */
      assert(picker_resolve_tap(0U, -1, 6U) == PICKER_TAP_NONE);
      assert(picker_resolve_tap(0U, 2, 6U) == PICKER_TAP_SELECT);
-@@ -918,6 +998,316 @@ static void test_paused_macos_selects_installer(void)
+@@ -918,6 +998,336 @@ static void test_paused_macos_selects_installer(void)
      assert(boot_decide_after_failure(BOOT_INSTALLER_ENTRY, 2, 2, 0, 0) == BOOT_FAIL_MENU_FALLBACK);
  }
  
@@ -7568,13 +7568,33 @@ index 15b8863..bbf33a0 100644
 +        const char *iu270 = "ui = { theme = \"minimal\", rotation = 270, invert = false }";
 +        assert(minimal_toml_rewrite_inline_table(iu270, (pkr_u32)strlen(iu270), "ui", ukvs270, 3U, rw270, sizeof(rw270), &rw270_len) == 1);
 +        assert(strcmp(rw270, "ui = { theme = \"minimal\", rotation = 270, invert = true, lang = \"zh\" }") == 0);
++
++        /* Long (>512 B) single-line inline table must rewrite cleanly when caller sizes buffer from input + headroom. */
++        char long_in[800];
++        char long_note[601];
++        memset(long_note, 'x', 600U);
++        long_note[600] = '\0';
++        int n_in = snprintf(long_in, sizeof(long_in),
++                            "ui = { theme = \"minimal\", note = \"%s\", rotation = 270, invert = false }",
++                            long_note);
++        assert(n_in > 600 && (size_t)n_in < sizeof(long_in));
++        pkr_u32 long_cap = (pkr_u32)n_in + 768U;
++        char *long_out = (char *)malloc(long_cap);
++        assert(long_out != NULL);
++        pkr_u32 long_out_len = 0U;
++        assert(minimal_toml_rewrite_inline_table(long_in, (pkr_u32)n_in, "ui", ukvs270, 3U, long_out, long_cap, &long_out_len) == 1);
++        assert(long_out_len > 600U && strstr(long_out, long_note) != NULL);
++        assert(strstr(long_out, "rotation = 270") != NULL);
++        assert(strstr(long_out, "invert = true") != NULL);
++        assert(strstr(long_out, "lang = \"zh\"") != NULL);
++        free(long_out);
 +    }
 +}
 +
  int main(int argc, char **argv)
  {
      test_handoff_menu_policy();
-@@ -929,6 +1319,7 @@ int main(int argc, char **argv)
+@@ -929,6 +1339,7 @@ int main(int argc, char **argv)
      test_erhai_buttons_logic();
      test_installed_os_inventory_and_filtering();
      test_picker_layout_touch_and_assets();
@@ -7596,7 +7616,7 @@ index 2a091cf..f8d6bd5 100644
  MAX_STALL_US = 1000000
  FEEDERS = {"MenuWait", "UniXNUBootEntry"}
 diff --git a/firmware/boot-manager/unixnu-boot-manager.patch b/firmware/boot-manager/unixnu-boot-manager.patch
-index 0e134ef..b61d306 100644
+index 0e134ef..4504d50 100644
 --- a/firmware/boot-manager/unixnu-boot-manager.patch
 +++ b/firmware/boot-manager/unixnu-boot-manager.patch
 @@ -1,8 +1,8 @@
@@ -7666,7 +7686,7 @@ index 0e134ef..b61d306 100644
     }
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
 -index 59db487..6f19d9a 100644
-+index 59db487..e5f0379 100644
++index 59db487..6d53de4 100644
  --- a/package/UniXNUPkg/Library/UniXNULib/Config.c
  +++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
 -@@ -20,6 +20,9 @@
@@ -7777,7 +7797,7 @@ index 0e134ef..b61d306 100644
  +  }
  +  {
  +    CONST CHAR8  *Lang = TomlGetString (Ui, "lang", "en");
-@@ -249,10 +264,636 @@ index 59db487..6f19d9a 100644
+@@ -249,10 +264,647 @@ index 59db487..6f19d9a 100644
  +      if (AsciiStriCmp (Lang, "en") != 0) {
  +        ConfigError (Config, "[ui] lang '%a' is not en or zh", Lang);
  +      }
@@ -7874,7 +7894,7 @@ index 0e134ef..b61d306 100644
 + VOID
 + UniXNUConfigLoad (
 +   IN  EFI_HANDLE  ImageHandle,
-+@@ -1644,3 +1754,536 @@ UniXNUConfigLoad (
++@@ -1644,3 +1754,547 @@ UniXNUConfigLoad (
 +     }
 +   }
 + }
@@ -7977,6 +7997,7 @@ index 0e134ef..b61d306 100644
 ++  VOID           *OldRaw;
 ++  UINTN          OldSize;
 ++  CHAR8          *Out;
+++  CHAR8          *Rewritten;
 ++  UINTN          OutCap;
 ++  UINTN          OutLen;
 ++  UINTN          CurSec;
@@ -8060,8 +8081,18 @@ index 0e134ef..b61d306 100644
 ++  }
 ++
 ++  OutCap = OldSize + 768;
-++  Out    = AllocateZeroPool (OutCap);
+++  if ((OutCap < OldSize) || (OutCap > MAX_UINT32)) {
+++    FreePool (OldRaw);
+++    return EFI_BUFFER_TOO_SMALL;
+++  }
+++  Out = AllocateZeroPool (OutCap);
 ++  if (Out == NULL) {
+++    FreePool (OldRaw);
+++    return EFI_OUT_OF_RESOURCES;
+++  }
+++  Rewritten = AllocatePool (OutCap);
+++  if (Rewritten == NULL) {
+++    FreePool (Out);
 ++    FreePool (OldRaw);
 ++    return EFI_OUT_OF_RESOURCES;
 ++  }
@@ -8181,7 +8212,6 @@ index 0e134ef..b61d306 100644
 ++    if (CurSec == 0) {
 ++      CHAR8              DefVal[128];
 ++      CHAR8              ToVal[32];
-++      CHAR8              Rewritten[512];
 ++      pkr_u32            RewrittenLen = 0U;
 ++      minimal_toml_kv_t  BootKvs[2];
 ++      AsciiSPrint (DefVal, sizeof (DefVal), "\"%a\"", DefaultId);
@@ -8194,7 +8224,7 @@ index 0e134ef..b61d306 100644
 ++      BootKvs[1].preserve_if_present = 0;
 ++      INTN  BootInline = minimal_toml_rewrite_inline_table (
 ++                           Line, (pkr_u32)LineLen, "boot", BootKvs, 2U,
-++                           Rewritten, sizeof (Rewritten), &RewrittenLen);
+++                           Rewritten, (pkr_u32)OutCap, &RewrittenLen);
 ++      if (BootInline < 0) {
 ++        Ok = FALSE;
 ++        continue;
@@ -8219,7 +8249,7 @@ index 0e134ef..b61d306 100644
 ++      UiKvs[2].preserve_if_present = 0;
 ++      INTN  UiInline = minimal_toml_rewrite_inline_table (
 ++                         Line, (pkr_u32)LineLen, "ui", UiKvs, 3U,
-++                         Rewritten, sizeof (Rewritten), &RewrittenLen);
+++                         Rewritten, (pkr_u32)OutCap, &RewrittenLen);
 ++      if (UiInline < 0) {
 ++        Ok = FALSE;
 ++        continue;
@@ -8374,6 +8404,7 @@ index 0e134ef..b61d306 100644
 ++    Ok = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
 ++  }
 ++
+++  FreePool (Rewritten);
 ++  FreePool (OldRaw);
 ++  if (!Ok) {
 ++    FreePool (Out);
@@ -8414,7 +8445,7 @@ index 0e134ef..b61d306 100644
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Inject.c b/package/UniXNUPkg/Library/UniXNULib/Inject.c
  index 08f07b8..b56b407 100644
  --- a/package/UniXNUPkg/Library/UniXNULib/Inject.c
-@@ -269,7 +910,7 @@ index 08f07b8..b56b407 100644
+@@ -269,7 +921,7 @@ index 08f07b8..b56b407 100644
       //
       // Global (config + kits) first, then the entry's own, /chosen last.
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
@@ -8423,7 +8454,7 @@ index 0e134ef..b61d306 100644
  --- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
  +++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
  @@ -20,6 +20,7 @@
-@@ -280,18 +921,19 @@ index e3a1220..5094025 100644
+@@ -280,18 +932,19 @@ index e3a1220..5094025 100644
   #include <Protocol/GraphicsOutput.h>
   #include <Protocol/UniXNUMenuPlugin.h>
   #include <Protocol/UniXNULoader.h>
@@ -8446,7 +8477,7 @@ index 0e134ef..b61d306 100644
     EFI_HANDLE       Volume;      ///< Volume for Path/Dtb/Initrd.
     CHAR16           *Path;       ///< "\\EFI\\x.efi" or "fv:<GUID>".
     CHAR16           *Args;
-@@ -299,25 +941,28 @@ index e3a1220..5094025 100644
+@@ -299,25 +952,28 @@ index e3a1220..5094025 100644
     CHAR16           *Confirm;    ///< NULL, or the question shown before this entry boots (it never boots by countdown).
     CHAR16           **ConfirmTitles;  ///< Optional choices offered with the question; each adds ConfirmArgs[i] to Args.
     CHAR16           **ConfirmArgs;
@@ -8479,7 +8510,7 @@ index 0e134ef..b61d306 100644
     OUT UNIXNU_CONFIG   *Config
     );
   
-@@ -331,6 +976,30 @@ index e3a1220..5094025 100644
+@@ -331,6 +987,30 @@ index e3a1220..5094025 100644
  +  VOID
  +  );
  +
@@ -8510,7 +8541,7 @@ index 0e134ef..b61d306 100644
  +VOID
  +MenuCheckpoint (
  +  IN CONST CHAR8  *Message
-@@ -431,7 +1100,31 @@ index e3a1220..5094025 100644
+@@ -431,7 +1111,31 @@ index e3a1220..5094025 100644
   // ---------------------------------------------------------------------------
   // Volumes and files (Volume.c)
   // ---------------------------------------------------------------------------
@@ -8543,7 +8574,7 @@ index 0e134ef..b61d306 100644
     IN CONST CHAR16   *Text
     );
   
-@@ -474,12 +1167,30 @@ index e3a1220..5094025 100644
+@@ -474,12 +1178,30 @@ index e3a1220..5094025 100644
  +  IN UINTN          Selected
  +  );
  +
@@ -8574,7 +8605,7 @@ index 0e134ef..b61d306 100644
  +VOID
  +UniXNUUiPickerDrawCountdown (
  +  IN UNIXNU_UI            *Ui,
-@@ -494,11 +1205,146 @@ index e3a1220..5094025 100644
+@@ -494,11 +1216,146 @@ index e3a1220..5094025 100644
  +UniXNUUiPickerCancelStr (
  +  VOID
  +  );
@@ -8722,7 +8753,7 @@ index 0e134ef..b61d306 100644
   // Menu (Menu.c)
   // ---------------------------------------------------------------------------
   
-@@ -533,7 +1379,7 @@ index e3a1220..5094025 100644
+@@ -533,7 +1390,7 @@ index e3a1220..5094025 100644
   **/
   VOID
   UniXNUMenuRunTools (
@@ -8731,7 +8762,7 @@ index 0e134ef..b61d306 100644
   /**
     Ask the user to confirm an entry that has a `confirm` text. Without choices only the Enter key (the power key on a device with
     hardware keys) confirms and any other key cancels. With choices, Up/Down step through them and a final Cancel (selected first),
-@@ -637,18 +1483,20 @@ index c54a57a..8eb5ef2 100644
+@@ -637,18 +1494,20 @@ index c54a57a..8eb5ef2 100644
     }
   }
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
@@ -8755,7 +8786,7 @@ index 0e134ef..b61d306 100644
   #define SCAN_SUSPEND  0x0102
   #endif
   
-@@ -673,7 +1521,7 @@ index e3e4619..32e1838 100644
+@@ -673,7 +1532,7 @@ index e3e4619..32e1838 100644
   //
   // Physical input = a SimpleTextIn instance that sits on a device path; the
   // ConSplitter's virtual handle has none.
@@ -8764,7 +8795,7 @@ index 0e134ef..b61d306 100644
   DrawCountdown (
     IN UNIXNU_UI      *Ui,
     IN UNIXNU_CONFIG  *Config,
-@@ -687,62 +1535,301 @@ index e3e4619..32e1838 100644
+@@ -687,62 +1546,301 @@ index e3e4619..32e1838 100644
   {
     CHAR16  Line[128];
   
@@ -9111,7 +9142,7 @@ index 0e134ef..b61d306 100644
  +  EFI_STATUS                     Status;
  +  EFI_EVENT                      Timer;
  +  EFI_EVENT                      Events[3];
-@@ -754,6 +1841,8 @@ index e3e4619..32e1838 100644
+@@ -754,6 +1852,8 @@ index e3e4619..32e1838 100644
  +  EFI_ABSOLUTE_POINTER_PROTOCOL  *Touch;
  +  BOOLEAN                        TouchDown;
  +  BOOLEAN                        Picker;
@@ -9120,7 +9151,7 @@ index 0e134ef..b61d306 100644
  +  UINTN                          FocusCount;
  +  UINTN                          Selected;
     UINTN          Previous;
-@@ -783,7 +1872,9 @@ index e3e4619..32e1838 100644
+@@ -783,7 +1883,9 @@ index e3e4619..32e1838 100644
  +
  +  Count             = Config->EntryCount;
  +  Picker            = !IsTools && UniXNUUiPickerIsActive (Ui);
@@ -9131,7 +9162,7 @@ index 0e134ef..b61d306 100644
  +  Selected          = Config->DefaultIndex;
  +  Touch             = NULL;
  +  TouchEvent        = 0;
-@@ -842,11 +1933,11 @@ index e3e4619..32e1838 100644
+@@ -842,11 +1944,11 @@ index e3e4619..32e1838 100644
     }
   
     RotateMs = Config->RotateSeconds * 1000;
@@ -9145,7 +9176,7 @@ index 0e134ef..b61d306 100644
  +    Selected = CountdownTarget;
  +  }
  +
-@@ -862,7 +1953,7 @@ index e3e4619..32e1838 100644
+@@ -862,7 +1964,7 @@ index e3e4619..32e1838 100644
  -    HasInput ? L"Up/Down: select    Enter: boot    1-9: boot entry    Esc: stop timer"
  -             : L"No input device: the default entry boots when the timer ends"
  -    );
@@ -9154,7 +9185,7 @@ index 0e134ef..b61d306 100644
  +    UniXNUUiDrawStatus (
  +      Ui,
  +      1,
-@@ -873,14 +1964,14 @@ index e3e4619..32e1838 100644
+@@ -873,14 +1975,14 @@ index e3e4619..32e1838 100644
     if (Ui->Notice[0] != L'\0') {
       UniXNUUiDrawStatus (Ui, 2, Ui->Notice);
     }
@@ -9171,7 +9202,7 @@ index 0e134ef..b61d306 100644
  +    //
  +    // Touch starts behind the drawn menu, on the countdown's time. The timer starts only afterwards, so no tick that
  +    // came due meanwhile goes ahead of a key pressed meanwhile.
-@@ -924,7 +2015,7 @@ index e3e4619..32e1838 100644
+@@ -924,7 +2026,7 @@ index e3e4619..32e1838 100644
   
     UserActive      = FALSE;
     RotateAccum     = 0;
@@ -9180,7 +9211,7 @@ index 0e134ef..b61d306 100644
       INTN  Second = (RemainingMs < 0) ? -1 : (RemainingMs + 999) / 1000;
   
       if (Second != LastShownSecond) {
-@@ -938,7 +2029,7 @@ index e3e4619..32e1838 100644
+@@ -938,7 +2040,7 @@ index e3e4619..32e1838 100644
       if (EFI_ERROR (Status)) {
         break;
       }
@@ -9189,7 +9220,7 @@ index 0e134ef..b61d306 100644
         if (RemainingMs > 0) {
           RemainingMs -= TICK_MS;
           if (RemainingMs <= 0) {
-@@ -988,7 +2079,7 @@ index e3e4619..32e1838 100644
+@@ -988,7 +2090,7 @@ index e3e4619..32e1838 100644
         }
   
         if (!UserActive && (RotateMs > 0) && (Count > 1)) {
@@ -9198,7 +9229,7 @@ index 0e134ef..b61d306 100644
             Selected    = (Selected + 1) % Count;
           }
         }
-@@ -1004,27 +2095,70 @@ index e3e4619..32e1838 100644
+@@ -1004,27 +2106,70 @@ index e3e4619..32e1838 100644
  +        continue;
  +      }
  +      TouchDown = TRUE;
@@ -9288,7 +9319,7 @@ index 0e134ef..b61d306 100644
  +    } else if ((KeyEvent != 0) && (Signaled == KeyEvent)) {
         if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
           continue;
-@@ -1043,7 +2177,7 @@ index e3e4619..32e1838 100644
+@@ -1043,7 +2188,7 @@ index e3e4619..32e1838 100644
  -        Selected    = Config->DefaultIndex;
  +        UserActive        = TRUE;
  +        RemainingMs       = -1;
@@ -9297,7 +9328,7 @@ index 0e134ef..b61d306 100644
  +        CountdownTerminal = FALSE;
  +      } else if (RemainingMs >= 0) {
  +        RemainingMs       = -1;
-@@ -1064,7 +2198,7 @@ index e3e4619..32e1838 100644
+@@ -1064,7 +2209,7 @@ index e3e4619..32e1838 100644
         } else if ((Key.UnicodeChar >= L'1') && (Key.UnicodeChar <= L'9') && ((UINTN)(Key.UnicodeChar - L'1') < Count)) {
           Selected = Key.UnicodeChar - L'1';
           UniXNULog ("menu: key %c, booting %u", Key.UnicodeChar, (UINT32)Selected);
@@ -9306,7 +9337,7 @@ index 0e134ef..b61d306 100644
         } else if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||
                    (Key.UnicodeChar == L' ') || (Key.ScanCode == SCAN_RIGHT) || (Key.ScanCode == SCAN_SUSPEND))
         {
-@@ -1072,11 +2206,29 @@ index e3e4619..32e1838 100644
+@@ -1072,11 +2217,29 @@ index e3e4619..32e1838 100644
  +          UniXNUUiPickerToggleLang (Ui, Config, Selected);
  +          LastShownSecond = -2;
  +          continue;
@@ -9337,7 +9368,7 @@ index 0e134ef..b61d306 100644
   
     gBS->SetTimer (Timer, TimerCancel, 0);
     gBS->CloseEvent (Timer);
-@@ -1099,7 +2251,7 @@ index e3e4619..32e1838 100644
+@@ -1099,7 +2262,7 @@ index e3e4619..32e1838 100644
   //
   // The Tools submenu reuses the ordinary menu loop against a temporary config
   // whose entries are the installed menu plugins plus a leading Back entry. The
@@ -9346,7 +9377,7 @@ index 0e134ef..b61d306 100644
     CopyMem (SavedNotice, Ui->Notice, sizeof (SavedNotice));
     Ui->Notice[0] = L'\0';
     for ( ; ;) {
-@@ -1108,7 +2260,7 @@ index e3e4619..32e1838 100644
+@@ -1108,7 +2271,7 @@ index e3e4619..32e1838 100644
       if ((Selected == 0) || (Selected > PluginCount)) {
         break;
       }
@@ -9355,7 +9386,7 @@ index 0e134ef..b61d306 100644
   
   BOOLEAN
   UniXNUMenuConfirm (
-@@ -1151,14 +2303,14 @@ index e3e4619..32e1838 100644
+@@ -1151,14 +2314,14 @@ index e3e4619..32e1838 100644
  +  *Choice   = 0;
  +  Touch     = NULL;
  +  TouchDown = FALSE;
@@ -9372,7 +9403,7 @@ index 0e134ef..b61d306 100644
   
     UnicodeSPrint (Line, sizeof (Line), L"%s", Entry->Confirm);
     UniXNUUiDrawStatus (Ui, 0, Line);
-@@ -1182,8 +2334,8 @@ index e3e4619..32e1838 100644
+@@ -1182,8 +2345,8 @@ index e3e4619..32e1838 100644
  +  }
  +  if (Touch != NULL) {
  +    Touch->Reset (Touch, FALSE);
@@ -9383,7 +9414,7 @@ index 0e134ef..b61d306 100644
  +  Timer  = NULL;
  +  Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Timer);
  +  if (EFI_ERROR (Status)) {
-@@ -1193,8 +2345,8 @@ index e3e4619..32e1838 100644
+@@ -1193,8 +2356,8 @@ index e3e4619..32e1838 100644
  +  if (EFI_ERROR (Status)) {
  +    gBS->CloseEvent (Timer);
  +    return FALSE;
@@ -9394,7 +9425,7 @@ index 0e134ef..b61d306 100644
  +  EventCount = 0;
  +  KeyEvent   = 0;
  +  TouchEvent = 0;
-@@ -1220,7 +2372,7 @@ index e3e4619..32e1838 100644
+@@ -1220,7 +2383,7 @@ index e3e4619..32e1838 100644
  -      UniXNUUiDrawStatus (Ui, 1, L"");
  +    if (NeedsRedraw) {
  +      if (Items > 0) {
@@ -9403,7 +9434,7 @@ index 0e134ef..b61d306 100644
  +        UnicodeSPrint (Line, sizeof (Line), L"<  %s  >", (Shown + 1 == Items) ? CancelStr : Entry->ConfirmTitles[Shown]);
  +        UniXNUUiDrawStatus (Ui, 1, Line);
  +      } else {
-@@ -1233,18 +2385,18 @@ index e3e4619..32e1838 100644
+@@ -1233,18 +2396,18 @@ index e3e4619..32e1838 100644
  -      return FALSE;
  +    if (EFI_ERROR (MenuWait (EventCount, Events, &Signaled))) {
  +      break;
@@ -9426,7 +9457,7 @@ index 0e134ef..b61d306 100644
  +    if ((TouchEvent != 0) && (Signaled == TouchEvent)) {
  +      EFI_ABSOLUTE_POINTER_STATE  Pt;
  +      if (EFI_ERROR (Touch->GetState (Touch, &Pt))) {
-@@ -1256,8 +2408,20 @@ index e3e4619..32e1838 100644
+@@ -1256,8 +2419,20 @@ index e3e4619..32e1838 100644
  +        continue;
  +      }
  +      TouchDown = TRUE;
@@ -9449,7 +9480,7 @@ index 0e134ef..b61d306 100644
  +      ZeroMem (&Key, sizeof (Key));
  +      if (Za == PICKER_CFM_PREV) {
  +        Key.ScanCode = SCAN_UP;
-@@ -1269,9 +2433,9 @@ index e3e4619..32e1838 100644
+@@ -1269,9 +2444,9 @@ index e3e4619..32e1838 100644
  +        Key.ScanCode = SCAN_ESC;
  +      }
  +    } else if ((KeyEvent == 0) || EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
@@ -9462,7 +9493,7 @@ index 0e134ef..b61d306 100644
  +    IdleMs = 0;
  +
       if (Items > 0) {
-@@ -1289,7 +2453,7 @@ index e3e4619..32e1838 100644
+@@ -1289,7 +2464,7 @@ index e3e4619..32e1838 100644
           continue;
         }
       }
@@ -9471,7 +9502,7 @@ index 0e134ef..b61d306 100644
       if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED)) {
         if (Items > 0) {
           if (Shown + 1 == Items) {
-@@ -1315,39 +2479,49 @@ index e3e4619..32e1838 100644
+@@ -1315,39 +2490,49 @@ index e3e4619..32e1838 100644
  +  return Confirmed;
   }
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Ui.c b/package/UniXNUPkg/Library/UniXNULib/Ui.c
@@ -9528,7 +9559,7 @@ index 0e134ef..b61d306 100644
  +  if (UniXNUUiPickerIsActive (Ui)) {
  +    UniXNUUiPickerDrawFrame (Ui, Config);
  +    return;
-@@ -1356,10 +2530,15 @@ index 30cbb96..ef206f2 100644
+@@ -1356,10 +2541,15 @@ index 30cbb96..ef206f2 100644
     if (Ui->Theme == UniXNUThemeOcLike) {
       UniXNUUiOcLikeDrawFrame (Ui, Config);
       return;
@@ -9545,7 +9576,7 @@ index 0e134ef..b61d306 100644
  +  if (UniXNUUiPickerIsActive (Ui)) {
  +    UniXNUUiPickerDrawEntry (Ui, Config, Index, Selected);
  +    return;
-@@ -1368,10 +2547,15 @@ index 30cbb96..ef206f2 100644
+@@ -1368,10 +2558,15 @@ index 30cbb96..ef206f2 100644
     if (Index >= Ui->VisibleRows) {
       return;
     }
@@ -9562,7 +9593,7 @@ index 0e134ef..b61d306 100644
  +  if (UniXNUUiPickerIsActive (Ui)) {
  +    UniXNUUiPickerDrawStatus (Ui, Line, Text);
  +    return;
-@@ -1381,14 +2565,15 @@ index 30cbb96..ef206f2 100644
+@@ -1381,14 +2576,15 @@ index 30cbb96..ef206f2 100644
       UniXNUUiOcLikeDrawStatus (Ui, Line, Text);
       return;
  diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
@@ -9580,7 +9611,7 @@ index 0e134ef..b61d306 100644
     Volume.c
  +  ErhaiBootBridge.c
  +  ErhaiTouch.c
-@@ -1411,7 +2596,7 @@ index 2128590..e35ae48 100644
+@@ -1411,7 +2607,7 @@ index 2128590..e35ae48 100644
     MemoryAllocationLib
     PcdLib
     PrintLib
@@ -9589,7 +9620,7 @@ index 0e134ef..b61d306 100644
     gEfiFileInfoGuid                ## CONSUMES
     gFdtTableGuid                   ## SOMETIMES_CONSUMES ## SOMETIMES_PRODUCES
     gLinuxEfiInitrdMediaGuid        ## SOMETIMES_PRODUCES
-@@ -1419,3 +2604,358 @@ index 2128590..e35ae48 100644
+@@ -1419,3 +2615,358 @@ index 2128590..e35ae48 100644
     gUniXNUBlockSliceGuid        ## SOMETIMES_PRODUCES
   
   [Protocols]
