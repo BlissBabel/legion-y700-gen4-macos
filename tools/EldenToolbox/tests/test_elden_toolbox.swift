@@ -256,21 +256,9 @@ struct TestEldenToolbox {
         precondition(hardware == "sm8750-v1-24952f8f98f4a97b3b5f2a34859aaf4a0308d5b180b57f499181f5c486ca1544")
         precondition((try? EldenHardware.format([UInt8](repeating:0,count:32))) == nil)
 
-        let intent = #"{"schema":"elden.install-plan/v1","model":"TB322FC","system":"android","bl":"locked","firmware":"1.5.10.096","keepData":false,"host":"mac","size":512,"mode":2,"android":128,"linux":0,"release":"v1.0.3-elden"}"#
-        let decoded = try InstallIntent.read(Data(intent.utf8))
-        precondition(decoded.android == 128)
         let drivers = TabletInspection.drivers("org.erhai.driver.Sm8750Gpu (1.2.3) org.apple.Foo (9)")
         precondition(drivers == ["Sm8750Gpu": "1.2.3"])
-        let storage = try PropertyListSerialization.data(fromPropertyList: ["AllDisksAndPartitions": [
-            ["Size":512000000000,"Partitions":[["VolumeName":"macos","Size":320 << 30],["VolumeName":"userdata","Size":128 << 30]]]
-        ]],format:.xml,options:0)
-        precondition(TabletInspection.compare(decoded,release:decoded.release,plist:storage).contains("已核对"))
-        precondition(TabletInspection.compare(decoded,release:nil,plist:storage).contains("未知"))
-        for invalid in [intent.replacingOccurrences(of:"128",with:"448"),intent.replacingOccurrences(of:"v1",with:"v2"),
-                        intent.replacingOccurrences(of:"TB322FC",with:"other"),intent.replacingOccurrences(of:"{",with:#"{"command":"write","#)] {
-            precondition((try? InstallIntent.read(Data(invalid.utf8))) == nil)
-        }
-        print("PASS: hardware digest, installation plan, driver versions and layout checks")
+        print("PASS: hardware digest and loaded driver versions")
     }
 
     @MainActor

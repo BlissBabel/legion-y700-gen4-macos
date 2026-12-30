@@ -2,37 +2,6 @@
 import AppKit
 import Security
 import SwiftUI
-import UniformTypeIdentifiers
-
-struct InstallIntent: Decodable {
-    let schema, model, system, bl, firmware, host, release: String
-    let keepData: Bool
-    let size, mode, android, linux: Int
-
-    static func read(_ data: Data) throws -> Self {
-        let failure = UpdateError("无法读取这份方案，请从 Elden 官网重新导出。")
-        let fields: Set<String> = [
-            "schema", "model", "system", "bl", "firmware", "host", "release", "keepData", "size", "mode", "android",
-            "linux",
-        ]
-        guard data.count <= 16384,
-            let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any], Set(raw.keys) == fields,
-            let p = try? JSONDecoder().decode(Self.self, from: data),
-            p.schema == "elden.install-plan/v1", p.model == "TB322FC",
-            ["android", "macos", "multi", "unknown"].contains(p.system),
-            ["locked", "unlocked", "unknown"].contains(p.bl),
-            ["windows", "mac", "linux", "unknown"].contains(p.host),
-            p.firmware.wholeMatch(of: #/[A-Za-z0-9._-]{0,48}/#) != nil,
-            p.release.wholeMatch(of: #/unknown|v\d+\.\d+\.\d+-elden/#) != nil,
-            let usable = [256: 210, 512: 448, 1024: 926][p.size], (1...3).contains(p.mode),
-            (0...926).contains(p.android), (0...926).contains(p.linux),
-            p.mode == 1 ? p.android == 0 : p.android >= 16,
-            p.mode == 3 ? p.linux >= 32 : p.linux == 0,
-            p.android + p.linux + 64 <= usable
-        else { throw failure }
-        return p
-    }
-}
 
 enum TabletInspection {
     static func drivers(_ text: String) -> [String: String] {
@@ -41,38 +10,6 @@ enum TabletInspection {
             if result.count < 48 && m.2.count <= 32 { result[String(m.1)] = String(m.2) }
         }
         return result
-    }
-
-    static func compare(_ p: InstallIntent, release: String?, plist: Data) -> String {
-        guard release == p.release, release != nil else { return "系统发行版本不同或未知，不能套用这份方案。" }
-        guard let info = try? PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any],
-            let disks = info["AllDisksAndPartitions"] as? [[String: Any]]
-        else { return "无法读取真实分区，请返回电脑向导核对备份。" }
-        let candidates = disks.filter { disk in
-            guard let parts = disk["Partitions"] as? [[String: Any]] else { return false }
-            let names = parts.compactMap { ($0["VolumeName"] as? String)?.lowercased() }
-            return names.contains("userdata") && names.contains("macos")
-        }
-        guard candidates.count == 1, let disk = candidates.first, let bytes = disk["Size"] as? Int,
-            let parts = disk["Partitions"] as? [[String: Any]]
-        else { return "未识别唯一的平板系统盘。请在电脑向导核对主备分区表。" }
-        guard abs(Double(bytes) / 1e9 - Double(p.size)) < Double(p.size) * 0.15 else { return "实机容量与方案不同，请重新规划。" }
-        var sizes = [String: Int]()
-        for part in parts {
-            guard let label = (part["VolumeName"] as? String)?.lowercased(), let size = part["Size"] as? Int else {
-                continue
-            }
-            if sizes[label] != nil { return "分区名称重复，请手动核对。" }
-            sizes[label] = size
-        }
-        let gib = 1 << 30
-        guard let mac = sizes["macos"], mac >= 64 * gib, let android = sizes["userdata"],
-            p.mode == 1 ? android <= gib : android == p.android * gib,
-            (sizes["linux_rootfs"] ?? 0) == p.linux * gib, sizes["shared_data"] == nil
-        else {
-            return "当前布局与目标不同。请先核实备份，再到电脑向导重新确认。"
-        }
-        return "系统版本、容量及目标分区已核对。原厂备份和固件仍须在电脑向导中核实。"
     }
 }
 
@@ -231,8 +168,6 @@ struct DeviceConnect: View {
     @State private var status = ""
     @State private var region = ""
     @State private var busy = false
-    @State private var inspection = ""
-    @State private var intent: InstallIntent?
     private let areas = [
         ("east-asia", "东亚"), ("south-asia", "南亚"), ("se-asia", "东南亚"), ("west-asia", "西亚与中亚"),
         ("north-asia", "北亚"), ("europe", "欧洲"), ("africa", "非洲"), ("north-america", "北美洲"),
@@ -283,38 +218,6 @@ struct DeviceConnect: View {
                     }
                 }
                 if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
-            }
-            Section("安装方案") {
-                Button("导入官网方案…") {
-                    let panel = NSOpenPanel()
-                    panel.allowedContentTypes = [.json]
-                    guard panel.runModal() == .OK, let url = panel.url else { return }
-                    do {
-                        let file = try FileHandle(forReadingFrom: url)
-                        defer { try? file.close() }
-                        intent = try InstallIntent.read(try file.read(upToCount: 16385) ?? Data())
-                        status = ""
-                    } catch {
-                        intent = nil
-                        status = error.localizedDescription
-                    }
-                }
-                if let p = intent {
-                    Text("\(p.model) · \(p.size) GB · \(p.mode) 个系统 · \(p.release)")
-                    Text("Android \(p.android) GiB · Linux \(p.linux) GiB · 剩余计划用于 macOS")
-                    Text(p.keepData ? "要求保留个人数据，须另行核实备份与分区。" : "操作前请检查本机备份。")
-                    Text(inspection)
-                        .task(id: "\(p.release)-\(p.size)-\(p.mode)-\(p.android)-\(p.linux)") {
-                            inspection = "正在只读核对系统盘…"
-                            let (status, text) = await Task.detached {
-                                ToolboxScanner.runCapture("/usr/sbin/diskutil", ["list", "-plist", "physical"])
-                            }.value
-                            guard !Task.isCancelled else { return }
-                            inspection = TabletInspection.compare(
-                                p, release: Connection.manifest()?.tag, plist: status == 0 ? Data(text.utf8) : Data())
-                        }
-                    Text("仅对照计划，不执行分区或刷写。").foregroundStyle(.secondary)
-                }
             }
         }.formStyle(.grouped).navigationTitle("我的设备")
             .task {

@@ -162,14 +162,6 @@ def inspect_layout(primary: Path, backup: Path | None = None, *, allow_unknown: 
     return {
         "ok": True, "sku_gb": sku_gb_from_gpt_info(info),
         "usable_gib": round(usable * gpt.SECTOR_SIZE / (1 << 30), 2),
-        # Only sizes for the optional offline planner. No GPT identifiers or paths.
-        "storage": {
-            "schema": "elden.storage/v1", "model": "TB322FC", "size": sku_gb_from_gpt_info(info),
-            "total": info["total_sectors"] * gpt.SECTOR_SIZE, "pool": usable * gpt.SECTOR_SIZE,
-            **{key: parts.get(name, {}).get("num_sectors", 0) * gpt.SECTOR_SIZE
-               for key, name in (("android", "userdata"), ("mac", "macos"), ("linux", "linux_rootfs"))},
-            "other": bool(unknown or "shared_data" in parts),
-        } if backup is not None else None,
         "already_carved": installed, "existing_systems": systems,
         "backup_checked": backup is not None, "shared": "shared_data" in parts,
         "legacy_shared_data": "shared_data" in parts

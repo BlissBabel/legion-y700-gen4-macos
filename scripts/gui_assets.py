@@ -1562,14 +1562,6 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               <p>颜色条会实时显示各系统大小，剩余空间自动分配给 macOS。</p>
             </div>
 
-            <details class="card">
-              <summary>导入官网安装方案</summary>
-              <p>仅导入空间预览。请先选择本机原厂备份，向导会重新检查布局。</p>
-              <button type="button" id="export-storage">复制本机布局到规划器</button>
-              <textarea hidden readonly id="storage-json" aria-label="仅含容量的布局摘要"></textarea>
-              <input type="file" id="website-plan" accept=".json,application/json">
-              <p id="website-result" role="status"></p>
-            </details>
             <div class="coach-bar" id="coach-layout">
               <div class="coach-main">
                 <span class="coach-dot" id="coach-layout-dot">2</span>
@@ -2938,80 +2930,6 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       }} else {{
         goStepIndex(app.stepIdx + 1);
       }}
-    }});
-
-    $('export-storage').addEventListener('click', async () => {{
-      const output = $('storage-json'), status = $('website-result');
-      output.hidden = true;
-      output.value = '';
-      try {{
-        const {{gpt}} = await apiPost('/api/inspect', {{
-          gpt_main0:$('inp-gpt0').value.trim(), gpt_backup0:$('inp-gpt0-bak').value.trim()
-        }});
-        if (!gpt?.ok || !gpt.backup_checked || !gpt.storage) throw Error();
-        output.value = JSON.stringify(gpt.storage);
-        try {{
-          await navigator.clipboard.writeText(output.value);
-          status.textContent = '已复制容量摘要。请在官网规划器的空间步骤粘贴。';
-        }} catch {{
-          output.hidden = false;
-          output.select();
-          status.textContent = '请复制上方容量摘要，在官网规划器的空间步骤粘贴。';
-        }}
-      }} catch {{ status.textContent = '请先选取并核对本机主、备分区表。'; }}
-    }});
-    $('website-plan').addEventListener('change', async (event) => {{
-      const file = event.target.files[0];
-      event.target.value = '';
-      const result = $('website-result');
-      if (!file) return;
-      result.textContent = '正在核对备份与容量…';
-      try {{
-        if (file.size > 16384) throw Error();
-        const p = JSON.parse(await file.text());
-        const keys = 'android bl firmware host keepData linux mode model release schema size system';
-        if (!p || Object.keys(p).sort().join(' ') !== keys || p.schema !== 'elden.install-plan/v1' ||
-            p.model !== 'TB322FC' || ![256,512,1024].includes(p.size) || ![1,2,3].includes(p.mode) ||
-            !['locked','unlocked','unknown'].includes(p.bl) || !['windows','mac','linux','unknown'].includes(p.host) ||
-            !['android','macos','multi','unknown'].includes(p.system) || typeof p.keepData !== 'boolean' ||
-            typeof p.firmware !== 'string' || !/^[A-Za-z0-9._-]{{0,48}}$/.test(p.firmware) ||
-            typeof p.release !== 'string' || !/^(unknown|v[0-9]+[.][0-9]+[.][0-9]+-elden)$/.test(p.release) ||
-            ![p.android,p.linux].every(v=>Number.isInteger(v)&&v>=0&&v<=926)) throw Error();
-        const preset = ['macos-only','android-macos','android-linux-macos'][p.mode-1];
-        const layout = await apiPost('/api/layout-preview', {{sku_gb:p.size,preset,android_gib:p.android,linux_gib:p.linux,shared_gib:0}});
-        if (layout.android_gib !== p.android || layout.linux_gib !== p.linux) throw Error();
-        const summary = p.size+' GB · Android '+p.android+' GiB · Linux '+p.linux+' GiB · macOS '+layout.macos_gib+' GiB。';
-        result.textContent = summary;
-        if (p.keepData) {{ result.textContent += '要求保留原数据，不能直接缩容。'; return; }}
-        if (p.system !== 'android' || p.bl === 'unknown' || !['windows','mac'].includes(p.host) ||
-            !['1.5.10.096','1.1.11.073','1.5.10.063','1.5.10.259','1.5.10.358'].includes(p.firmware) ||
-            p.release === 'unknown' || p.release !== RELEASE_TAG ||
-            (p.bl === 'unlocked') !== $('chk-unlocked-bl').checked) {{
-          result.textContent += '请核对原系统、固件、引导锁和发布版本。未更改选项。'; return;
-        }}
-        const {{gpt}} = await apiPost('/api/inspect', {{
-          gpt_main0:$('inp-gpt0').value.trim(), gpt_backup0:$('inp-gpt0-bak').value.trim()
-        }});
-        if (!gpt?.ok || !gpt.backup_checked || gpt.sku_gb !== p.size || gpt.already_carved ||
-            !gpt.storage || gpt.storage.pool / 1073741824 < p.android + p.linux + 64 ||
-            gpt.shared || gpt.legacy_shared_data || gpt.unknown_partitions?.length ||
-            gpt.existing_systems?.join(',') !== 'android') {{
-          result.textContent += '备份未通过检查，或已有其他布局。未更改选项。'; return;
-        }}
-        if (p.android % 8 || p.linux % 8) {{
-          result.textContent += '当前向导的空间滑块按 8 GiB 调节，请手动核对。'; return;
-        }}
-        if (!confirm(summary+'请确认本机固件为 '+p.firmware+'、资料已备份。只填入预览，不写盘。')) return;
-        $('sel-sku').value = String(p.size);
-        for (const id of ['android','linux']) {{
-          const slider = $('rng-'+id);
-          slider.max = String(p.size);
-          slider.value = String(p[id]);
-        }}
-        $('rng-shared').value = '0';
-        document.querySelector('#os-cards [data-preset="'+preset+'"]').click();
-        result.textContent += '已填入预览。继续之前请核对实际版本和备份。';
-      }} catch {{ result.textContent = '无法核对方案，请检查文件和本机备份。'; }}
     }});
 
     document.querySelectorAll('#os-cards .choice-card').forEach((card) => {{

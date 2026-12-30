@@ -4,7 +4,7 @@ import AppKit
 import Foundation
 import WebKit
 
-final class WizardAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+final class WizardAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
     private var backendProcess: Process?
@@ -129,7 +129,6 @@ final class WizardAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         webView = WKWebView(frame: backdrop.bounds, configuration: config)
         webView.autoresizingMask = [.width, .height]
         webView.navigationDelegate = self
-        webView.uiDelegate = self
         webView.setValue(false, forKey: "drawsBackground")
 
         let loadingHTML = """
@@ -360,32 +359,6 @@ final class WizardAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         alert.beginSheetModal(for: window) { _ in
             NSApp.terminate(nil)
         }
-    }
-
-    private func isWizard(_ frame: WKFrameInfo) -> Bool {
-        guard frame.isMainFrame, let backendURL, let url = frame.request.url else { return false }
-        return url.scheme == backendURL.scheme && url.host == backendURL.host && url.port == backendURL.port
-    }
-
-    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
-                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
-        guard isWizard(frame) else { return completionHandler(nil) }
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.json]
-        panel.allowsMultipleSelection = false
-        panel.beginSheetModal(for: window) { result in
-            completionHandler(result == .OK ? panel.urls : nil)
-        }
-    }
-
-    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
-                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
-        guard isWizard(frame) else { return completionHandler(false) }
-        let alert = NSAlert()
-        alert.messageText = message
-        alert.addButton(withTitle: "确认")
-        alert.addButton(withTitle: "取消")
-        alert.beginSheetModal(for: window) { completionHandler($0 == .alertFirstButtonReturn) }
     }
 
     // MARK: - JS <-> Native Bridge (NSOpenPanel Sheet, Finder, Window Drag)
