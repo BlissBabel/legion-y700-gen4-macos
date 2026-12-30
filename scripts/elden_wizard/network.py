@@ -2,7 +2,9 @@
 """Mirror selection, proxy settings and verified downloads."""
 from __future__ import annotations
 
+from collections import deque
 import concurrent.futures
+from contextvars import ContextVar
 from dataclasses import replace
 import hashlib
 import os
@@ -34,6 +36,51 @@ MIRROR_PRESETS: dict[str, dict[str, str]] = {
     "offline": {"label": "纯离线模式（仅使用本地已下载的预编译包与上游目录）", "prefix": ""},
 }
 MIRROR_FALLBACK_ORDER: tuple[str, ...] = ("ghproxy_org", "wget_la", "hk_ghproxy", "direct")
+DOWNLOAD_READ_CHUNK_BYTES = 64 * 1024
+FAILOVER_SOCKET_TIMEOUT_S = 15.0
+LOW_SPEED_GRACE_S = 6.0
+LOW_SPEED_WINDOW_S = 15.0
+LOW_SPEED_MIN_BPS = 32 * 1024
+LOW_SPEED_MIN_FILE_BYTES = 256 * 1024
+_TRANSFER_OPTIONS: ContextVar[tuple[float, bool]] = ContextVar("_TRANSFER_OPTIONS", default=(30.0, False))
+
+
+class DownloadStalledError(TimeoutError):
+    """Raised when a non-final download source stays below minimum throughput for the stall window."""
+
+
+class _LowSpeedGuard:
+    def __init__(self, *, enabled: bool, total_bytes: int) -> None:
+        self.enabled = enabled and (total_bytes == 0 or total_bytes >= LOW_SPEED_MIN_FILE_BYTES)
+        self.total_bytes = total_bytes
+        now = time.monotonic()
+        self.start_t = now
+        self.samples: deque[tuple[float, int]] = deque([(now, 0)])
+
+    def update(self, done_bytes: int) -> None:
+        if not self.enabled or (self.total_bytes > 0 and done_bytes >= self.total_bytes):
+            return
+        now = time.monotonic()
+        self.samples.append((now, done_bytes))
+        while len(self.samples) > 1 and (now - self.samples[1][0]) >= LOW_SPEED_WINDOW_S:
+            self.samples.popleft()
+        if (now - self.start_t) < LOW_SPEED_GRACE_S:
+            return
+        oldest_t, oldest_b = self.samples[0]
+        span = now - oldest_t
+        if span >= LOW_SPEED_WINDOW_S:
+            rate = (done_bytes - oldest_b) / span
+            if rate < LOW_SPEED_MIN_BPS:
+                raise DownloadStalledError(
+                    f"下载速率过慢 ({rate / 1024:.1f} KiB/s < {LOW_SPEED_MIN_BPS / 1024:.0f} KiB/s，持续 {span:.0f}s)"
+                )
+
+
+def _read_chunk(resp, size: int = DOWNLOAD_READ_CHUNK_BYTES) -> bytes:
+    reader = getattr(resp, "read1", None)
+    if callable(reader):
+        return reader(size)
+    return resp.read(size)
 
 
 def normalize_mirror_prefix(prefix: str) -> str:
@@ -171,12 +218,14 @@ def candidate_mirror_modes(state: WizardState) -> list[str]:
 
 def _download_with_progress(url: str, dst: Path, *, state: WizardState | None = None,
                             progress_cb: Callable[[int, int], None] | None = None) -> Path:
+    timeout_s, low_speed_abort = _TRANSFER_OPTIONS.get()
     opener = _build_url_opener(state)
     req = urllib.request.Request(url, headers={"User-Agent": "elden-wizard/1.0"})
-    with opener.open(req, timeout=30) as resp, dst.open("wb") as out:
+    with opener.open(req, timeout=timeout_s) as resp, dst.open("wb") as out:
         total = int(resp.headers.get("Content-Length") or 0)
         done = 0
-        while chunk := resp.read(256 * 1024):
+        guard = _LowSpeedGuard(enabled=low_speed_abort, total_bytes=total)
+        while chunk := _read_chunk(resp, DOWNLOAD_READ_CHUNK_BYTES):
             out.write(chunk)
             done += len(chunk)
             if progress_cb:
@@ -184,6 +233,7 @@ def _download_with_progress(url: str, dst: Path, *, state: WizardState | None = 
             elif total > 0 and sys.stdout.isatty():
                 pct = min(100, int(done * 100 / total))
                 print(f"\r  下载 {dst.name}: {pct:3d}% ({done / (1 << 20):.1f}/{total / (1 << 20):.1f} MiB)", end="", flush=True)
+            guard.update(done)
         if total and done != total:
             raise IOError(f"{dst.name} 下载不完整，预期 {total} 字节，实际 {done} 字节")
     if sys.stdout.isatty():
@@ -194,22 +244,33 @@ def _download_with_progress(url: str, dst: Path, *, state: WizardState | None = 
 def _download_ranges(url: str, dst: Path, state: WizardState, size: int,
                      progress_cb: Callable[[int, int], None] | None = None) -> None:
     """Fetch a known-size mirror file sequentially through the same download slot."""
+    timeout_s, low_speed_abort = _TRANSFER_OPTIONS.get()
     opener = _build_url_opener(state)
     block = 4 << 20
+    guard = _LowSpeedGuard(enabled=low_speed_abort, total_bytes=size)
+    done = 0
     with dst.open("wb") as out:
         for start in range(0, size, block):
             end = min(size, start + block) - 1
+            want_len = end - start + 1
             req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
-            with opener.open(req, timeout=30) as resp:
+            with opener.open(req, timeout=timeout_s) as resp:
                 if resp.status != 206 or resp.headers.get("Content-Range") != f"bytes {start}-{end}/{size}":
                     raise ValueError(f"{dst.name} 分段响应不匹配。")
-                data = resp.read(block + 1)
-                if len(data) != end - start + 1:
+                got = 0
+                while got < want_len:
+                    chunk = _read_chunk(resp, min(DOWNLOAD_READ_CHUNK_BYTES, want_len - got))
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    got += len(chunk)
+                    done += len(chunk)
+                    if progress_cb:
+                        progress_cb(done, size)
+                    guard.update(done)
+                if got != want_len:
                     raise ValueError(f"{dst.name} 分段下载不完整。")
-                out.write(data)
-            if progress_cb:
-                progress_cb(end + 1, size)
-            elif sys.stdout.isatty():
+            if not progress_cb and sys.stdout.isatty():
                 print(f"\r  下载 {dst.name}: {(end + 1) * 100 // size:3d}%", end="", flush=True)
     if sys.stdout.isatty():
         print()
@@ -246,8 +307,8 @@ def _download_github_with_fallback(
 ) -> Path:
     """Download a GitHub asset with automatic mirror failover and optional integrity check.
 
-    Tries `state.mirror_mode` first; on network timeout, HTTP error, invalid content, or
-    SHA-256 mismatch, falls back across `MIRROR_FALLBACK_ORDER` (unless explicit proxy/custom/offline)
+    Tries `state.mirror_mode` first; on network timeout, low-speed stall, HTTP error, invalid content,
+    or SHA-256 mismatch, falls back across `MIRROR_FALLBACK_ORDER` (unless explicit proxy/custom/offline)
     and persists the working mirror so subsequent files reuse it immediately.
     """
     if state.mirror_mode == "offline":
@@ -255,8 +316,10 @@ def _download_github_with_fallback(
     modes = candidate_mirror_modes(state)
     last_err: Exception | None = None
     for idx, mode in enumerate(modes):
+        has_fallback = idx + 1 < len(modes)
         url = rewrite_github_url(raw_url, mode, state.custom_mirror_prefix)
         eff_state = replace(state, mirror_mode=mode)
+        tok = _TRANSFER_OPTIONS.set((FAILOVER_SOCKET_TIMEOUT_S if has_fallback else 30.0, has_fallback))
         try:
             download_verified(url, dst, state=eff_state, expected_sha256=expected_sha256,
                               validator=validator, progress_cb=progress_cb)
@@ -267,9 +330,11 @@ def _download_github_with_fallback(
             return dst
         except Exception as exc:
             last_err = exc
-            if idx + 1 < len(modes):
+            if has_fallback:
                 label = MIRROR_PRESETS.get(mode, {}).get("label", mode)
                 print(c_yellow(f"  [镜像回退] {label} 下载 {dst.name} 失败（{exc}），自动尝试下一个源..."))
                 continue
+        finally:
+            _TRANSFER_OPTIONS.reset(tok)
     assert last_err is not None
     raise last_err

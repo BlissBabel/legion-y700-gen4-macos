@@ -2700,6 +2700,222 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             self.assertIn('if cfg.mode == "update":', eng_src[anchor : anchor + 220])
             self.assertIn("ops.zero_nvram()", eng_src[anchor : anchor + 320])
 
+    def test_pitfall153_low_speed_failover_range_resume_dirty_prefix_and_official_fallback(self) -> None:
+        """Pitfall #153: trickle-throttled mirrors trigger read1 low-speed failover, resume via HTTP 206,
+        self-heal corrupt partial prefixes, exempt the last source, and fall back to elden.0v0.live in 4 MiB ranges."""
+        import io
+        import urllib.error
+
+        repo_url = (
+            "https://github.com/chenyuhao0628/legion-y700-gen4-macos/"
+            "releases/download/v1.0.6-elden/elden-prebuilt-userland.tar.zst"
+        )
+        third_party_url = (
+            "https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/"
+            "v0.17.0/firmware/vendor/erhai/Adreno830/gen80000_sqe.fw"
+        )
+
+        # 1. Candidate ordering (Priority 1): direct -> 3 proxies -> official fallback ONLY for this repo
+        old_pref = TAB._PREFERRED_GITHUB_MIRROR
+        old_cache = TAB._OFFICIAL_MANIFEST_CACHE
+        try:
+            TAB._PREFERRED_GITHUB_MIRROR = None
+            TAB._OFFICIAL_MANIFEST_CACHE = None
+            self.assertEqual(
+                TAB.candidate_download_urls(repo_url),
+                [
+                    repo_url,
+                    "https://gh-proxy.org/" + repo_url,
+                    "https://wget.la/" + repo_url,
+                    "https://hk.gh-proxy.org/" + repo_url,
+                    TAB.OFFICIAL_MIRROR_SENTINEL + repo_url,
+                ],
+            )
+            self.assertEqual(
+                TAB.candidate_download_urls(third_party_url),
+                [
+                    third_party_url,
+                    "https://gh-proxy.org/" + third_party_url,
+                    "https://wget.la/" + third_party_url,
+                    "https://hk.gh-proxy.org/" + third_party_url,
+                ],
+            )
+
+            # 2. Low-speed stall on preferred gh-proxy.org -> clears preference, notifies status_cb,
+            #    and resumes via HTTP 206 Range on the next mirror (and tests dirty-prefix self-heal!)
+            payload = (b"A" * (128 * 1024)) + (b"B" * (256 * 1024))  # 384 KiB >= LOW_SPEED_MIN_FILE_BYTES
+            want_sha = hashlib.sha256(payload).hexdigest()
+            clock = [100.0]
+
+            class _TrickleResp:
+                def __init__(self, chunks: list[tuple[bytes, float]], total: int, status: int = 200, cr: str = "") -> None:
+                    self._chunks = list(chunks)
+                    self.status = status
+                    self.headers = {"Content-Length": str(total)}
+                    if cr:
+                        self.headers["Content-Range"] = cr
+
+                def read1(self, n: int = 65536) -> bytes:
+                    if not self._chunks:
+                        return b""
+                    data, dt = self._chunks.pop(0)
+                    clock[0] += dt
+                    return data
+
+                def read(self, n: int = -1) -> bytes:
+                    return self.read1(n)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            seen_reqs: list[tuple[str, str | None]] = []
+            statuses: list[str] = []
+
+            def fake_urlopen_resume(req, timeout=15.0):
+                u = req.full_url if hasattr(req, "full_url") else str(req)
+                rng = req.get_header("Range") if hasattr(req, "get_header") else None
+                seen_reqs.append((u, rng))
+                if u == "https://gh-proxy.org/" + repo_url:
+                    # Burst 64 KiB (corrupt bytes to also test dirty-prefix self-heal!), then trickle 1 KiB every 3s -> stalls at ~15s
+                    chunks = [(b"X" * 65536, 0.2)] + [(b"X" * 1024, 3.0) for _ in range(10)]
+                    return _TrickleResp(chunks, len(payload))
+                if u == repo_url:
+                    raise urllib.error.URLError("direct blocked")
+                if u == "https://wget.la/" + repo_url:
+                    if rng == f"bytes={65536 + 5 * 1024}-" or (rng and rng.startswith("bytes=")):
+                        off = int(rng.split("=")[1].split("-")[0])
+                        rem = payload[off:]
+                        return _TrickleResp(
+                            [(rem, 0.1)],
+                            len(rem),
+                            status=206,
+                            cr=f"bytes {off}-{len(payload) - 1}/{len(payload)}",
+                        )
+                    # Clean retry from 0 after dirty-prefix SHA-256 mismatch
+                    return _TrickleResp([(payload, 0.1)], len(payload), status=200)
+                raise AssertionError(f"Unexpected URL: {u}")
+
+            with tempfile.TemporaryDirectory() as td:
+                dst = Path(td) / "userland.tar.zst"
+                TAB._PREFERRED_GITHUB_MIRROR = "https://gh-proxy.org/"
+                with (
+                    mock.patch.object(TAB.time, "monotonic", side_effect=lambda: clock[0]),
+                    mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_resume),
+                ):
+                    got = TAB.download_file_verified(repo_url, dst, want_sha, status_cb=statuses.append)
+                self.assertEqual(got.read_bytes(), payload)
+                self.assertEqual(TAB._PREFERRED_GITHUB_MIRROR, "https://wget.la/")
+                # Must have tried wget.la with Range first, detected corrupt prefix SHA-256, and self-healed from 0 on wget.la
+                wget_reqs = [r for r in seen_reqs if r[0] == "https://wget.la/" + repo_url]
+                self.assertEqual(len(wget_reqs), 2)
+                self.assertIsNotNone(wget_reqs[0][1])
+                self.assertIsNone(wget_reqs[1][1])
+                self.assertTrue(any("gh-proxy.org" in s for s in statuses))
+
+            # 3. Last-candidate exemption: a non-GitHub single-source URL must NOT abort on slow trickle
+            apple_url = "https://updates.cdn-apple.com/2026/slow.bin"
+            clock[0] = 200.0
+            slow_chunks = [(payload[i : i + 65536], 8.0) for i in range(0, len(payload), 65536)]
+            with tempfile.TemporaryDirectory() as td:
+                dst = Path(td) / "slow.bin"
+                with (
+                    mock.patch.object(TAB.time, "monotonic", side_effect=lambda: clock[0]),
+                    mock.patch("urllib.request.urlopen", return_value=_TrickleResp(slow_chunks, len(payload))),
+                ):
+                    got = TAB.download_file_verified(apple_url, dst, want_sha)
+                self.assertEqual(got.read_bytes(), payload)
+
+            # 4. Full failover to official mirror (elden.0v0.live) in sequential 4 MiB Range blocks
+            big_payload = (b"01234567" * (512 * 1024)) + b"TAIL_BYTES"  # 4 MiB + 10 bytes -> 2 Range blocks
+            big_sha = hashlib.sha256(big_payload).hexdigest()
+            off_path = f"/downloads/v1.0.6-elden/{big_sha}/elden-prebuilt-userland.tar.zst"
+            manifest_bytes = json.dumps({
+                "releases": [{
+                    "tag": "v1.0.6-elden",
+                    "assets": [{
+                        "name": "elden-prebuilt-userland.tar.zst",
+                        "size": len(big_payload),
+                        "sha256": big_sha,
+                        "path": off_path,
+                    }],
+                }],
+            }).encode("utf-8")
+            off_ranges: list[str] = []
+            manifest_hits = [0]
+
+            def fake_urlopen_official(req, timeout=15.0):
+                u = req.full_url if hasattr(req, "full_url") else str(req)
+                if u == TAB.OFFICIAL_MIRROR_INDEX:
+                    manifest_hits[0] += 1
+                    r = io.BytesIO(manifest_bytes)
+                    r.status = 200
+                    r.headers = {"Content-Length": str(len(manifest_bytes))}
+                    return r
+                if u == TAB.OFFICIAL_MIRROR_SITE + off_path:
+                    rng = req.get_header("Range")
+                    off_ranges.append(rng)
+                    s, e = map(int, rng.split("=")[1].split("-"))
+                    slice_b = big_payload[s : e + 1]
+                    r = io.BytesIO(slice_b)
+                    r.status = 206
+                    r.headers = {
+                        "Content-Length": str(len(slice_b)),
+                        "Content-Range": f"bytes {s}-{e}/{len(big_payload)}",
+                    }
+                    return r
+                raise urllib.error.URLError("upstream blocked")
+
+            with tempfile.TemporaryDirectory() as td:
+                dst = Path(td) / "elden-prebuilt-userland.tar.zst"
+                TAB._PREFERRED_GITHUB_MIRROR = None
+                TAB._OFFICIAL_MANIFEST_CACHE = None
+                with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_official):
+                    got = TAB.download_file_verified(repo_url, dst, big_sha)
+                self.assertEqual(got.read_bytes(), big_payload)
+                self.assertEqual(manifest_hits[0], 1)
+                self.assertEqual(off_ranges, ["bytes=0-4194303", f"bytes=4194304-{len(big_payload) - 1}"])
+                self.assertEqual(TAB._PREFERRED_GITHUB_MIRROR, TAB.OFFICIAL_MIRROR_SENTINEL)
+                # Subsequent third-party download must NOT query official sentinel even when preferred == official:
+                self.assertFalse(any(u.startswith(TAB.OFFICIAL_MIRROR_SENTINEL) for u in TAB.candidate_download_urls(third_party_url)))
+
+            # 5. Wizard network._download_github_with_fallback also trips low-speed stall and fails over
+            scripts_str = str(REPO_ROOT / "scripts")
+            if scripts_str not in sys.path:
+                sys.path.insert(0, scripts_str)
+            from elden_wizard import network as net_mod, state as state_mod
+            with tempfile.TemporaryDirectory() as td:
+                st = state_mod.WizardState(work_dir=td, mirror_mode="ghproxy_org")
+                st.save = lambda: None  # type: ignore[method-assign]
+                clock[0] = 300.0
+                wiz_urls: list[str] = []
+
+                def fake_open(req, timeout=15.0):
+                    u = req.full_url if hasattr(req, "full_url") else str(req)
+                    wiz_urls.append(u)
+                    if u.startswith("https://gh-proxy.org/"):
+                        return _TrickleResp([(b"Z" * 1024, 3.0) for _ in range(10)], len(payload))
+                    return _TrickleResp([(payload, 0.1)], len(payload))
+
+                fake_opener = mock.Mock()
+                fake_opener.open.side_effect = fake_open
+                dst = Path(td) / "wiz.tar.zst"
+                with (
+                    mock.patch.object(net_mod.time, "monotonic", side_effect=lambda: clock[0]),
+                    mock.patch.object(net_mod, "_build_url_opener", return_value=fake_opener),
+                ):
+                    got = net_mod._download_github_with_fallback(repo_url, dst, state=st, expected_sha256=want_sha)
+                self.assertEqual(got.read_bytes(), payload)
+                self.assertEqual(len(wiz_urls), 2)
+                self.assertTrue(wiz_urls[0].startswith("https://gh-proxy.org/"))
+                self.assertTrue(wiz_urls[1].startswith("https://wget.la/"))
+                self.assertEqual(st.mirror_mode, "wget_la")
+        finally:
+            TAB._PREFERRED_GITHUB_MIRROR = old_pref
+            TAB._OFFICIAL_MANIFEST_CACHE = old_cache
+
 
 if __name__ == "__main__":
     unittest.main()

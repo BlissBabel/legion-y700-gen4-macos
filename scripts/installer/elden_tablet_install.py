@@ -22,13 +22,17 @@ hardware safety contracts:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from dataclasses import dataclass
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -57,20 +61,131 @@ GITHUB_MIRROR_PREFIXES: tuple[str, ...] = (
     "https://wget.la/",
     "https://hk.gh-proxy.org/",
 )
+OFFICIAL_MIRROR_SITE = "https://elden.0v0.live"
+OFFICIAL_MIRROR_INDEX = f"{OFFICIAL_MIRROR_SITE}/api/v1/downloads/manifest"
+OFFICIAL_MIRROR_SENTINEL = "official:"
+OFFICIAL_RELEASE_REPO = "chenyuhao0628/legion-y700-gen4-macos"
+OFFICIAL_RANGE_BLOCK_BYTES = 4 << 20  # PR #68: 4 MiB sequential Range blocks for elden.0v0.live
+
+DOWNLOAD_READ_CHUNK_BYTES = 64 * 1024
+FAILOVER_SOCKET_TIMEOUT_S = 15.0
+LOW_SPEED_GRACE_S = 6.0
+LOW_SPEED_WINDOW_S = 15.0
+LOW_SPEED_MIN_BPS = 32 * 1024  # 32 KiB/s sustained threshold on non-final candidates
+LOW_SPEED_MIN_FILE_BYTES = 256 * 1024
+
 _PREFERRED_GITHUB_MIRROR: str | None = None
+_OFFICIAL_MANIFEST_CACHE: dict | None = None
+
+_OFFICIAL_RELEASE_TAG_RE = re.compile(
+    r"^https://github\.com/" + re.escape(OFFICIAL_RELEASE_REPO) + r"/releases/download/([^/]+)/([^/?#]+)$"
+)
+_OFFICIAL_RELEASE_LATEST_RE = re.compile(
+    r"^https://github\.com/" + re.escape(OFFICIAL_RELEASE_REPO) + r"/releases/latest/download/([^/?#]+)$"
+)
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$")
+
+
+class DownloadStalledError(TimeoutError):
+    """Raised when a non-final download source stays below minimum throughput for the stall window."""
+
+
+def _parse_official_release_asset(url: str) -> tuple[str, str] | None:
+    """Return (tag, filename) when `url` is a release asset of this repo eligible for elden.0v0.live."""
+    m = _OFFICIAL_RELEASE_TAG_RE.match(url)
+    if m:
+        return m.group(1), m.group(2)
+    m = _OFFICIAL_RELEASE_LATEST_RE.match(url)
+    if m:
+        return "latest", m.group(1)
+    return None
+
+
+def _resolve_official_mirror_asset(
+    raw_url: str,
+    expected_sha256: str = "",
+    *,
+    timeout_s: float = 15.0,
+    user_agent: str = "elden-installer/1.0",
+) -> tuple[str, str, int]:
+    """Lazily query elden.0v0.live manifest and validate tag, path, size, and SHA-256."""
+    global _OFFICIAL_MANIFEST_CACHE
+    parsed = _parse_official_release_asset(raw_url)
+    if parsed is None:
+        raise ValueError(f"URL is not an official {OFFICIAL_RELEASE_REPO} release asset: {raw_url}")
+    want_tag, filename = parsed
+    if _OFFICIAL_MANIFEST_CACHE is None:
+        req = urllib.request.Request(OFFICIAL_MIRROR_INDEX, headers={"User-Agent": user_agent})
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            payload = json.loads(resp.read(4 << 20).decode("utf-8"))
+        releases = payload.get("releases") or []
+        if not releases or not isinstance(releases[0], dict):
+            raise ValueError("官网镜像清单格式异常（缺少 releases 条目）")
+        latest = releases[0]
+        tag = str(latest.get("tag") or "")
+        if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*-elden", tag):
+            raise ValueError(f"官网镜像版本标签异常：{tag!r}")
+        assets = {
+            str(a["name"]): a
+            for a in (latest.get("assets") or [])
+            if isinstance(a, dict) and a.get("name")
+        }
+        _OFFICIAL_MANIFEST_CACHE = {"tag": tag, "assets": assets}
+
+    tag = _OFFICIAL_MANIFEST_CACHE["tag"]
+    if want_tag not in ("latest", tag):
+        raise ValueError(f"官网镜像尚未同步 {want_tag}（当前仅覆盖 {tag}）")
+    asset = _OFFICIAL_MANIFEST_CACHE["assets"].get(filename)
+    if not isinstance(asset, dict):
+        raise ValueError(f"官网镜像缺少 {filename}")
+    sha = str(asset.get("sha256") or "").lower()
+    path = f"/downloads/{tag}/{sha}/{filename}"
+    size = asset.get("size")
+    if (
+        not re.fullmatch(r"[0-9a-f]{64}", sha)
+        or asset.get("path") != path
+        or not isinstance(size, int)
+        or not (0 < size <= (2 << 30))
+    ):
+        raise ValueError(f"官网镜像条目 {filename} 校验元数据异常")
+    want = expected_sha256.lower().strip()
+    if want and sha != want:
+        raise ValueError(f"官网镜像 {filename} 摘要不匹配 ({sha[:12]} != {want[:12]})")
+    return f"{OFFICIAL_MIRROR_SITE}{path}", sha, size
+
+
+def _mirror_label(cand_url: str, original_url: str) -> str:
+    if cand_url.startswith(OFFICIAL_MIRROR_SENTINEL):
+        return "官网公益镜像 (elden.0v0.live)"
+    if cand_url == original_url:
+        return "GitHub 直连"
+    for prefix in GITHUB_MIRROR_PREFIXES:
+        if cand_url.startswith(prefix):
+            return prefix.removeprefix("https://").rstrip("/")
+    return "当前下载源"
 
 
 def candidate_download_urls(url: str) -> list[str]:
-    """Return ordered URLs for GitHub assets with automatic China-friendly mirror failover.
+    """Return ordered URLs for GitHub assets with China-friendly mirror failover and official mirror fallback.
 
     Non-GitHub URLs (e.g. Apple CDN or already-proxied URLs) are returned as-is.
+    Order (when no preferred mirror is cached):
+      1. Direct GitHub (with short probe timeout)
+      2. Public GitHub proxies (`gh-proxy.org`, `wget.la`, `hk.gh-proxy.org`)
+      3. Official community mirror (`elden.0v0.live`, 4 MiB sequential Range fallback) for this repo's Release assets only.
     Once a mirror succeeds, `_PREFERRED_GITHUB_MIRROR` is cached so subsequent files hit it immediately.
     """
     if not url.startswith(("https://github.com/", "https://raw.githubusercontent.com/")):
         return [url]
+    official_eligible = _parse_official_release_asset(url) is not None
+    official_cand = f"{OFFICIAL_MIRROR_SENTINEL}{url}"
     candidates: list[str] = []
     if _PREFERRED_GITHUB_MIRROR is not None:
-        candidates.append((_PREFERRED_GITHUB_MIRROR + url) if _PREFERRED_GITHUB_MIRROR else url)
+        if _PREFERRED_GITHUB_MIRROR == OFFICIAL_MIRROR_SENTINEL:
+            if official_eligible:
+                candidates.append(official_cand)
+        else:
+            candidates.append((_PREFERRED_GITHUB_MIRROR + url) if _PREFERRED_GITHUB_MIRROR else url)
     # If an explicit HTTP(S) proxy is configured, try direct via proxy first
     has_proxy = bool(os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY"))
     if has_proxy and url not in candidates:
@@ -82,6 +197,8 @@ def candidate_download_urls(url: str) -> list[str]:
         mirrored = prefix + url
         if mirrored not in candidates:
             candidates.append(mirrored)
+    if official_eligible and official_cand not in candidates:
+        candidates.append(official_cand)
     return candidates
 
 
@@ -89,10 +206,94 @@ def _remember_github_mirror(original_url: str, succeeded_url: str) -> None:
     global _PREFERRED_GITHUB_MIRROR
     if not original_url.startswith(("https://github.com/", "https://raw.githubusercontent.com/")):
         return
-    if succeeded_url == original_url:
+    if succeeded_url == OFFICIAL_MIRROR_SENTINEL or succeeded_url.startswith(OFFICIAL_MIRROR_SENTINEL):
+        _PREFERRED_GITHUB_MIRROR = OFFICIAL_MIRROR_SENTINEL
+    elif succeeded_url == original_url:
         _PREFERRED_GITHUB_MIRROR = ""
     elif succeeded_url.endswith(original_url):
         _PREFERRED_GITHUB_MIRROR = succeeded_url[: -len(original_url)]
+
+
+def _clear_preferred_if_matches(original_url: str, failed_cand: str) -> None:
+    global _PREFERRED_GITHUB_MIRROR
+    if _PREFERRED_GITHUB_MIRROR is None:
+        return
+    if _PREFERRED_GITHUB_MIRROR == OFFICIAL_MIRROR_SENTINEL:
+        if failed_cand.startswith(OFFICIAL_MIRROR_SENTINEL):
+            _PREFERRED_GITHUB_MIRROR = None
+    else:
+        pref_url = (_PREFERRED_GITHUB_MIRROR + original_url) if _PREFERRED_GITHUB_MIRROR else original_url
+        if failed_cand == pref_url:
+            _PREFERRED_GITHUB_MIRROR = None
+
+
+class _LowSpeedGuard:
+    """Sliding-window minimum-throughput guard to break out of trickle-throttled connections."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool,
+        initial_bytes: int,
+        total_bytes: int,
+        grace_s: float = LOW_SPEED_GRACE_S,
+        window_s: float = LOW_SPEED_WINDOW_S,
+        min_bps: float = LOW_SPEED_MIN_BPS,
+        min_file_bytes: int = LOW_SPEED_MIN_FILE_BYTES,
+    ) -> None:
+        self.enabled = enabled and (total_bytes == 0 or total_bytes >= min_file_bytes)
+        self.total_bytes = total_bytes
+        self.grace_s = grace_s
+        self.window_s = window_s
+        self.min_bps = min_bps
+        now = time.monotonic()
+        self.start_t = now
+        self.samples: deque[tuple[float, int]] = deque([(now, initial_bytes)])
+
+    def update(self, done_bytes: int) -> None:
+        if not self.enabled:
+            return
+        if self.total_bytes > 0 and done_bytes >= self.total_bytes:
+            return
+        now = time.monotonic()
+        self.samples.append((now, done_bytes))
+        while len(self.samples) > 1 and (now - self.samples[1][0]) >= self.window_s:
+            self.samples.popleft()
+        if (now - self.start_t) < self.grace_s:
+            return
+        oldest_t, oldest_b = self.samples[0]
+        span = now - oldest_t
+        if span >= self.window_s:
+            rate = (done_bytes - oldest_b) / span
+            if rate < self.min_bps:
+                raise DownloadStalledError(
+                    f"下载速率过慢 ({rate / 1024:.1f} KiB/s < {self.min_bps / 1024:.0f} KiB/s，持续 {span:.0f}s)"
+                )
+
+
+def _read_chunk(resp, size: int = DOWNLOAD_READ_CHUNK_BYTES) -> bytes:
+    """Use non-accumulating `read1` when available so trickle links cannot block low-speed detection."""
+    reader = getattr(resp, "read1", None)
+    if callable(reader):
+        return reader(size)
+    return resp.read(size)
+
+
+def _is_resumable_network_error(exc: Exception) -> bool:
+    if isinstance(exc, (urllib.error.HTTPError, ValueError, FileNotFoundError)):
+        return False
+    return isinstance(
+        exc,
+        (
+            DownloadStalledError,
+            TimeoutError,
+            socket.timeout,
+            ConnectionError,
+            http.client.IncompleteRead,
+            urllib.error.URLError,
+            OSError,
+        ),
+    )
 
 
 def _load_module(name: str, path: Path):
@@ -250,17 +451,88 @@ def carve_plan(device: dict, carved: dict) -> dict:
     }
 
 
+def _download_official_ranges(
+    off_url: str,
+    part: Path,
+    off_size: int,
+    *,
+    start_off: int,
+    timeout_s: float,
+    user_agent: str,
+    has_fallback: bool,
+    progress_cb=None,
+) -> None:
+    """Download from elden.0v0.live via single-connection sequential 4 MiB Range blocks (PR #68)."""
+    done = start_off if (0 < start_off < off_size) else 0
+    if done == 0:
+        part.unlink(missing_ok=True)
+    guard = _LowSpeedGuard(enabled=has_fallback, initial_bytes=done, total_bytes=off_size)
+    mode = "r+b" if (done > 0 and part.is_file()) else "wb"
+    if mode == "wb":
+        done = 0
+    with part.open(mode) as out:
+        if done > 0:
+            out.seek(done)
+            out.truncate(done)
+        if off_size <= OFFICIAL_RANGE_BLOCK_BYTES and done == 0:
+            req = urllib.request.Request(off_url, headers={"User-Agent": user_agent})
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                while True:
+                    chunk = _read_chunk(resp, DOWNLOAD_READ_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    done += len(chunk)
+                    if progress_cb:
+                        progress_cb(done, off_size)
+                    guard.update(done)
+            if done != off_size:
+                raise IOError(f"Incomplete official mirror download: {done}/{off_size} bytes")
+            return
+        blk_start = done
+        while blk_start < off_size:
+            blk_end = min(off_size, blk_start + OFFICIAL_RANGE_BLOCK_BYTES) - 1
+            want_len = blk_end - blk_start + 1
+            req = urllib.request.Request(
+                off_url,
+                headers={"User-Agent": user_agent, "Range": f"bytes={blk_start}-{blk_end}"},
+            )
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                status = getattr(resp, "status", 200)
+                cr = resp.headers.get("Content-Range")
+                if status != 206 or cr != f"bytes {blk_start}-{blk_end}/{off_size}":
+                    raise ValueError(f"官网镜像分段响应不匹配 (status={status}, Content-Range={cr!r})")
+                blk_got = 0
+                while blk_got < want_len:
+                    chunk = _read_chunk(resp, min(DOWNLOAD_READ_CHUNK_BYTES, want_len - blk_got))
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    blk_got += len(chunk)
+                    done += len(chunk)
+                    if progress_cb:
+                        progress_cb(done, off_size)
+                    guard.update(done)
+                if blk_got != want_len:
+                    raise IOError(f"官网镜像分段不完整 ({blk_got}/{want_len} bytes)")
+            blk_start = blk_end + 1
+
+
 def download_file_verified(
     source_url_or_path: str | Path,
     dest_path: Path,
-    expected_sha256: str,
+    expected_sha256: str = "",
     progress_cb=None,
     timeout_s: float = 60.0,
+    *,
+    validator=None,
+    user_agent: str = "elden-installer/1.0",
+    status_cb=None,
 ) -> Path:
-    """Stream-download (HTTP/HTTPS with proxy support) or copy a file and verify exact SHA-256."""
-    expected = expected_sha256.lower()
+    """Stream-download (HTTP/HTTPS with proxy, low-speed failover, Range resume & official mirror fallback) and verify SHA-256."""
+    expected = expected_sha256.lower().strip()
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    if dest_path.is_file() and sha256_file(dest_path) == expected:
+    if dest_path.is_file() and expected and sha256_file(dest_path) == expected:
         if progress_cb:
             progress_cb(dest_path.stat().st_size, dest_path.stat().st_size)
         return dest_path
@@ -268,9 +540,6 @@ def download_file_verified(
     part = dest_path.with_name(dest_path.name + ".part")
     part.unlink(missing_ok=True)
     src_str = str(source_url_or_path)
-    h = hashlib.sha256()
-    done = 0
-    total = 0
 
     try:
         if src_str.startswith(("http://", "https://")):
@@ -279,43 +548,147 @@ def download_file_verified(
             urls = candidate_download_urls(src_str)
             last_err: Exception | None = None
             clock_retried = False
+            resumable_part = False
             for idx, cand_url in enumerate(urls):
+                has_fallback = idx + 1 < len(urls)
+                if idx == 0 and has_fallback and cand_url == src_str and _PREFERRED_GITHUB_MIRROR is None:
+                    eff_timeout = min(timeout_s, 10.0)
+                elif has_fallback:
+                    eff_timeout = min(timeout_s, FAILOVER_SOCKET_TIMEOUT_S)
+                else:
+                    eff_timeout = timeout_s
+
+                clean_retried = False
                 while True:
-                    h = hashlib.sha256()
-                    done = 0
-                    total = 0
-                    part.unlink(missing_ok=True)
-                    # Use a fast 10s probe timeout on the initial direct GitHub attempt when mirrors are available
-                    eff_timeout = min(timeout_s, 10.0) if (idx == 0 and len(urls) > 1 and cand_url == src_str and _PREFERRED_GITHUB_MIRROR is None) else timeout_s
+                    resume_off = (
+                        part.stat().st_size
+                        if (resumable_part and expected and part.is_file() and part.stat().st_size > 0)
+                        else 0
+                    )
+                    if resume_off == 0:
+                        part.unlink(missing_ok=True)
+                    used_resume = False
                     try:
-                        req = urllib.request.Request(cand_url, headers={"User-Agent": "elden-installer/1.0"})
-                        with urllib.request.urlopen(req, timeout=eff_timeout) as resp, part.open("wb") as out:
-                            cl = resp.headers.get("Content-Length")
-                            total = int(cl) if cl and cl.isdigit() else 0
-                            while True:
-                                chunk = resp.read(1 << 20)
-                                if not chunk:
-                                    break
-                                out.write(chunk)
-                                h.update(chunk)
-                                done += len(chunk)
-                                if progress_cb:
-                                    progress_cb(done, total)
-                        got = h.hexdigest()
-                        if got != expected:
-                            raise ValueError(f"SHA-256 mismatch for {dest_path.name}: got {got}, expected {expected}")
+                        if cand_url.startswith(OFFICIAL_MIRROR_SENTINEL):
+                            off_url, off_sha, off_size = _resolve_official_mirror_asset(
+                                src_str, expected, timeout_s=min(eff_timeout, FAILOVER_SOCKET_TIMEOUT_S), user_agent=user_agent
+                            )
+                            start_off = resume_off if (0 < resume_off < off_size) else 0
+                            used_resume = start_off > 0
+                            _download_official_ranges(
+                                off_url,
+                                part,
+                                off_size,
+                                start_off=start_off,
+                                timeout_s=eff_timeout,
+                                user_agent=user_agent,
+                                has_fallback=has_fallback,
+                                progress_cb=progress_cb,
+                            )
+                            want_sha = expected or off_sha
+                            got = sha256_file(part)
+                            if got != want_sha:
+                                if used_resume and not clean_retried:
+                                    part.unlink(missing_ok=True)
+                                    resumable_part = False
+                                    clean_retried = True
+                                    continue
+                                raise ValueError(f"SHA-256 mismatch for {dest_path.name}: got {got}, expected {want_sha}")
+                            if validator is not None:
+                                validator(part)
+                            _remember_github_mirror(src_str, OFFICIAL_MIRROR_SENTINEL)
+                            os.replace(part, dest_path)
+                            return dest_path
+
+                        headers = {"User-Agent": user_agent}
+                        if resume_off > 0:
+                            headers["Range"] = f"bytes={resume_off}-"
+                        req = urllib.request.Request(cand_url, headers=headers)
+                        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+                            status = getattr(resp, "status", 200)
+                            cl_raw = resp.headers.get("Content-Length")
+                            cl_int = int(cl_raw) if cl_raw and cl_raw.isdigit() else 0
+                            if resume_off > 0:
+                                cr = resp.headers.get("Content-Range") or ""
+                                m_cr = _CONTENT_RANGE_RE.match(cr.strip())
+                                if status == 206 and m_cr and int(m_cr.group(1)) == resume_off:
+                                    used_resume = True
+                                    done = resume_off
+                                    total = int(m_cr.group(3)) if m_cr.group(3).isdigit() else (resume_off + cl_int if cl_int else 0)
+                                elif status == 200:
+                                    resume_off = 0
+                                    used_resume = False
+                                    done = 0
+                                    total = cl_int
+                                else:
+                                    raise ValueError(f"Unexpected Range response for {dest_path.name}: status={status}, Content-Range={cr!r}")
+                            else:
+                                done = 0
+                                total = cl_int
+
+                            guard = _LowSpeedGuard(enabled=has_fallback, initial_bytes=done, total_bytes=total)
+                            open_mode = "r+b" if used_resume else "wb"
+                            with part.open(open_mode) as out:
+                                if used_resume:
+                                    out.seek(done)
+                                    out.truncate(done)
+                                while True:
+                                    chunk = _read_chunk(resp, DOWNLOAD_READ_CHUNK_BYTES)
+                                    if not chunk:
+                                        break
+                                    out.write(chunk)
+                                    done += len(chunk)
+                                    if progress_cb:
+                                        progress_cb(done, total)
+                                    guard.update(done)
+                            if total > 0 and done != total:
+                                raise IOError(f"Incomplete download for {dest_path.name}: {done}/{total} bytes")
+
+                        if expected:
+                            got = sha256_file(part)
+                            if got != expected:
+                                if used_resume and not clean_retried:
+                                    part.unlink(missing_ok=True)
+                                    resumable_part = False
+                                    clean_retried = True
+                                    continue
+                                raise ValueError(f"SHA-256 mismatch for {dest_path.name}: got {got}, expected {expected}")
+                        if validator is not None:
+                            validator(part)
                         _remember_github_mirror(src_str, cand_url)
                         os.replace(part, dest_path)
                         return dest_path
                     except Exception as exc:
                         last_err = exc
-                        part.unlink(missing_ok=True)
                         if is_cert_time_error(exc) and not clock_retried:
+                            part.unlink(missing_ok=True)
+                            resumable_part = False
                             clock_retried = True
                             if sync_system_clock(force=True).get("ok"):
                                 continue
+                        if (
+                            isinstance(exc, urllib.error.HTTPError)
+                            and exc.code == 416
+                            and resume_off > 0
+                            and not clean_retried
+                        ):
+                            part.unlink(missing_ok=True)
+                            resumable_part = False
+                            clean_retried = True
+                            continue
+                        if isinstance(exc, DownloadStalledError):
+                            _clear_preferred_if_matches(src_str, cand_url)
+                        if _is_resumable_network_error(exc) and expected and part.is_file() and part.stat().st_size > 0:
+                            resumable_part = True
+                        else:
+                            part.unlink(missing_ok=True)
+                            resumable_part = False
                         break
-                if idx + 1 < len(urls):
+                if has_fallback:
+                    if status_cb:
+                        status_cb(
+                            f"{_mirror_label(cand_url, src_str)} 过慢或中断，正在切换下一个源 ({idx + 2}/{len(urls)})…"
+                        )
                     continue
             assert last_err is not None
             if is_cert_time_error(last_err):
@@ -329,6 +702,8 @@ def download_file_verified(
             if not src_p.is_file():
                 raise FileNotFoundError(f"Missing local artifact: {src_p}")
             total = src_p.stat().st_size
+            done = 0
+            h = hashlib.sha256()
             with src_p.open("rb") as inp, part.open("wb") as out:
                 while True:
                     chunk = inp.read(1 << 20)
@@ -340,8 +715,10 @@ def download_file_verified(
                     if progress_cb:
                         progress_cb(done, total)
             got = h.hexdigest()
-            if got != expected:
+            if expected and got != expected:
                 raise ValueError(f"SHA-256 mismatch for {dest_path.name}: got {got}, expected {expected}")
+            if validator is not None:
+                validator(part)
             os.replace(part, dest_path)
             return dest_path
     except Exception:
@@ -357,6 +734,7 @@ def download_and_verify_prebuilt(
     progress_cb=None,
     *,
     allow_remote_sums: bool = True,
+    status_cb=None,
 ) -> dict[str, Path]:
     """Download all 4 Plan A prebuilt artifacts, verify SHA-256s, and pass compliance audit.
 
@@ -382,9 +760,17 @@ def download_and_verify_prebuilt(
             for cand_url in candidate_download_urls(sums_raw_url):
                 while True:
                     try:
-                        req = urllib.request.Request(cand_url, headers={"User-Agent": "elden-installer/1.0"})
-                        with urllib.request.urlopen(req, timeout=10.0) as resp:
-                            raw_sums = resp.read()
+                        if cand_url.startswith(OFFICIAL_MIRROR_SENTINEL):
+                            off_url, off_sha, _ = _resolve_official_mirror_asset(sums_raw_url, timeout_s=10.0)
+                            req = urllib.request.Request(off_url, headers={"User-Agent": "elden-installer/1.0"})
+                            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                                raw_sums = resp.read()
+                            if hashlib.sha256(raw_sums).hexdigest() != off_sha:
+                                raise ValueError("官网镜像 PREBUILT-SHA256SUMS 摘要不符")
+                        else:
+                            req = urllib.request.Request(cand_url, headers={"User-Agent": "elden-installer/1.0"})
+                            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                                raw_sums = resp.read()
                         if not (0 < len(raw_sums) < 65536):
                             raise ValueError(f"Unexpected remote PREBUILT-SHA256SUMS size: {len(raw_sums)} bytes")
                         remote_sums_dst.write_bytes(raw_sums)
@@ -431,7 +817,13 @@ def download_and_verify_prebuilt(
             if progress_cb:
                 progress_cb(fname, i, len(order), done_b, total_b)
 
-        out_files[name] = download_file_verified(src, dest_dir / name, sums[name], progress_cb=_file_prog)
+        out_files[name] = download_file_verified(
+            src,
+            dest_dir / name,
+            sums[name],
+            progress_cb=_file_prog,
+            status_cb=status_cb,
+        )
 
     # Cross-check prebuilt-manifest.json archive digests against PREBUILT-SHA256SUMS
     manifest = json.loads((dest_dir / "prebuilt-manifest.json").read_text(encoding="utf-8"))

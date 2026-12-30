@@ -9,6 +9,7 @@ the existing scan, while reinstalls rebuild macOS on the existing layout.
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 import json
@@ -333,7 +334,7 @@ class DeviceOps:
         finally:
             subprocess.run(["umount", str(mp)], check=False)
 
-    def install_linux(self, *, progress_cb=None) -> dict:
+    def install_linux(self, *, progress_cb=None, status_cb=None) -> dict:
         """Install zero-FW Mainline Linux onto linux_rootfs + inject tablet's own RO-extracted firmware."""
         if self.cfg.dry_run:
             return {"ok": True, "dry_run": True, "partlabel": "linux_rootfs"}
@@ -353,6 +354,7 @@ class DeviceOps:
             linux_fw_src=self.cfg.linux_fw_dir if self.cfg.linux_fw_dir.is_dir() else None,
             config_path=self.cfg.elden_repo / "config/elden_config.toml",
             progress_cb=progress_cb,
+            status_cb=status_cb,
         )
 
     def build_project_and_system(
@@ -1029,27 +1031,74 @@ def run_on_device_install(
         if str(cfg.release_source).startswith(("http://", "https://")) and time.time() < ti.MIN_VALID_CLOCK_EPOCH:
             ti.sync_system_clock()
 
-        dl_t0 = [time.monotonic()]
         dl_last_idx = [-1]
         dl_last_emit = [0.0]
+        dl_rate_samples: deque[tuple[float, int]] = deque()
+        dl_last_pct = [14]
+        dl_last_spct = [0]
+        dl_weights = [4_096, 300_000, 7_600_000, 78_000_000]
+        dl_manifest_loaded = [False]
+
+        def _window_mb_s(samples: deque[tuple[float, int]], now: float, done_b: int, window_s: float = 2.5) -> float:
+            if samples and done_b < samples[-1][1]:
+                samples.clear()
+            if not samples:
+                samples.append((now, done_b))
+                return 0.0
+            samples.append((now, done_b))
+            while len(samples) > 1 and (now - samples[1][0]) >= window_s:
+                samples.popleft()
+            dt = now - samples[0][0]
+            if dt < 0.05:
+                return 0.0
+            return max(0.0, (done_b - samples[0][1]) / 1_000_000.0 / dt)
 
         def _dl_prog(fname: str, idx: int, count: int, done_b: int, tot_b: int) -> None:
             now = time.monotonic()
             if idx != dl_last_idx[0]:
                 dl_last_idx[0] = idx
-                dl_t0[0] = now
+                dl_rate_samples.clear()
+                dl_rate_samples.append((now, done_b))
+            if idx >= 1 and not dl_manifest_loaded[0]:
+                man_p = prebuilt_dir / "prebuilt-manifest.json"
+                if man_p.is_file():
+                    try:
+                        man = json.loads(man_p.read_text(encoding="utf-8"))
+                        arcs = man.get("archives") or {}
+                        dl_weights[0] = max(1, man_p.stat().st_size)
+                        for slot_i, key in ((1, "boot"), (2, "kernel"), (3, "userland")):
+                            b = (arcs.get(key) or {}).get("bytes")
+                            if isinstance(b, int) and b > 0:
+                                dl_weights[slot_i] = b
+                        dl_manifest_loaded[0] = True
+                    except (OSError, ValueError, TypeError):
+                        pass
+            if 0 <= idx < len(dl_weights) and tot_b > 0:
+                dl_weights[idx] = tot_b
+            mb_s = _window_mb_s(dl_rate_samples, now, done_b)
             if tot_b > 0 and done_b < tot_b and (now - dl_last_emit[0]) < 0.35:
                 return
             dl_last_emit[0] = now
-            sub_frac = min(1.0, done_b / float(tot_b)) if tot_b > 0 else 1.0
-            overall_frac = (idx + sub_frac) / max(1, count)
+            if count == len(dl_weights):
+                total_w = max(1, sum(dl_weights))
+                cur_w = min(done_b, dl_weights[idx]) if tot_b > 0 else dl_weights[idx]
+                overall_frac = min(1.0, (sum(dl_weights[:idx]) + cur_w) / float(total_w))
+            else:
+                sub_frac = min(1.0, done_b / float(tot_b)) if tot_b > 0 else 1.0
+                overall_frac = (idx + sub_frac) / max(1, count)
             pct = 14 + int(overall_frac * 25)
-            mb_s = (done_b / 1_000_000.0) / max(0.05, now - dl_t0[0])
+            spct = int(overall_frac * 100)
+            dl_last_pct[0] = pct
+            dl_last_spct[0] = spct
             det = f"{fname} ({idx + 1}/{count}) · {done_b / (1 << 20):.1f}/{tot_b / (1 << 20):.1f} MiB · {mb_s:.1f} MB/s" if tot_b > 0 else f"正在校验 {fname}…"
-            emit(steps_map["download"], pct, 150 if cfg.mode != "update" else 60, int(overall_frac * 100), det)
+            emit(steps_map["download"], pct, 150 if cfg.mode != "update" else 60, spct, det)
+
+        def _dl_status(msg: str) -> None:
+            dl_rate_samples.clear()
+            emit(steps_map["download"], dl_last_pct[0], 150 if cfg.mode != "update" else 60, dl_last_spct[0], msg)
 
         ti.download_and_verify_prebuilt(
-            cfg.release_source, cfg.prebuilt_sums, prebuilt_dir, elden_cfg, progress_cb=_dl_prog
+            cfg.release_source, cfg.prebuilt_sums, prebuilt_dir, elden_cfg, progress_cb=_dl_prog, status_cb=_dl_status
         )
         if hydrated_out.exists():
             shutil.rmtree(hydrated_out)
@@ -1146,21 +1195,29 @@ def run_on_device_install(
         linux_result: dict | None = None
         if repartition and "linux" in target_systems:
             emit(steps_map["linux"], 50, 150, 0, "正在格式化 linux_rootfs 并下载 Mainline Linux…")
-            lin_t0 = time.monotonic()
+            lin_rate_samples: deque[tuple[float, int]] = deque()
             lin_last_emit = [0.0]
+            lin_last_pct = [50]
+            lin_last_spct = [0]
 
             def _lin_prog(done_b: int, total_b: int) -> None:
                 if total_b > 0:
                     now = time.monotonic()
+                    mb_s = _window_mb_s(lin_rate_samples, now, done_b)
                     if done_b < total_b and (now - lin_last_emit[0]) < 0.35:
                         return
                     lin_last_emit[0] = now
                     frac = min(1.0, done_b / float(total_b))
-                    mb_s = (done_b / 1_000_000.0) / max(0.05, now - lin_t0)
+                    lin_last_pct[0] = 50 + int(frac * 8)
+                    lin_last_spct[0] = int(frac * 100)
                     det = f"下载 Linux 7.3.6 · {done_b / (1 << 20):,.0f} / {total_b / (1 << 20):,.0f} MiB · {mb_s:.1f} MB/s"
-                    emit(steps_map["linux"], 50 + int(frac * 8), 140, int(frac * 100), det)
+                    emit(steps_map["linux"], lin_last_pct[0], 140, lin_last_spct[0], det)
 
-            linux_result = ops.install_linux(progress_cb=_lin_prog)
+            def _lin_status(msg: str) -> None:
+                lin_rate_samples.clear()
+                emit(steps_map["linux"], lin_last_pct[0], 140, lin_last_spct[0], msg)
+
+            linux_result = ops.install_linux(progress_cb=_lin_prog, status_cb=_lin_status)
             emit(steps_map["linux"], 58, 130, 100, "Mainline Linux 7.3.6 与本机固件注入完成")
 
         # ---- STAGE 4: ASSEMBLE ----

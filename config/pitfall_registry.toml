@@ -2066,3 +2066,19 @@ guards = [
   "patches/v1.0.0-elden/05-power-charge-thermal.patch::token:userspace bridge",
   "test_verify_release.py::test_pitfall152_policy_no_kernel_dw_force_idle_guard",
 ]
+
+[[pitfalls]]
+id = 153
+workspace_ids = []
+severity = "P1"
+subsystem = "installer_download_low_speed_stall_and_mirror_failover"
+summary = "On-device RAM installer (elden_tablet_install.py, duplicated in linux_packager.py with a 600s socket timeout) and wizard network.py used blocking resp.read(1 MiB / 256 KiB) with only a per-recv socket timeout and zero minimum-throughput detection, while caching _PREFERRED_GITHUB_MIRROR from the 377-byte PREBUILT-SHA256SUMS. When GitHub or a public proxy throttled the 74.2 MiB elden-prebuilt-userland.tar.zst (or 1 GB Linux rootfs) down to ~1-2 KiB/s after an initial burst, reads never timed out and stalled indefinitely at 0.0 MB/s without failing over. Fix: read via non-accumulating read1(64 KiB) with a sliding-window low-speed stall guard (6s grace, 15s window < 32 KiB/s) on non-final candidates only (exempting the last source so slow Wi-Fi is never aborted), cap non-final socket timeouts to 15s, deduplicate linux_packager.py onto download_file_verified(), preserve HTTP 206 Range resume across failover with corrupt-prefix clean retry, add lazy elden.0v0.live 4 MiB sequential-Range fallback at the end of the candidate chain for this repo's release assets, and report live sliding-window speed + manifest-weighted progress in elden_on_device_engine.py."
+enforcement = "automated_guard"
+guards = [
+  "scripts/installer/elden_tablet_install.py::DownloadStalledError",
+  "scripts/installer/elden_tablet_install.py::_LowSpeedGuard",
+  "scripts/installer/elden_tablet_install.py::_resolve_official_mirror_asset",
+  "scripts/installer/elden_tablet_install.py::_download_official_ranges",
+  "scripts/elden_wizard/network.py::DownloadStalledError",
+  "test_on_device_installer.py::test_pitfall153_low_speed_failover_range_resume_dirty_prefix_and_official_fallback",
+]
