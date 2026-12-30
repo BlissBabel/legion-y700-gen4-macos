@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host unit tests for EldenToolbox permission evaluation, probe parsing, and Settings routing.
 import Foundation
+import CryptoKit
 
 @main
 struct TestEldenToolbox {
@@ -170,6 +171,18 @@ struct TestEldenToolbox {
     }
 
     static func main() throws {
+        let digestInput = Data("elden.0v0.live/hardware/sm8750/v1/".utf8) + Data([0x78,0x56,0x34,0x12])
+        let hardware = try EldenHardware.format(Array(SHA256.hash(data: digestInput)))
+        precondition(hardware == "sm8750-v1-24952f8f98f4a97b3b5f2a34859aaf4a0308d5b180b57f499181f5c486ca1544")
+        precondition((try? EldenHardware.format([UInt8](repeating:0,count:32))) == nil)
+
+        let intent = #"{"schema":"elden.install-plan/v1","model":"TB322FC","system":"android","bl":"locked","firmware":"1.5.10.096","keepData":false,"host":"mac","size":512,"mode":2,"android":128,"linux":0,"release":"v1.0.3-elden"}"#
+        let decoded = try InstallIntent.read(Data(intent.utf8))
+        precondition(decoded.android == 128)
+        for invalid in [intent.replacingOccurrences(of:"128",with:"448"),intent.replacingOccurrences(of:"v1",with:"v2"),
+                        intent.replacingOccurrences(of:"TB322FC",with:"other"),intent.replacingOccurrences(of:"{",with:#"{"command":"write","#)] {
+            precondition((try? InstallIntent.read(Data(invalid.utf8))) == nil)
+        }
         try testComponentUpdates()
         try testAlignment()
         try testAutostart()

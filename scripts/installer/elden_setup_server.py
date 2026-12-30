@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 
 THIS_DIR = Path(__file__).resolve().parent
 SCRIPTS_DIR = THIS_DIR.parent
@@ -188,6 +189,10 @@ class EldenSetupServer:
         self.worker: threading.Thread | None = None
         self.net_worker: threading.Thread | None = None
         self.stopping = False
+        self.ask_diagnostics = False
+        self.consent = False
+        self.after_consent = None
+        self.report = None
 
     def mark(self) -> None:
         """Zero-fork session activity timestamp update (< 0.05 ms)."""
@@ -221,6 +226,7 @@ class EldenSetupServer:
         with self.lock:
             payload = dict(msg)
             payload["status"] = self._status_bar()
+            payload["sharing"] = self.consent
             if record:
                 if self.history and self.history[-1].get("screen") == payload.get("screen"):
                     self.history[-1] = payload
@@ -281,7 +287,7 @@ class EldenSetupServer:
         self._do_scan()
         cur = self.current()
         if cur and cur.get("screen") == "welcome" and self.wifi_ip:
-            self.send(self._welcome_msg())
+            self._after_wifi(self._welcome_msg())
 
     def _layouts_msg(self) -> dict:
         disk_gb = int(self.device.get("disk_gb", 512))
@@ -394,9 +400,9 @@ class EldenSetupServer:
             if not self.wifi_ssid:
                 self.wifi_ssid = ssid
             if self.wifi_standalone:
-                self.send(self._wifi_msg(scanning=False))
+                self._after_wifi(self._wifi_msg(scanning=False))
             else:
-                self.send(self._confirm_msg())
+                self._after_wifi(self._confirm_msg())
         except Exception as exc:
             msg = str(exc).lower()
             reason = "timeout"
@@ -448,6 +454,22 @@ class EldenSetupServer:
             "minutes": mins,
         }
 
+    def _after_wifi(self, target: dict) -> None:
+        if self.ask_diagnostics and self.after_consent is None:
+            self.after_consent = target
+            self.send({"screen": "diagnostics", "checked": False})
+        else:
+            self.send(target)
+
+    def _finish_report(self, result, error=None):
+        if self.report and self.consent:
+            try:
+                self.report.finish(result, error)
+            except Exception:
+                pass
+        self.consent = False
+        self.report = None
+
     def _run_install(self) -> None:
         steps = install_steps(self.mode or "install", self.layout or "android-macos")
         last_step = ["check"]
@@ -456,12 +478,15 @@ class EldenSetupServer:
             self.mark()
             idx = max(0, min(active_idx, len(steps) - 1))
             last_step[0] = steps[idx]
+            if self.report and last_step[0] not in self.report.steps:
+                self.report.steps.append(last_step[0])
             st_list = [
                 {"id": sid, "state": "done" if i < idx else ("active" if i == idx else "pending")}
                 for i, sid in enumerate(steps)
             ]
             msg = {
                 "screen": "progress",
+                "sharing": self.consent,
                 "mode": self.mode or "install",
                 "percent": pct,
                 "eta_s": eta_s,
@@ -485,7 +510,19 @@ class EldenSetupServer:
             a_gib, l_gib, _ = clamp_custom_layout_sizes(
                 self.layout or "android-macos", disk_gb, self.android_gib, self.linux_gib
             )
+            receipt = None
+            if not dry_run:
+                try:
+                    import elden_diagnostics as diag
+                    receipt = dict(session=str(uuid.uuid4()), mode=self.mode or "install", capacity=diag.capacity())
+                    if self.consent:
+                        self.report = diag.Report(receipt["session"], receipt["mode"], self.layout or "android-macos",
+                                                  a_gib, l_gib)
+                        self.report.steps.append("check")
+                except Exception:
+                    self.report = None
             cfg = engine.EngineConfig(
+                install_receipt=receipt,
                 mode=self.mode or "install",
                 layout=self.layout or "android-macos",
                 android_gib=a_gib,
@@ -500,6 +537,7 @@ class EldenSetupServer:
             )
             res = engine.run_on_device_install(cfg, progress_cb=report_progress)
             slot_warning = not cfg.dry_run and res["slot"] == "a" and not res["slot_marked"]
+            self._finish_report("slot-warning" if slot_warning else "completed")
             self.send({
                 "screen": "done",
                 "mode": self.mode or "install",
@@ -510,6 +548,7 @@ class EldenSetupServer:
                 "dry_run": bool(res.get("dry_run", False)),
             })
         except Exception as exc:
+            self._finish_report("failed", exc)
             traceback.print_exc()
             self.send({
                 "screen": "error",
@@ -523,6 +562,26 @@ class EldenSetupServer:
         self.mark()
         kind = action.get("action")
         if not kind:
+            return
+        if kind == "diagnostic_stop":
+            self.consent = False
+            if self.report:
+                self.report.cancel.set()
+            if not (self.worker and self.worker.is_alive()) and self.current():
+                self.send(self.current(), record=False)
+            return
+        if self.after_consent is not None:
+            if kind == "diagnostic_toggle":
+                self.send({"screen": "diagnostics", "checked": not self.current().get("checked")})
+            elif kind in ("diagnostic_continue", "diagnostic_skip", "back"):
+                self.consent = kind == "diagnostic_continue" and self.current().get("checked") is True
+                target, self.after_consent = self.after_consent, None
+                self.ask_diagnostics = False
+                with self.lock:
+                    self.history.pop()
+                self.send(target)
+            elif kind == "lang":
+                self.lang = action.get("value", self.lang)
             return
         if self.worker and self.worker.is_alive() and kind != "lang":
             return
@@ -543,7 +602,7 @@ class EldenSetupServer:
                 self.send({"screen": "account", "error": None})
             elif self.mode == "update":
                 if self._online():
-                    self.send(self._confirm_msg())
+                    self._after_wifi(self._confirm_msg())
                 else:
                     self._open_wifi_screen(standalone=False)
         elif kind == "layout" and screen == "layouts":
@@ -571,7 +630,7 @@ class EldenSetupServer:
             else:
                 self.account = {}
             if self._online():
-                self.send(self._confirm_msg())
+                self._after_wifi(self._confirm_msg())
             else:
                 self._open_wifi_screen(standalone=False)
         elif kind == "wifi_scan":
@@ -580,7 +639,7 @@ class EldenSetupServer:
         elif kind == "wifi_connect":
             self._start_connect_async(action.get("ssid", ""), action.get("psk", ""), action.get("proxy", ""))
         elif kind == "wifi_continue" and screen == "wifi":
-            self.send(self._confirm_msg())
+            self._after_wifi(self._confirm_msg())
         elif kind == "confirm" and screen == "confirm":
             self.worker = threading.Thread(target=self._run_install, daemon=True)
             self.worker.start()
@@ -650,6 +709,7 @@ def main(argv: list[str] | None = None) -> int:
         ui.stdin.flush()
 
     server = EldenSetupServer(send, release=release)
+    server.ask_diagnostics = os.environ.get("ELDEN_INSTALLER_DRY_RUN", "0") != "1"
     try:
         server.start()
     except (OSError, ValueError, RuntimeError) as exc:

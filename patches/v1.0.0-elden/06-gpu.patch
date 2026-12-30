@@ -225,3 +225,102 @@ index 0000000..ba697d2
 +  std::printf("PASS: TB322FC GPU ZAP + VPU35 multi-version whitelist & Lenovo PIL cert host test\n");
 +  return 0;
 +}
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.c b/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.c
+index 756a99b..9d83fd8 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.c
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.c
+@@ -203,6 +203,22 @@ Sm8750SocInfoStatus Sm8750SocInfoRead(const Sm8750SocInfoIo *smem, Sm8750SocInfo
+     return Sm8750SocInfoOk;
+ }
+
++/* QCOM SMEM item 137, serial_num at byte 96 since format 0.10.
++ * Keep optional reads in the same bounded accessor. Never fall back to the model id. */
++int EldenSocSerial(const Sm8750SocInfoIo *io, const Sm8750SocInfo *info, uint32_t *out)
++{
++    if (!io || !io->read32 || !info || !out || info->fmt < 10 || info->fmt >= 0x10000 ||
++        info->item_bytes < 100 || info->item_offset > Sm8750SmemBytes - 100)
++        return 0;
++    Sm8750SocInfo scratch = {0};
++    Ctx ctx = {io, &scratch, info->item_offset, info->item_offset + 100};
++    uint32_t value = 0;
++    if (rd(&ctx, info->item_offset + 96, &value) != Sm8750SocInfoOk || !value || value == 0xffffffffu)
++        return 0;
++    *out = value;
++    return 1;
++}
++
+ Sm8750SocInfoStatus Sm8750SpeedBinRead(const Sm8750SocInfoIo *qfprom, uint32_t offset, unsigned shift, unsigned bits,
+                                        uint32_t *bin)
+ {
+diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.h b/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.h
+index 3483082..f109b0a 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.h
++++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750SocInfo.h
+@@ -80,6 +80,8 @@ typedef struct {
+     uint32_t last_offset;                      /* last offset read or refused */
+ } Sm8750SocInfo;
+
++int EldenSocSerial(const Sm8750SocInfoIo *, const Sm8750SocInfo *, uint32_t *);
++
+ /* Fills *info (also on failure, as far as the walk got). */
+ Sm8750SocInfoStatus Sm8750SocInfoRead(const Sm8750SocInfoIo *smem, Sm8750SocInfo *info);
+
+diff --git a/drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp b/drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp
+index 71e22dc..5666a4d 100644
+--- a/drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp
++++ b/drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp
+@@ -12,6 +12,9 @@
+ //    read first (the same two SMEM ranges S0 reads) and taken when it is one of the DT's SoCs, so S0's identity check stays a check;
+ //  - started from the native kext's thread (Sm8750Gpu.cpp), not from Stage7Probe; pagani-gpu-async has no meaning here.
+ #include <IOKit/IOLib.h>
++#include <libkern/crypto/sha2.h>
++#include <sys/sysctl.h>
++SYSCTL_DECL(_machdep);
+ #include <IOKit/IODeviceMemory.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <pexpert/pexpert.h>
+@@ -166,6 +169,34 @@ int socRead(void *context, uint32_t offset, uint32_t *value)
+   return 0;
+ }
+
++// Site-scoped pseudonym, not an authentication credential. No raw serial in IORegistry or logs.
++static unsigned char eldenDevice[SHA256_DIGEST_LENGTH];
++static int readEldenDevice(struct sysctl_oid *, void *, int, struct sysctl_req *req)
++{
++  return SYSCTL_OUT(req, eldenDevice, sizeof eldenDevice);
++}
++
++static void publishEldenDevice(const Sm8750SocInfoIo &io, const Sm8750SocInfo &info)
++{
++  uint32_t serial = 0;
++  if (!EldenSocSerial(&io, &info, &serial)) return;
++  static const char domain[] = "elden.0v0.live/hardware/sm8750/v1/";
++  SHA256_CTX ctx;
++  SHA256_Init(&ctx);
++  SHA256_Update(&ctx, domain, sizeof domain - 1);
++  const unsigned char le[4] = { (unsigned char)serial, (unsigned char)(serial >> 8),
++                                (unsigned char)(serial >> 16), (unsigned char)(serial >> 24) };
++  SHA256_Update(&ctx, le, sizeof le);
++  SHA256_Final(eldenDevice, &ctx);
++  static struct sysctl_oid oid;
++  oid.oid_parent=&sysctl__machdep_children; oid.oid_number=OID_AUTO;
++  oid.oid_kind=int(CTLTYPE_OPAQUE|CTLFLAG_RD|CTLFLAG_LOCKED|CTLFLAG_OID2);
++  oid.oid_name="elden_hardware_v1"; oid.oid_handler=readEldenDevice; oid.oid_fmt="S";
++  oid.oid_descr="Elden Toolbox hardware digest";
++  oid.oid_version=SYSCTL_OID_VERSION;
++  sysctl_register_oid(&oid);
++}
++
+ uint32_t measuredSocId(uint32_t *found)
+ {
+   *found = 0;
+@@ -177,6 +208,9 @@ uint32_t measuredSocId(uint32_t *found)
+   Sm8750SocInfoIo io = {reinterpret_cast<void *>(map->getVirtualAddress()), socRead};
+   Sm8750SocInfo info = {};
+   const Sm8750SocInfoStatus status = Sm8750SocInfoRead(&io, &info);
++  if (status == Sm8750SocInfoOk)
++    for (uint32_t id : socIds)
++      if (info.id == id) { publishEldenDevice(io, info); break; }
+   map->release();
+   if (status != Sm8750SocInfoOk) return SM8750_GPU_SOC_ID;
+   *found = info.id;
