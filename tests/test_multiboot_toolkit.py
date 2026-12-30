@@ -349,6 +349,96 @@ class TestMenuBuilder(unittest.TestCase):
             self.assertFalse(res["passed"], bad_val)
             self.assertTrue(any("rotation" in e for e in res["errors"]), res)
 
+    def test_minimal_theme_invert_and_edl_invariants(self):
+        toml_min = generate_multiboot_unixnu_toml(
+            ["android", "macos"],
+            theme="minimal",
+            lang="zh",
+            rotation=270,
+            invert=False,
+            include_edl=True,
+        )
+        v_min = validate_unixnu_toml(toml_min)
+        self.assertTrue(v_min["passed"], v_min)
+        self.assertEqual(v_min["summary"]["theme"], "minimal")
+        self.assertEqual(v_min["summary"]["rotation"], 270)
+        self.assertIs(v_min["summary"]["invert"], False)
+        self.assertEqual(v_min["summary"]["os_ids"], ["macos", "android"])
+        self.assertIn("rotation = 270", toml_min)
+        self.assertIn('action = "edl"', toml_min)
+
+        toml_dark = generate_multiboot_unixnu_toml(["android", "macos"], theme="minimal", invert=True)
+        v_dark = validate_unixnu_toml(toml_dark)
+        self.assertTrue(v_dark["passed"], v_dark)
+        self.assertIs(v_dark["summary"]["invert"], True)
+        self.assertEqual(v_dark["summary"]["rotation"], 90)
+
+        too_many_min = (
+            'version = 1\n[boot]\ndefault = "os1"\ntimeout = 5\nfallback_timeout = 15\n'
+            '[ui]\ntheme = "minimal"\ninvert = false\n'
+            + "".join(
+                f'[[entry]]\nid = "os{i}"\ntitle = "OS {i}"\ntype = "efi"\npath = "/EFI/os{i}.efi"\n'
+                for i in range(1, 8)
+            )
+        )
+        v_over = validate_unixnu_toml(too_many_min)
+        self.assertFalse(v_over["passed"])
+        self.assertTrue(any("PICKER_MAX_OS=6" in e for e in v_over["errors"]))
+
+        bad_invert = (
+            'version = 1\n[boot]\ndefault = "macos"\ntimeout = 5\nfallback_timeout = 15\n'
+            '[ui]\ntheme = "minimal"\ninvert = "yes"\n'
+            '[[entry]]\nid = "macos"\ntitle = "macOS"\ntype = "xnu"\npath = "/EFI/DARWIN/BOOT.BIN"\n'
+        )
+        v_bad = validate_unixnu_toml(bad_invert)
+        self.assertFalse(v_bad["passed"])
+        self.assertTrue(any("invert" in e for e in v_bad["errors"]))
+
+        # Stock theme='picker' must reject include_edl=True (UiPicker.c::IsUtil does not classify EDL as a utility).
+        with self.assertRaisesRegex(ValueError, "theme='picker'"):
+            generate_multiboot_unixnu_toml(["android", "macos"], theme="picker", include_edl=True)
+        with self.assertRaisesRegex(ValueError, "theme='picker'"):
+            generate_multiboot_unixnu_toml(["android", "macos"], include_edl=True)
+        # Non-picker text theme accepts include_edl=True.
+        toml_def_edl = generate_multiboot_unixnu_toml(["android", "macos"], theme="default", include_edl=True)
+        self.assertTrue(validate_unixnu_toml(toml_def_edl)["passed"])
+        # Hand-crafted 6 OS + EDL under theme='picker' must fail validation (both unsupported EDL and >6 OS card count).
+        picker_6os_edl = (
+            'version = 1\n[boot]\ndefault = "os1"\ntimeout = 5\nfallback_timeout = 15\n'
+            '[ui]\ntheme = "picker"\n'
+            + "".join(
+                f'[[entry]]\nid = "os{i}"\ntitle = "OS {i}"\ntype = "efi"\npath = "/EFI/os{i}.efi"\n'
+                for i in range(1, 7)
+            )
+            + '[[entry]]\nid = "edl"\ntitle = "9008"\ntype = "action"\naction = "edl"\n'
+        )
+        v_picker_edl = validate_unixnu_toml(picker_6os_edl)
+        self.assertFalse(v_picker_edl["passed"])
+        self.assertTrue(any("edl" in e for e in v_picker_edl["errors"]))
+        self.assertTrue(any("PICKER_MAX_OS=6" in e for e in v_picker_edl["errors"]))
+
+        # Omitted [ui].theme defaults to 'picker' in firmware Config.c::ApplyRoot; validator must enforce the same rules.
+        omitted_theme_edl = (
+            'version = 1\n[boot]\ndefault = "macos"\ntimeout = 5\nfallback_timeout = 15\n'
+            '[[entry]]\nid = "macos"\ntitle = "macOS"\ntype = "xnu"\npath = "/EFI/DARWIN/BOOT.BIN"\n'
+            '[[entry]]\nid = "edl"\ntitle = "9008"\ntype = "action"\naction = "edl"\n'
+        )
+        v_omitted_edl = validate_unixnu_toml(omitted_theme_edl)
+        self.assertFalse(v_omitted_edl["passed"])
+        self.assertEqual(v_omitted_edl["summary"]["theme"], "picker")
+        self.assertTrue(any("edl" in e for e in v_omitted_edl["errors"]))
+
+        omitted_theme_7os = (
+            'version = 1\n[boot]\ndefault = "os1"\ntimeout = 5\nfallback_timeout = 15\n'
+            + "".join(
+                f'[[entry]]\nid = "os{i}"\ntitle = "OS {i}"\ntype = "efi"\npath = "/EFI/os{i}.efi"\n'
+                for i in range(1, 8)
+            )
+        )
+        v_omitted_7os = validate_unixnu_toml(omitted_theme_7os)
+        self.assertFalse(v_omitted_7os["passed"])
+        self.assertTrue(any("PICKER_MAX_OS=6" in e for e in v_omitted_7os["errors"]))
+
 
 class TestBootHookAndDoctorE2E(unittest.TestCase):
     def test_pitfall118_doctor_audits_existing_sparse_pair(self):
