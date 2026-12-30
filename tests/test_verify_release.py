@@ -3424,6 +3424,23 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                     f"{orientation_name} {pct}% ({bw}x{bh}) overflows macOS AGX '&BGA' UBWC 5.0 budget",
                 )
 
+        # Every explicit HiDPI logical_sizes (2x portrait backing) and 1x low_res_sizes entry
+        # in boards/elden/board.toml must stay even, <= 4096 px, and UBWC 5.0-safe without adjustment.
+        for w_land, h_land in display["hidpi"]["logical_sizes"]:
+            self.assertEqual(w_land % 2, 0, f"HiDPI logical width {w_land} must be even")
+            self.assertEqual(h_land % 2, 0, f"HiDPI logical height {h_land} must be even")
+            pw, ph = 2 * h_land, 2 * w_land  # portrait backing
+            self.assertLessEqual(max(pw, ph), 4096, f"HiDPI {w_land}x{h_land} backing {pw}x{ph} exceeds 4096")
+            self.assertEqual(asm.ubwc_safe_hidpi_backing(pw, ph), (pw, ph))
+            self.assertLessEqual(asm.ubwc_required_bytes(pw, ph), asm.agx_min_alloc_bytes(pw, ph))
+        for w_land, h_land in display["hidpi"].get("low_res_sizes", []):
+            self.assertEqual(w_land % 2, 0, f"1x width {w_land} must be even")
+            self.assertEqual(h_land % 2, 0, f"1x height {h_land} must be even")
+            pw, ph = h_land, w_land
+            self.assertLessEqual(max(pw, ph), 4096)
+            self.assertEqual(asm.ubwc_safe_hidpi_backing(pw, ph), (pw, ph))
+            self.assertLessEqual(asm.ubwc_required_bytes(pw, ph), asm.agx_min_alloc_bytes(pw, ph))
+
         # Verify tablet_selfcheck.py evaluate_refreshd_state handles dynamic 90/120/60 Hz and multi-display order.
         sc_spec = importlib.util.spec_from_file_location("tablet_selfcheck_p87", REPO_ROOT / "scripts/tablet_selfcheck.py")
         assert sc_spec and sc_spec.loader
