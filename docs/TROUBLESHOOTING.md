@@ -2,6 +2,44 @@
 
 面向首次上手（完整从零安装请先读 **[首次从零安装完整指南 `docs/FIRST_INSTALL.md`](FIRST_INSTALL.md)**，多系统请读 **[中文多系统安装教程 `docs/MULTI_OS_GUIDE.zh.md`](MULTI_OS_GUIDE.zh.md)**）、不同 ZUXOS 版本（`1.5.10.096` / `1.5.10.063` / `1.1.11.073` / `1.5.10.138` / `1.5.10.259` / `1.5.10.358` / Android 17 `2.5.10.038` 等）或不同容量（12+256 vs 16+512 vs 1TB）用户的速查手册。
 
+<!-- AUTO-INDEX:START -->
+## 快速排障索引（症状 / 报错签名速查）
+
+> **AI Agent / 命令行毫秒级检索**（零外部依赖，同时覆盖本文、全部 158 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`）：  
+> `python3 scripts/elden_kb.py search "<报错码或症状>" --json` · `python3 scripts/elden_kb.py diagnose <黑匣子日志.txt>`
+
+| 章节 | 症状 / 排障主题 | 关联 Pitfall | 跳转 |
+| --- | --- | --- | --- |
+| §0 | 杀手级排错武器：黑匣子日志一键读取（崩溃 / 莫名重启 / 睡死必取） | — | [直达](#blackbox-logs) |
+| §1 | AVB 签名与 `rollback_index` / OEM 公钥报错 | `#70`, `#71` | [直达](#avb-rollback-index) |
+| §2 | 固件指纹（`check_firmware_pins.py`）报错 | — | [直达](#firmware-pins) |
+| §3 | 分区 LBA 与 QDL XML（首次安装 / 256GB / 512GB）报错 | — | [直达](#qdl-xml-lba) |
+| §4 | 休眠硬重启、电源键不息屏与蓝牙外设排查（Issue #3） | `#19`, `#63`, `#64`, `#66`, `#113`, `#114` … | [直达](#sleep-powerkey-bt) |
+| §5 | 禁装模块与 `boot-args` 拼写门禁 | — | [直达](#banned-modules) |
+| §6 | 进 9008、快速重启脱困与无损还原原厂安卓 | — | [直达](#recovery) |
+| §6.1 | 刷机中途出现「快速无限重启、无法长按关机、进不去 9008」怎么脱困？（Pitfall #78） | `#7`, `#71`, `#77`, `#78` | L186 |
+| §6.2 | 进 9008 后一键无损还原原厂安卓 | — | L206 |
+| §6.3 | 电脑端向导与 9008 握手常见报错（Pitfall #124 / #131 / #139 / #148） | `#124`, `#131`, `#139`, `#148` | [直达](#wizard-and-9008-errors) |
+| §7 | 首次装机黑屏拒挂系统盘与条纹花屏滚代码排查 | — | [直达](#stage2b-store-and-uefi-fb) |
+| §7.1 | 内核串口报 `NativeRamBlock: persistent store refused: the macos partition is sma`… | `#74`, `#118` | L234 |
+| §7.2 | 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75） | `#75` | L247 |
+| §7.3 | 进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfa… | `#76`, `#130` | L254 |
+| §7.4 | 登录后修改密码失败，日志报 `Access token exists and is already bound` / `Failed to add/u`… | `#79` | L262 |
+| §7.5 | 新装机后自动旋转与自动亮度不工作（`sm8750-sensors-pack = no pack`，Pitfall #82） | `#82` | [直达](#fresh-install-sensors-pack) |
+| §7.6 | 多系统切回原厂安卓触发 `188101c.remoteproc-spss` CrashDump（Issue #31 / Pitfall #115） | `#115` | [直达](#multiboot-spss-0700) |
+| §7.6.1 | 双系统缩容后卡拯救者安卓动画、或进 Recovery 被弹回双系统菜单怎么办？（Pitfall #156） | `#156` | [直达](#android-recovery-via-fastboot) |
+| §7.7 | 开机停在菜单报 `macOS failed twice in a row; automatic boot paused` 或点 macOS 提示 `'`… | `#74`, `#116`, `#118`, `#151` | [直达](#boot-guard-not-found) |
+| §7.8 | 机内 3K 触控安装器下载卡死、HTTPS 证书报错与单槽安卓内核缺失（Pitfall #129 / #149 / #150 / #153） | `#129`, `#149`, `#150`, `#153` | [直达](#installer-network-and-seed) |
+| §7.9 | 锁屏/息屏重亮后黑屏无输入界面（第三方 `LoginWindow` `VirtualDisplay` 死锁，Pitfall #157）与远程桌面延迟抖动 | `#157` | [直达](#loginwindow-virtualdisplay-and-wifi-latency) |
+| §7.10 | 机内安装器装机后 Apple ID 登录报「验证失败 发生未知错误」（缺 `EFI/DARWIN/IDENTITY.BIN`，Pitfall #158） | `#158` | [直达](#apple-id-missing-identity) |
+| §8 | 双 USB-C 口（长边 / 短边）同时连电脑与充电行为说明 | — | [直达](#dual-usbc-charging) |
+| §9 | macOS 原生屏幕共享卡在“正在连接”（Issue #27） | — | [直达](#screen-sharing) |
+| §10 | Wi-Fi 连不上特定路由器或连上后假死断流（Pitfall #140 / #154 / #155） | `#140`, `#154`, `#155` | [直达](#wifi-compat) |
+| §11 | 外接显示器（DP / HDMI）分辨率、高刷与音频排障（Pitfall #112 / #125 / #126） | `#112`, `#125`, `#126` | [直达](#external-display) |
+| §12 | 机内 OTA 回滚、触控锁屏（`EldenUnlock`）与更新后权限失效（Pitfall #116 / #120 / #123） | `#116`, `#120`, `#123` | [直达](#ota-unlock-tcc) |
+| §13 | 近期社区上报、尚在排查中的已知现象与临时规避 | — | [直达](#known-investigating) |
+<!-- AUTO-INDEX:END -->
+
 ---
 
 ## 0. 杀手级排错武器：黑匣子日志一键读取（崩溃 / 莫名重启 / 睡死必取） {#blackbox-logs}

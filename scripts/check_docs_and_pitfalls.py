@@ -638,6 +638,15 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
     # 4. Lean user-facing READMEs & DEVELOPERS.md: links, HTML assets, CLI flags, milestone sync, bloat caps
     script_flags = collect_script_cli_flags(repo_root)
     errors.extend(check_doc_bloat_caps(repo_root))
+    kb_script = repo_root / "scripts/elden_kb.py"
+    if kb_script.is_file():
+        import importlib.util as _ilu
+
+        _kb_spec = _ilu.spec_from_file_location("elden_kb_gate", kb_script)
+        assert _kb_spec and _kb_spec.loader
+        _kb = _ilu.module_from_spec(_kb_spec)
+        _kb_spec.loader.exec_module(_kb)
+        errors.extend(_kb.check_sync(repo_root))
     for rel in ("README.md", "README.en.md", "docs/DEVELOPERS.md", "docs/DEVELOPERS.zh.md"):
         p = repo_root / rel
         if not p.is_file():
