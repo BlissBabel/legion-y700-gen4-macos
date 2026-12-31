@@ -958,10 +958,10 @@ private final class RightKeyboardView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func draw(_ dirtyRect: NSRect) {
         guard let owner else { return }
-        let dx = owner.rightOffset
+        let offset = owner.rightOffset
         NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current?.cgContext.translateBy(x: -dx, y: 0)
-        owner.drawKeys(dirtyRect.offsetBy(dx: dx, dy: 0))
+        NSGraphicsContext.current?.cgContext.translateBy(x: -offset.x, y: -offset.y)
+        owner.drawKeys(dirtyRect.offsetBy(dx: offset.x, dy: offset.y))
         NSGraphicsContext.restoreGraphicsState()
     }
     override func mouseDown(with event: NSEvent) { owner?.mouseDown(with: event) }
@@ -973,7 +973,7 @@ private final class RightKeyboardView: NSView {
 private final class FullKeyboardCanvasView: NSView {
     // Only input state and key coordinates are shared. Each view is one wing wide.
     weak var rightView: RightKeyboardView?
-    var rightOffset: CGFloat = 0
+    private(set) var rightOffset = CGPoint.zero
     private let rightTrail = CAShapeLayer()
     func attachRight(_ view: RightKeyboardView) {
         rightView = view
@@ -982,8 +982,9 @@ private final class FullKeyboardCanvasView: NSView {
         view.allowedTouchTypes = [.direct]
         installInput(view, trail: rightTrail)
     }
-    func updateWings(offset: CGFloat) {
-        rightOffset = offset
+    func updateWings(left: CGRect, right: CGRect) {
+        // Both canvases are flipped and have the same header height. Use the left top as origin.
+        rightOffset = CGPoint(x: right.minX - left.minX, y: left.maxY - right.maxY)
         recomputeRects()
         redraw()
     }
@@ -992,7 +993,8 @@ private final class FullKeyboardCanvasView: NSView {
         rightView?.needsDisplay = true
     }
     private func sharedPoint(_ point: CGPoint, in view: NSView) -> CGPoint {
-        CGPoint(x:point.x + (view === rightView ? rightOffset : 0), y:point.y)
+        guard view === rightView else { return point }
+        return CGPoint(x: point.x + rightOffset.x, y: point.y + rightOffset.y)
     }
     private func mousePoint(_ event:NSEvent) -> CGPoint {
         let view: NSView = event.window === rightView?.window ? (rightView as NSView? ?? self) : self
@@ -1184,8 +1186,8 @@ private final class FullKeyboardCanvasView: NSView {
                 let right = r.midX > middle
                 let scale = (right ? other.width : bounds.width) / (right ? 2*bounds.width-middle : middle)
                 let sy = right ? other.height / max(1,bounds.height) : 1
-                let x = (r.minX - (right ? middle : 0))*scale + (right ? rightOffset : 0)
-                return (cell.key.definition, CGRect(x:x,y:r.minY*sy,width:r.width*scale,height:r.height*sy))
+                let x = (r.minX - (right ? middle : 0))*scale + (right ? rightOffset.x : 0)
+                return (cell.key.definition, CGRect(x:x,y:r.minY*sy + (right ? rightOffset.y : 0),width:r.width*scale,height:r.height*sy))
             }
             return
         }
@@ -1201,8 +1203,8 @@ private final class FullKeyboardCanvasView: NSView {
                 let area = right ? other : bounds
                 let rh = floor((area.height - gap * CGFloat(rows.count+1))/CGFloat(rows.count))
                 let width = area.width - gap * CGFloat(keys.count+1)
-                let y = gap + CGFloat(r)*(rh+gap)
-                var x = (right ? rightOffset : 0)+gap
+                let y = gap + CGFloat(r)*(rh+gap) + (right ? rightOffset.y : 0)
+                var x = (right ? rightOffset.x : 0)+gap
                 for key in keys {
                     let w = width * key.weight/total
                     keyRects.append((key,CGRect(x:x.rounded(), y:y, width:(x+w).rounded()-x.rounded(), height:rh)))
@@ -1304,10 +1306,10 @@ private final class FullKeyboardCanvasView: NSView {
     }
 
     private func showCallout(for key: KeyDef, rect: CGRect, alternate: Bool = false) {
-        let right = rightView != nil && rect.minX >= rightOffset
+        let right = rightView != nil && rect.minX >= rightOffset.x
         let view: NSView = right ? (rightView as NSView? ?? self) : self
         guard key.style != .space, let w = view.window else { return }
-        let winRect = view.convert(rect.offsetBy(dx:right ? -rightOffset : 0,dy:0), to:nil)
+        let winRect = view.convert(rect.offsetBy(dx: right ? -rightOffset.x : 0, dy: right ? -rightOffset.y : 0), to:nil)
         let screenRect = w.convertToScreen(winRect)
         let text = alternate ? holdLegend(key) : nil
         callout.show(text: text ?? displayText(for: key), symbol: key.sfSymbol, aboveScreenRect: screenRect)
@@ -1319,7 +1321,7 @@ private final class FullKeyboardCanvasView: NSView {
         } else {
             let area = rect.insetBy(dx: -1, dy: -1)
             setNeedsDisplay(area)
-            rightView?.setNeedsDisplay(area.offsetBy(dx:-rightOffset, dy:0))
+            rightView?.setNeedsDisplay(area.offsetBy(dx: -rightOffset.x, dy: -rightOffset.y))
         }
     }
 
@@ -2166,7 +2168,7 @@ private extension FullKeyboardCanvasView {
         line.addLines(between: Array(slot.path.suffix(48)))
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        var transform = CGAffineTransform(translationX:-rightOffset,y:0)
+        var transform = CGAffineTransform(translationX: -rightOffset.x, y: -rightOffset.y)
         rightTrail.path = line.copy(using:&transform)
         trail.path = line
         CATransaction.commit()
@@ -2174,7 +2176,7 @@ private extension FullKeyboardCanvasView {
     }
 
     func finishGlide(_ slot: ActiveTouchSlot, point: CGPoint) {
-        guard let lexicon, !model.secure, bounds.contains(point) || (rightView?.bounds ?? bounds).offsetBy(dx:rightOffset,dy:0).contains(point) else { return }
+        guard let lexicon, !model.secure, bounds.contains(point) || (rightView?.bounds ?? bounds).offsetBy(dx: rightOffset.x, dy: rightOffset.y).contains(point) else { return }
         var centers = [Character: CGPoint]()
         for (key, rect) in keyRects where key.id.count == 1 && key.id.first!.isLowercase {
             centers[key.id.first!] = CGPoint(x: rect.midX, y: rect.midY)
@@ -3164,6 +3166,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     private func changePresentation() {
+        let screen = panel.screen
         let visible = panel.isVisible
         hidePanel()
         let center = NotificationCenter.default
@@ -3178,12 +3181,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         rightPanel = nil
         model.refreshOpacity = nil
         layoutAnchor = nil
-        buildPanel()
+        buildPanel(on: screen)
         if visible { showPanel() }
     }
 
-    private func buildPanel() {
-        let screen = NSScreen.main ?? NSScreen.screens.first!
+    private func buildPanel(on display: NSScreen? = nil) {
+        let screen = display ?? NSScreen.main ?? NSScreen.screens.first!
         let split = model.prefs.split
         let sz = split ? WingGeometry(screen: screen.visibleFrame, right: false).restored().size
                        : preferredSize(for: screen)
@@ -3460,7 +3463,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             if bar.frame != frame { bar.setFrame(frame,display:false) }
         }
         model.updatePageSize(for:2*min(panel.frame.width,rightPanel.frame.width))
-        canvas.updateWings(offset:rightPanel.frame.minX-panel.frame.minX)
+        canvas.updateWings(left: panel.frame, right: rightPanel.frame)
     }
 
     @objc private func positionGrip() {

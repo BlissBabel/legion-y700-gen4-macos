@@ -75,8 +75,10 @@ private extension EldenKeyboardAppDelegate {
         model.prefs.sounds = false
         model.prefs.haptics = false
         model.prefs.auto = true
-        buildPanel()
+        let display = NSScreen.screens.first { $0 != NSScreen.main } ?? NSScreen.main!
+        buildPanel(on: display)
         showPanel()
+        precondition(panel.screen == display)
         precondition(rightPanel == nil && panel.isVisible && gripPanel.isVisible)
         let initialSize = panel.frame.size
         let saved = UserDefaults.standard.object(forKey: KeyboardTransparency.key) as? Double
@@ -110,6 +112,7 @@ private extension EldenKeyboardAppDelegate {
             precondition(model.board == input)
             precondition(model.prefs.board == .split && model.strip == .normal)
             precondition(panel.isVisible && rightPanel?.isVisible == true)
+            precondition(panel.screen == display && rightPanel?.screen == display)
             precondition(panel.frame.maxX < rightPanel!.frame.minX)
             precondition(abs(panel.alphaValue - 0.35) < 0.001 && abs(rightPanel!.alphaValue - 0.35) < 0.001)
             precondition(handles.count == 2 && handles.allSatisfy { $0.bar.isVisible && $0.bar.parent === $0.wing })
@@ -123,6 +126,7 @@ private extension EldenKeyboardAppDelegate {
             model.prefs.board = .full
             precondition(!panel.isVisible && rightPanel == nil && handles.isEmpty)
             showPanel()
+            precondition(panel.screen == display)
             precondition(panel.frame.size == initialSize && gripPanel.isVisible)
             checkAlpha(0.15)
             model.transparency = 65
@@ -252,20 +256,36 @@ private extension FullKeyboardCanvasView {
             left.contentView = self
             right.contentView = rv
             attachRight(rv)
-            updateWings(offset:f.width-8-w)
+            let dy: CGFloat = f.width > f.height ? 96 : -84
+            right.setFrameOrigin(CGPoint(x: left.frame.minX + f.width - 8 - w,
+                                         y: left.frame.maxY - right.frame.height - dy))
+            updateWings(left: left.frame, right: right.frame)
+            precondition(rightOffset.y == dy)
             switchPage()
             precondition(keyRects.count==36)
             for (k,r) in keyRects {
-                precondition(bounds.contains(r) || rv.bounds.offsetBy(dx:rightOffset,dy:0).contains(r))
+                precondition(bounds.contains(r) || rv.bounds.offsetBy(dx:rightOffset.x,dy:dy).contains(r))
                 precondition(hitKeyAndRect(at:CGPoint(x:r.midX,y:r.midY))?.0.id==k.id)
+            }
+            // A drag is delivered in the starting view even after crossing to the other wing.
+            for id in ["q", "p"] {
+                let (k, rect) = keyRects.first { $0.0.id == id }!
+                let target: NSView = k.id == "p" ? rv : self
+                let source: NSView = k.id == "p" ? self : rv
+                let local = CGPoint(x: rect.midX - (target === rv ? rightOffset.x : 0),
+                                    y: rect.midY - (target === rv ? dy : 0))
+                let screen = target.window!.convertPoint(toScreen: target.convert(local, to: nil))
+                let dragged = source.convert(source.window!.convertPoint(fromScreen: screen), from: nil)
+                let end = sharedPoint(dragged, in: source)
+                precondition(hitKeyAndRect(at: end)?.0.id == k.id)
             }
             func tap(_ id:String,_ last:Bool=false) {
                 let hits=keyRects.filter{$0.0.id==id}
                 let r=(last ? hits.last! : hits.first!).1
                 let point=CGPoint(x:r.midX,y:r.midY)
-                let rightSide = point.x >= rightOffset
+                let rightSide = point.x >= rightOffset.x
                 let view: NSView = rightSide ? rv : self
-                let local = CGPoint(x:point.x - (rightSide ? rightOffset : 0),y:point.y)
+                let local = CGPoint(x:point.x - (rightSide ? rightOffset.x : 0),y:point.y - (rightSide ? dy : 0))
                 precondition(view.bounds.contains(local))
                 for type in [NSEvent.EventType.leftMouseDown,.leftMouseUp] {
                     let e = NSEvent.mouseEvent(with:type,location:view.convert(local,to:nil),modifierFlags:[],timestamp:0,windowNumber:view.window!.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
@@ -275,9 +295,9 @@ private extension FullKeyboardCanvasView {
             func swipe(_ id:String,by dx:CGFloat) {
                 let r=keyRects.first{$0.0.id==id}!.1
                 let point=CGPoint(x:r.midX,y:r.midY)
-                let rightSide = point.x >= rightOffset
+                let rightSide = point.x >= rightOffset.x
                 let view: NSView = rightSide ? rv : self
-                let local = CGPoint(x:point.x - (rightSide ? rightOffset : 0),y:point.y)
+                let local = CGPoint(x:point.x - (rightSide ? rightOffset.x : 0),y:point.y - (rightSide ? dy : 0))
                 for type in [NSEvent.EventType.leftMouseDown,.leftMouseDragged,.leftMouseUp] {
                     let at = type == .leftMouseDown ? local : CGPoint(x:local.x+dx,y:local.y+2)
                     let e = NSEvent.mouseEvent(with:type,location:view.convert(at,to:nil),modifierFlags:[],timestamp:0,windowNumber:view.window!.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
@@ -324,7 +344,7 @@ private extension FullKeyboardCanvasView {
             precondition(model.prefs.board == .split && model.showsNumberPad)
             switchPage()
             for (_,r) in keyRects {
-                precondition(bounds.contains(r) || rv.bounds.offsetBy(dx:rightOffset,dy:0).contains(r))
+                precondition(bounds.contains(r) || rv.bounds.offsetBy(dx:rightOffset.x,dy:dy).contains(r))
             }
             performTool(Board.nine.rawValue)
             precondition(model.prefs.board == .split && model.board == .nine)
@@ -362,7 +382,7 @@ private extension FullKeyboardCanvasView {
                     precondition(model.board == .symbols && keyRects.count == 36)
                     precondition(keyRects.filter { SymbolPager.page(page).contains($0.0.id) }.count == 30)
                     for (key, rect) in keyRects {
-                        precondition(bounds.contains(rect) || rv.bounds.offsetBy(dx: rightOffset, dy: 0).contains(rect))
+                        precondition(bounds.contains(rect) || rv.bounds.offsetBy(dx: rightOffset.x, dy: dy).contains(rect))
                         precondition(rect.width > 8 && rect.height > 8)
                         precondition(hitKeyAndRect(at: CGPoint(x: rect.midX, y: rect.midY))?.0.id == key.id)
                     }
