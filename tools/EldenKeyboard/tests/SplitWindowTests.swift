@@ -268,16 +268,28 @@ private extension FullKeyboardCanvasView {
                 precondition(hitKeyAndRect(at:CGPoint(x:r.midX,y:r.midY))?.0.id==k.id)
             }
             // A drag is delivered in the starting view even after crossing to the other wing.
-            for id in ["q", "p"] {
-                let (k, rect) = keyRects.first { $0.0.id == id }!
-                let target: NSView = k.id == "p" ? rv : self
-                let source: NSView = k.id == "p" ? self : rv
-                let local = CGPoint(x: rect.midX - (target === rv ? rightOffset.x : 0),
-                                    y: rect.midY - (target === rv ? dy : 0))
-                let screen = target.window!.convertPoint(toScreen: target.convert(local, to: nil))
-                let dragged = source.convert(source.window!.convertPoint(fromScreen: screen), from: nil)
-                let end = sharedPoint(dragged, in: source)
-                precondition(hitKeyAndRect(at: end)?.0.id == k.id)
+            for (from, to, expected) in [("w", "o", "我"), ("m", "a", "吗")] {
+                let source: NSView = from == "w" ? self : rv
+                func center(_ id: String) -> CGPoint {
+                    let rect = keyRects.first { $0.0.id == id }!.1
+                    return CGPoint(x: rect.midX, y: rect.midY)
+                }
+                let start = center(from), end = center(to)
+                if to == "o" && dy < 0 { precondition(end.y < 0) }
+                func event(_ type: NSEvent.EventType, _ point: CGPoint) -> NSEvent {
+                    let screen = left.convertPoint(toScreen: convert(point, to: nil))
+                    let location = source.window!.convertPoint(fromScreen: screen)
+                    return NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                        timestamp: 0, windowNumber: source.window!.windowNumber, context: nil,
+                        eventNumber: 1, clickCount: 1, pressure: 1)!
+                }
+                source.mouseDown(with: event(.leftMouseDown, start))
+                source.mouseDragged(with: event(.leftMouseDragged, end))
+                precondition(trail.path?.currentPoint == end)
+                precondition(rightTrail.path?.currentPoint == CGPoint(x: end.x - rightOffset.x, y: end.y - dy))
+                source.mouseUp(with: event(.leftMouseUp, end))
+                precondition(model.choices.contains { $0.text == expected })
+                model.clear()
             }
             func tap(_ id:String,_ last:Bool=false) {
                 let hits=keyRects.filter{$0.0.id==id}
