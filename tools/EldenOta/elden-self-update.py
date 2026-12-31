@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -369,6 +370,13 @@ def newest_channel_release(rows: list, *, official: bool = False) -> tuple[str, 
 
 def resolve_latest_prerelease_tag(state: WizardState) -> tuple[str, bool]:
     """Prefer structured channel metadata over the legacy HTML fallback."""
+    def upstream_choice(tag: str, preview: bool) -> tuple[str, bool]:
+        # A legacy official index cannot serve a preview discovered only via
+        # GitHub. Restore the direct path for this check, including non-TTY GUIs.
+        if preview and state.mirror_mode == "official" and not tablet_downloads.auto_mirror_enabled():
+            state.mirror_mode = "direct"
+        return tag, preview
+
     opener = network._build_url_opener(state)
     api_url = f"https://api.github.com/repos/{network.GITHUB_REPO}/releases?per_page=10"
     sources = [api_url]
@@ -387,8 +395,8 @@ def resolve_latest_prerelease_tag(state: WizardState) -> tuple[str, bool]:
                 payload = json.loads(resp.read(4 << 20))
             choice = newest_channel_release(payload.get("releases") if official else payload, official=official)
             if choice:
-                return choice
-        except (OSError, ValueError, AttributeError):
+                return choice if official else upstream_choice(*choice)
+        except (OSError, http.client.HTTPException, ValueError, AttributeError):
             continue
 
     # Fallback: mirrored GitHub releases page HTML (rotates across all mirrors so China users work reliably)
@@ -409,8 +417,8 @@ def resolve_latest_prerelease_tag(state: WizardState) -> tuple[str, bool]:
                 html = resp.read(2 << 20).decode("utf-8", errors="ignore")
             match = re.search(r"/releases/tag/(v[0-9]+(?:\.[0-9]+)*-elden)", html)
             if match:
-                return match.group(1), True
-        except Exception:
+                return upstream_choice(match.group(1), True)
+        except (OSError, http.client.HTTPException, ValueError):
             continue
     raise RuntimeError("未能从 GitHub 及加速镜像发现可用的测试版 Release，请检查网络或稍后重试。")
 
@@ -444,17 +452,21 @@ def check_remote_release(
             pass
 
     if tablet_downloads.auto_mirror_enabled():
+        # Legacy GUI clients merge stdout and stderr. The check result already
+        # reports the winning source, so keep intermediate progress out of both.
         tablet_downloads.probe_fastest_mirror(
             state,
             tag=rel_tag,
             timeout_s=5.0,
+            report=False,
         )
 
     def fetch():
         return tablet_downloads.TabletDownloads(rel_tag).metadata(state)
 
     used_url, sums_sha, expected, remote = (
-        tablet_downloads.with_consent(state, fetch) if (ask or tablet_downloads.auto_mirror_enabled()) else fetch()
+        tablet_downloads.with_consent(state, fetch, report=False)
+        if (ask or tablet_downloads.auto_mirror_enabled()) else fetch()
     )
     # Project is mounted from the running BOOT.BIN, even after automatic rollback.
     local_sums_sha = sha256_file(RUNNING_SUMS) if RUNNING_SUMS.is_file() else None

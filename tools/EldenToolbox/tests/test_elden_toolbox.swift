@@ -177,6 +177,24 @@ struct TestEldenToolbox {
         """
         let release = try SystemRelease.decode(Data(info.utf8))
         precondition(release.pendingRestart && !release.updateAvailable)
+        // An old updater can emit a large retry log before the success JSON.
+        let previewJSON = info.dropLast() + #","is_prerelease":true,"mirror_mode":"direct"}"#
+        let result = try await SystemUpdate.runQuickCommand("/bin/sh", [
+            "-c", #"/usr/bin/head -c 262144 /dev/zero >&2; echo 'retry' >&2; printf '%s' "$1""#,
+            "--check-only", String(previewJSON)
+        ])
+        let fallback = try SystemRelease.decode(result)
+        precondition(fallback.transferSource(selected: .official) == .direct)
+        precondition(fallback.transferSource(selected: .configured) == .configured)
+        precondition(release.transferSource(selected: .official) == .official)
+        do {
+            _ = try await SystemUpdate.runQuickCommand("/bin/sh", [
+                "-c", "echo progress; echo retry >&2; echo 'official: timeout' >&2; exit 69", "--check-only"
+            ])
+            fatalError("failed check accepted")
+        } catch let failure as UpdateSource.Failure {
+            precondition(failure.source == .official && failure.localizedDescription.contains("timeout"))
+        }
         let current = try SystemRelease.decode(Data(info.replacingOccurrences(of: "true", with: "false").utf8))
         precondition(current.blocker(expectedUpdater: revision) != nil)
         let matched = try SystemRelease.decode(Data("""

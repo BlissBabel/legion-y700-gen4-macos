@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
@@ -226,6 +227,58 @@ class UpdatePaths(unittest.TestCase):
         ]
         with mock.patch.object(su.network, "_build_url_opener", return_value=opener):
             self.assertEqual(su.resolve_latest_prerelease_tag(state), (beta["tag_name"], True))
+
+    def test_preview_check_keeps_one_json_document_after_failover(self):
+        su = self.su
+        tag = "v1.1.0-elden"
+        assets = []
+        for name, data in (("PREBUILT-SHA256SUMS", self.sums.encode()), ("prebuilt-manifest.json", self.manifest)):
+            sha = hashlib.sha256(data).hexdigest()
+            assets.append(dict(name=name, size=len(data), sha256=sha, path=f"/downloads/{tag}/{sha}/{name}"))
+
+        for legacy in (True, False):
+            with self.subTest(legacy=legacy):
+                index = [{"tag": "v1.0.6-elden"}] if legacy else [dict(tag=tag, prerelease=True, assets=assets)]
+                def fetch(req, **kwargs):
+                    if req.full_url == su.network.OFFICIAL_INDEX:
+                        return io.BytesIO(json.dumps({"releases": index}).encode())
+                    if req.full_url.startswith("https://api.github.com/"):
+                        return io.BytesIO(json.dumps([dict(tag_name=tag, prerelease=True)]).encode())
+                    if req.full_url.startswith(su.network.OFFICIAL_SITE):
+                        raise TimeoutError("mirror file timeout")
+                    self.assertIn(f"/download/{tag}/", req.full_url)
+                    return self.remote(req)
+
+                opener = mock.Mock()
+                opener.open.side_effect = fetch
+                pipe = io.StringIO()
+                args = ["--work-dir", str(self.work), "--check-only", "--mirror", "official", "--include-prerelease"]
+                if not legacy:
+                    args.append("--auto-mirror")
+                with (mock.patch.dict(os.environ, ELDEN_OTA_AUTO_MIRROR="0", ELDEN_OTA_GUI_PROGRESS="1"),
+                      mock.patch.object(su.network, "_build_url_opener", return_value=opener),
+                      mock.patch.object(su.tablet_downloads, "probe_fastest_mirror", return_value=("official", 1)),
+                      mock.patch.object(su, "probe_live_tablet_root_disk", return_value=None),
+                      mock.patch("sys.stdin", io.StringIO()), contextlib.redirect_stdout(pipe),
+                      contextlib.redirect_stderr(pipe)):
+                    self.assertEqual(su.main(args), 0, pipe.getvalue())
+                result = json.loads(pipe.getvalue())
+                self.assertEqual(result["release_tag"], tag)
+                self.assertTrue(result["is_prerelease"])
+                self.assertEqual(result["mirror_mode"], "direct" if legacy else "ghproxy_org")
+                self.assertFalse(self.work.exists())
+
+    def test_preview_discovery_recovers_from_interrupted_response(self):
+        su = self.su
+        state = su.WizardState(work_dir=str(self.work), mirror_mode="direct")
+        partial = mock.MagicMock()
+        partial.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b'{"')
+        opener = mock.Mock()
+        opener.open.side_effect = [partial, io.BytesIO(b'<a href="/releases/tag/v1.1.0-elden">')]
+        with (mock.patch.dict(os.environ, ELDEN_OTA_AUTO_MIRROR="0"),
+              mock.patch.object(su.network, "_build_url_opener", return_value=opener)):
+            self.assertEqual(su.resolve_latest_prerelease_tag(state), ("v1.1.0-elden", True))
+        self.assertEqual(opener.open.call_count, 2)
 
     def test_companion_uses_the_verified_system_version_across_staging(self):
         su = self.su

@@ -85,6 +85,7 @@ def probe_fastest_mirror(
     tag: str = "latest",
     allow_official: bool = True,
     timeout_s: float = 5.0,
+    report: bool = True,
 ) -> tuple[str, int | None]:
     """Concurrently probe mirrors (+ official public site when eligible) and return fastest reachable mode."""
     if state.mirror_mode in ("offline", "proxy", "custom"):
@@ -129,7 +130,8 @@ def probe_fastest_mirror(
     if ok_results:
         best_mode, _, latency_ms = ok_results[0]
         state.mirror_mode = best_mode
-        emit_mirror_event(best_mode, f"已自动测速优选：{mirror_label(best_mode)}（{latency_ms} ms）")
+        if report:
+            emit_mirror_event(best_mode, f"已自动测速优选：{mirror_label(best_mode)}（{latency_ms} ms）")
         return best_mode, latency_ms
     return state.mirror_mode, None
 
@@ -199,6 +201,7 @@ def with_consent(
     *,
     dependency: bool = False,
     allow_official: bool = True,
+    report: bool = True,
 ) -> T:
     """Retry failed transfer: full multi-mirror auto-rotation when --auto-mirror is active, else single consent."""
     mode = state.mirror_mode
@@ -211,7 +214,7 @@ def with_consent(
             is_last = idx == len(candidates) - 1
             state.mirror_mode = cand
             last_mode = cand
-            if idx == 0:
+            if report and idx == 0:
                 emit_mirror_event(cand)
             tok = network._TRANSFER_OPTIONS.set(
                 (network.FAILOVER_SOCKET_TIMEOUT_S if not is_last else 30.0, not is_last)
@@ -227,7 +230,7 @@ def with_consent(
                 raise
             except Exception as exc:
                 last_exc = exc
-                if not is_last:
+                if report and not is_last:
                     nxt = candidates[idx + 1]
                     msg = f"{mirror_label(cand)} 不可用（{exc}），已自动切换至 {mirror_label(nxt)}"
                     print(f"  [自动换源] {msg}", file=sys.stderr, flush=True)

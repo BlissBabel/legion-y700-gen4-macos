@@ -16,6 +16,15 @@ struct SystemRelease: Decodable, Sendable {
     let otaRevision: String?
     let menuRepairAvailable: Bool?
 
+    func transferSource(selected: UpdateSource) -> UpdateSource {
+        // A legacy stable-only site can discover a preview via GitHub. Carry
+        // that choice through both phases without changing the saved source.
+        if selected == .official, isPrerelease == true, mirrorMode == UpdateSource.direct.rawValue {
+            return .direct
+        }
+        return selected
+    }
+
     func blocker(expectedUpdater: String?) -> String? {
         if pendingRestart { return nil }
         if let updateBlocker { return updateBlocker }
@@ -507,10 +516,7 @@ private final class OtaUpdateViewModel: ObservableObject {
             if includePrerelease {
                 checkArgs.append("--include-prerelease")
             }
-            let finalCheckArgs = checkArgs
-            let data = try await Task.detached {
-                try Self.runQuickCommand(Self.executable, finalCheckArgs)
-            }.value
+            let data = try await SystemUpdate.runQuickCommand(Self.executable, checkArgs)
             let decoded = try SystemRelease.decode(data)
             if let reason = decoded.blocker(expectedUpdater: expectedUpdater) {
                 let needsPrerelease = !includePrerelease && (
@@ -594,7 +600,7 @@ private final class OtaUpdateViewModel: ObservableObject {
             phase = .running
         }
 
-        let chosenSource = selectedSource
+        let chosenSource = release.transferSource(selected: selectedSource)
         let wantUefi = updateUefi
         activeTask?.cancel()
         activeTask = Task { [weak self] in
@@ -620,7 +626,8 @@ private final class OtaUpdateViewModel: ObservableObject {
         lastStructuredError = nil
         activeTask?.cancel()
         activeTask = Task { [weak self] in
-            await self?.runPrivilegedApply(source: self?.selectedSource ?? .configured)
+            guard let self else { return }
+            await runPrivilegedApply(source: release?.transferSource(selected: selectedSource) ?? selectedSource)
         }
     }
 
@@ -672,7 +679,7 @@ private final class OtaUpdateViewModel: ObservableObject {
     func triggerSystemRestart() {
         Task.detached {
             let script = "tell application \"System Events\" to restart"
-            _ = try? Self.runQuickCommand("/usr/bin/osascript", ["-e", script])
+            _ = try? await SystemUpdate.runQuickCommand("/usr/bin/osascript", ["-e", script])
         }
     }
 
@@ -1057,28 +1064,6 @@ private final class OtaUpdateViewModel: ObservableObject {
         if logs.count > 400 {
             logs.removeFirst(logs.count - 400)
         }
-    }
-
-    private nonisolated static func runQuickCommand(_ path: String, _ arguments: [String]) throws -> Data {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: path)
-        task.arguments = arguments
-        task.standardInput = FileHandle.nullDevice
-        let output = Pipe()
-        task.standardOutput = output
-        task.standardError = output
-        try task.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
-        guard task.terminationStatus == 0 else {
-            let message = String(decoding: data.suffix(800), as: UTF8.self)
-            if task.terminationStatus == 69 && arguments.contains("--check-only") {
-                let mode = String(decoding: data.prefix(32), as: UTF8.self).split(separator: ":").first
-                throw UpdateSource.Failure(mode.flatMap { UpdateSource(rawValue: String($0)) } ?? .configured, message)
-            }
-            throw UpdateError(message)
-        }
-        return data
     }
 
     private static func shellQuote(_ value: String) -> String {
@@ -1851,6 +1836,40 @@ private final class OtaUpdateWindowController: NSObject, NSWindowDelegate {
 enum SystemUpdate {
     private(set) static var checking = false
     static var isWindowOpen: Bool { OtaUpdateWindowController.shared.isVisible }
+
+    // Both pipes must drain while the child is running. Diagnostics can exceed
+    // the pipe capacity, and successful --check-only stdout is one JSON object.
+    private nonisolated static func drain(_ pipe: Pipe) async -> Data {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: pipe.fileHandleForReading.readDataToEndOfFile())
+            }
+        }
+    }
+
+    nonisolated static func runQuickCommand(_ path: String, _ arguments: [String]) async throws -> Data {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: path)
+        task.arguments = arguments
+        task.standardInput = FileHandle.nullDevice
+        let output = Pipe(), errors = Pipe()
+        task.standardOutput = output
+        task.standardError = errors
+        try task.run()
+        async let stdout = drain(output)
+        async let stderr = drain(errors)
+        let (data, diagnostics) = await (stdout, stderr)
+        task.waitUntilExit()
+        guard task.terminationStatus == 0 else {
+            let message = String(decoding: (diagnostics.isEmpty ? data : diagnostics).suffix(800), as: UTF8.self)
+            if task.terminationStatus == 69 && arguments.contains("--check-only") {
+                let mode = message.split(whereSeparator: \.isNewline).last?.split(separator: ":").first
+                throw UpdateSource.Failure(mode.flatMap { UpdateSource(rawValue: String($0)) } ?? .configured, message)
+            }
+            throw UpdateError(message)
+        }
+        return data
+    }
 
     fileprivate static func setChecking(_ value: Bool) {
         checking = value
