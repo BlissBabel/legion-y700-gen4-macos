@@ -137,11 +137,27 @@ def classify_boot_image_content(boot_path: Path) -> dict[str, Any]:
             "检测到该 boot.img 含有自定义 ramdisk 或 Root 补丁（如 Magisk / KernelSU / APatch）。"
             "建议优先使用同 ROM 未修补原版 boot.img 安装双系统，装好后再对 ESP 内的 android-boot.img 打 Root 补丁。"
         )
+    stage0_legacy_recovery = False
+    if kind == "multiboot_with_android":
+        try:
+            from multiboot.boot_hook_elden import inspect_stage0_recovery_status
+
+            st0 = inspect_stage0_recovery_status(boot_path.read_bytes(), board_toml=DEFAULT_BOARD_TOML)
+            stage0_legacy_recovery = bool(st0.get("legacy_recovery_stage0"))
+        except (OSError, ValueError):
+            stage0_legacy_recovery = False
+        if stage0_legacy_recovery:
+            label = "多系统引导，内含安卓内核（旧版双系统引导，会拦截安卓 Recovery）"
+            advice = (
+                "检测到旧版双系统引导，在 Fastboot 选择 Recovery mode 时会被弹回双系统菜单。"
+                "可直接点下方按钮 10 秒无损升级双系统引导（不丢安卓和 macOS 数据）。"
+            )
     return {
         "kind": kind,
         "has_android_kernel": kind in ("stock_android", "multiboot_with_android") or has_embedded_seed,
         "has_embedded_android_seed": has_embedded_seed,
         "likely_rooted": likely_rooted,
+        "stage0_legacy_recovery": stage0_legacy_recovery,
         "ramdisk_size": int(details.get("ramdisk_size", 0)),
         "kernel_compression": str(details.get("kernel_compression", "unknown")),
         "label": label,

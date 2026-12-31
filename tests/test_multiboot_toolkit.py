@@ -911,6 +911,251 @@ class TestBootHookAndDoctorE2E(unittest.TestCase):
             insp_custom = inspect_elden_boot_image(out_custom_rec.read_bytes())
             self.assertEqual(insp_custom["stage0_meta"]["stage0_flags"], 0)
 
+    def test_stage0_lossless_upgrade_locked_unlocked_and_guards(self):
+        """Lossless Stage 0 upgrade preserves original Android kernel & rollback_index and rejects legacy templates."""
+        import io
+        import tarfile
+        import xml.etree.ElementTree as ET
+        import elden_restore
+        from elden_wizard.releases import ensure_prebuilt_boot_archive
+        from elden_wizard.state import WizardState
+        from multiboot.boot_hook_elden import (
+            STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT,
+            inspect_stage0_recovery_status,
+            recovery_header_has_no_kernel,
+            stage0_supports_bootconfig,
+            try_unhook_kernel,
+        )
+        from _gpt_fixtures import make_gpt4
+
+        legacy_stage0 = make_synthetic_stage0(bootconfig_support=False)
+        new_stage0 = make_synthetic_stage0(bootconfig_support=True)
+        self.assertFalse(stage0_supports_bootconfig(legacy_stage0))
+        self.assertTrue(stage0_supports_bootconfig(new_stage0))
+
+        # Recovery header helper: zero kernel_size -> no kernel; kernel_size > 0 -> custom kernel recovery
+        hdr_stock = bytearray(4096)
+        struct.pack_into("<8sIIII16sI", hdr_stock, 0, b"ANDROID!", 0, 0, 0, 1584, b"\x00" * 16, 4)
+        self.assertTrue(recovery_header_has_no_kernel(bytes(hdr_stock)))
+        hdr_custom = bytearray(4096)
+        struct.pack_into("<8sIIII16sI", hdr_custom, 0, b"ANDROID!", 65536, 0, 0, 1584, b"\x00" * 16, 4)
+        self.assertFalse(recovery_header_has_no_kernel(bytes(hdr_custom)))
+
+        shim = make_synthetic_bootshim()
+        esp_shim = shim[:4096]
+        esp_fd = shim[4096:]
+        android_v4, raw_kern = make_synthetic_android_v4_boot()
+        testkey = REPO_ROOT / "keys/aosp_testkey_rsa4096.pem"
+        self.assertTrue(testkey.is_file())
+
+        def pack_boot_tar_zst(dst: Path, st0: bytes) -> Path:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tf:
+                for name, blob in (
+                    ("stage0.bin", st0),
+                    ("boot-inputs/esp-shim.bin", esp_shim),
+                    ("erhai-esp.fd", esp_fd),
+                    ("UniXNU.efi", b"MZ" + b"\x00" * 64),
+                ):
+                    ti = tarfile.TarInfo(name=name)
+                    ti.size = len(blob)
+                    tf.addfile(ti, io.BytesIO(blob))
+            try:
+                from compression import zstd
+                dst.write_bytes(zstd.compress(buf.getvalue()))
+            except ImportError:
+                raw_tar = dst.with_suffix(".tar")
+                raw_tar.write_bytes(buf.getvalue())
+                subprocess.run(["zstd", "-q", "-f", str(raw_tar), "-o", str(dst)], check=True)
+                raw_tar.unlink(missing_ok=True)
+            return dst
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ab = root / "stock_boot.img"
+            ab.write_bytes(android_v4)
+            gpt4 = root / "gpt_main4.bin"
+            make_gpt4(gpt4, "a")
+
+            legacy_arc = pack_boot_tar_zst(root / "legacy-boot.tar.zst", legacy_stage0)
+            new_arc = pack_boot_tar_zst(root / "new-boot.tar.zst", new_stage0)
+
+            # 1. ensure_prebuilt_boot_archive strictly rejects legacy stage0.bin when require_bootconfig_stage0=True
+            st = WizardState(work_dir=str(root / "work"))
+            with self.assertRaisesRegex(RuntimeError, "旧版"):
+                ensure_prebuilt_boot_archive(st, boot_archive=legacy_arc, require_bootconfig_stage0=True)
+            self.assertEqual(
+                ensure_prebuilt_boot_archive(st, boot_archive=new_arc, require_bootconfig_stage0=True),
+                new_arc.resolve(),
+            )
+
+            # 2. Build a legacy dual-boot image (signed with AOSP testkey, rb=1738713600, no bootconfig flag, no ufsffu charger)
+            import importlib.util
+            from multiboot.boot_hook_elden import _seal_avb_none
+
+            ref_rb = root / "ref_rb1738713600.img"
+            ref_rb.write_bytes(
+                _seal_avb_none(android_v4, capacity=100_663_296, props={}, rollback_index=1738713600)
+            )
+            stock_signed = root / "stock_signed_rb.img"
+            sign_mod = importlib.util.spec_from_file_location("sign_boot_test156", SCRIPTS_DIR / "elden-sign-boot.py")
+            mod = importlib.util.module_from_spec(sign_mod)
+            sign_mod.loader.exec_module(mod)
+            mod.sign_boot(
+                raw_path=ab,
+                out_path=stock_signed,
+                key_path=testkey,
+                ref_path=ref_rb,
+                match_reference_rollback=True,
+                allow_unlocked=True,
+            )
+
+            legacy_hooked = root / "legacy_hooked_locked.img"
+            build_multiboot_boot_a(
+                stage0_bytes=legacy_stage0,
+                bootshim_uefi_bytes=shim,
+                out_path=legacy_hooked,
+                android_boot_path=stock_signed,
+                board_toml=BOARD_TOML,
+                avb_key_path=testkey,
+                reference_boot_path=stock_signed,
+                match_reference_rollback=True,
+                charger_bootargs=["androidboot.mode=charger"],
+                bootconfig_require_force_normal_boot=False,
+            )
+            st_legacy = inspect_stage0_recovery_status(legacy_hooked.read_bytes(), recovery_has_no_kernel=True)
+            self.assertTrue(st_legacy["legacy_recovery_stage0"])
+            self.assertFalse(st_legacy["has_bootconfig_flag"])
+
+            info_locked = elden_restore.inspect_boot_for_stage0_upgrade(legacy_hooked, recovery_has_no_kernel=True)
+            self.assertEqual(info_locked["sealing_mode"], "avb_rsa4096_locked_bl")
+            self.assertEqual(info_locked["rollback_index"], 1738713600)
+            self.assertTrue(info_locked["legacy_recovery_stage0"])
+            self.assertFalse(info_locked["already_up_to_date"])
+
+            # Legacy template archive must be refused by stage_upgrade_stage0 too
+            with self.assertRaisesRegex(ValueError, "旧版"):
+                elden_restore.stage_upgrade_stage0(
+                    root / "stage_bad",
+                    slot="a",
+                    boot_backup=legacy_hooked,
+                    gpt4=gpt4,
+                    prebuilt_boot_archive=legacy_arc,
+                    recovery_has_no_kernel=True,
+                    sealing_mode="avb_rsa4096_locked_bl",
+                    avb_key_path=testkey,
+                    expected_rollback_index=1738713600,
+                )
+
+            # Locked BL happy path: unhook -> repack matched new stage0+UEFI -> preserve rb=1738713600 & orig Android kernel
+            stage_locked = root / "stage_locked"
+            stage_locked.mkdir()
+            xml_locked, meta_locked = elden_restore.stage_upgrade_stage0(
+                stage_locked,
+                slot="a",
+                boot_backup=legacy_hooked,
+                gpt4=gpt4,
+                prebuilt_boot_archive=new_arc,
+                recovery_has_no_kernel=True,
+                sealing_mode="avb_rsa4096_locked_bl",
+                avb_key_path=testkey,
+                expected_rollback_index=1738713600,
+            )
+            self.assertEqual(meta_locked["rollback_index"], 1738713600)
+            self.assertEqual(meta_locked["stage0_flags"], STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT)
+            progs = list(ET.parse(xml_locked).getroot())
+            self.assertEqual(len(progs), 1)
+            self.assertEqual(progs[0].get("label"), "boot_a")
+            self.assertEqual(progs[0].get("physical_partition_number"), "4")
+
+            upgraded_bytes = (stage_locked / "boot_a.img").read_bytes()
+            upgraded_insp = inspect_stage0_recovery_status(upgraded_bytes, recovery_has_no_kernel=True)
+            self.assertFalse(upgraded_insp["legacy_recovery_stage0"])
+            self.assertTrue(upgraded_insp["has_bootconfig_flag"])
+            self.assertTrue(upgraded_insp["has_ufsffu_charger_arg"])
+            # Original Android kernel inside upgraded boot_a is 100% byte-identical to raw_kern!
+            ksz = struct.unpack_from("<I", upgraded_bytes, 8)[0]
+            unhooked = try_unhook_kernel(upgraded_bytes[4096 : 4096 + ksz])
+            self.assertIsNotNone(unhooked)
+            self.assertEqual(unhooked["orig_kernel"], raw_kern)
+
+            # 3. Unlocked BL (AVB NONE) + custom-kernel Recovery (recovery_has_no_kernel=False)
+            legacy_unlocked = root / "legacy_hooked_unlocked.img"
+            build_multiboot_boot_a(
+                stage0_bytes=legacy_stage0,
+                bootshim_uefi_bytes=shim,
+                out_path=legacy_unlocked,
+                android_boot_path=ab,
+                board_toml=BOARD_TOML,
+                unsigned_avb=True,
+                charger_bootargs=["androidboot.mode=charger"],
+                bootconfig_require_force_normal_boot=False,
+            )
+            info_unlocked = elden_restore.inspect_boot_for_stage0_upgrade(legacy_unlocked, recovery_has_no_kernel=False)
+            self.assertEqual(info_unlocked["sealing_mode"], "avb_none_unlocked_bl")
+            self.assertTrue(info_unlocked["legacy_recovery_stage0"])  # missing ufsffu charger arg
+
+            stage_unlocked = root / "stage_unlocked"
+            stage_unlocked.mkdir()
+            _, meta_unlocked = elden_restore.stage_upgrade_stage0(
+                stage_unlocked,
+                slot="a",
+                boot_backup=legacy_unlocked,
+                gpt4=gpt4,
+                prebuilt_boot_archive=new_arc,
+                recovery_has_no_kernel=False,
+                sealing_mode="avb_none_unlocked_bl",
+                avb_key_path=None,
+                expected_rollback_index=0,
+            )
+            self.assertEqual(meta_unlocked["stage0_flags"], 0)
+            self.assertEqual(meta_unlocked["sealing_mode"], "avb_none_unlocked_bl")
+
+            # 4. Non-dualboot images (stock Android / single-OS macOS) must be refused cleanly
+            with self.assertRaisesRegex(ValueError, "非双系统|纯原厂安卓"):
+                elden_restore.inspect_boot_for_stage0_upgrade(stock_signed, recovery_has_no_kernel=True)
+            single_macos = root / "single_macos.img"
+            build_multiboot_boot_a(
+                stage0_bytes=legacy_stage0,
+                bootshim_uefi_bytes=shim,
+                out_path=single_macos,
+                android_boot_path=None,
+                board_toml=BOARD_TOML,
+                unsigned_avb=True,
+            )
+            with self.assertRaisesRegex(ValueError, "单系统 macOS"):
+                elden_restore.inspect_boot_for_stage0_upgrade(single_macos, recovery_has_no_kernel=True)
+
+            # 5. Online ensure_prebuilt_boot_archive fetches strictly `latest` (ONLY 2 files, never pre-release)
+            fetched_urls: list[str] = []
+            sums_text = (
+                f"{hashlib.sha256(new_arc.read_bytes()).hexdigest()}  elden-prebuilt-boot.tar.zst\n"
+                f"{'0' * 64}  prebuilt-manifest.json\n"
+                f"{'1' * 64}  elden-prebuilt-kernel.tar.zst\n"
+                f"{'2' * 64}  elden-prebuilt-userland.tar.zst\n"
+            )
+
+            def fake_download(url, dst, **_kwargs):
+                fetched_urls.append(url)
+                if url.endswith("PREBUILT-SHA256SUMS"):
+                    Path(dst).write_text(sums_text, encoding="utf-8")
+                elif url.endswith("elden-prebuilt-boot.tar.zst"):
+                    Path(dst).write_bytes(new_arc.read_bytes())
+                else:
+                    raise AssertionError(f"Unexpected download: {url}")
+                return Path(dst)
+
+            st_online = WizardState(work_dir=str(root / "work-online"), mirror_mode="ghproxy_org")
+            got = ensure_prebuilt_boot_archive(
+                st_online,
+                require_bootconfig_stage0=True,
+                download=fake_download,
+            )
+            self.assertTrue(got.is_file())
+            self.assertEqual(len(fetched_urls), 2)
+            self.assertTrue(all("/releases/latest/download/" in u for u in fetched_urls))
+            self.assertTrue(any(u.endswith("elden-prebuilt-boot.tar.zst") for u in fetched_urls))
+
     def test_privacy_and_spdx_compliance_on_multiboot_files(self):
         import re
         import check_docs_and_pitfalls as cdp

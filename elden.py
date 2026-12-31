@@ -865,6 +865,42 @@ def flow_repair_shared_data(state: WizardState, *, dry_run: bool = False) -> int
     return 0
 
 
+def flow_upgrade_stage0(
+    state: WizardState,
+    *,
+    dry_run: bool = False,
+    prebuilt_boot: Path | None = None,
+    release_tag: str | None = None,
+    force: bool = False,
+) -> int:
+    print_banner("一键无损升级双系统引导（修复进不去安卓 Recovery）")
+    print("  说明：自动从平板当前活动槽 boot 中备份并无损剥离原安卓内核，整套换入最新版双系统引导，")
+    print("        仅刷写单个 96 MiB 活动槽 boot 分区并逐字节回读校验，绝不触碰分区表与双系统数据。")
+    firehose = ask_firehose("指定 Firehose 引导文件", state, dry_run=dry_run)
+    cmd_base = [
+        sys.executable,
+        str(SCRIPTS_DIR / "elden_restore.py"),
+        "--upgrade-stage0",
+        "--workdir", str(state.work_dir),
+        "--firehose", str(firehose),
+    ]
+    if prebuilt_boot is not None:
+        cmd_base.extend(["--prebuilt-boot", str(prebuilt_boot.expanduser().resolve())])
+    if release_tag:
+        cmd_base.extend(["--release-tag", release_tag])
+    if force:
+        cmd_base.append("--force")
+    if dry_run:
+        run_cmd([*cmd_base, "--dry-run"], dry_run=True)
+        return 0
+    if input("\n请让平板进入 9008 后输入 YES 开始无损升级双系统引导（完成后自动重启）: ").strip() != "YES":
+        print(c_yellow("已取消操作，未对平板进行任何写入。"))
+        return 0
+    run_cmd(cmd_base, dry_run=False)
+    print(c_green("PASS 双系统引导已完成无损升级并通过 96 MiB SHA-256 回读校验，平板正在自动重启！"))
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # Flow 5: Read-Only Doctor & Troubleshooting Toolbox
 # ---------------------------------------------------------------------------
@@ -1011,12 +1047,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "action",
         nargs="?",
-        choices=("menu", "install", "tablet-installer", "update", "toolkit", "restore", "reset-boot-guard", "repair-shared-data", "doctor", "mirror", "monitor", "mcp"),
+        choices=("menu", "install", "tablet-installer", "update", "toolkit", "restore", "reset-boot-guard", "repair-shared-data", "upgrade-stage0", "doctor", "mirror", "monitor", "mcp"),
         default="menu",
         help="默认 menu 打开交互菜单，monitor 输出只读 JSON，mcp 启动只读 stdio 服务",
     )
     ap.add_argument("--work-dir", type=Path, default=Path(os.environ.get("ELDEN_WIZARD_WORK", str(DEFAULT_WORK_ROOT))), help="向导工作与缓存目录")
     ap.add_argument("--dry-run", action="store_true", help="仅预演命令，不下载、不写盘、不刷机")
+    ap.add_argument("--prebuilt-boot", type=Path, default=None, help="配合 upgrade-stage0 指定本地 elden-prebuilt-boot.tar.zst 或目录")
+    ap.add_argument("--release-tag", default=None, help="配合 upgrade-stage0 显式指定发行版本 Tag（默认严格只用最新正式版）")
+    ap.add_argument("--force", action="store_true", help="配合 upgrade-stage0 强制重刷双系统引导")
     ap.add_argument("--check-env", action="store_true", help="输出本机环境体检 JSON 并退出")
     ap.add_argument("--probe-mirrors", action="store_true", help="并发测速所有 GitHub 镜像源并输出 JSON")
     ap.add_argument("--mirror", choices=tuple(MIRROR_PRESETS), default=None, help="直接切换并保存镜像源模式")
@@ -1066,6 +1105,14 @@ def main(argv: list[str] | None = None) -> int:
         return flow_reset_boot_guard(state, dry_run=args.dry_run)
     if args.action == "repair-shared-data":
         return flow_repair_shared_data(state, dry_run=args.dry_run)
+    if args.action == "upgrade-stage0":
+        return flow_upgrade_stage0(
+            state,
+            dry_run=args.dry_run,
+            prebuilt_boot=args.prebuilt_boot,
+            release_tag=args.release_tag,
+            force=args.force,
+        )
     if args.action == "doctor":
         return flow_doctor(state, env_info, dry_run=args.dry_run)
     if args.action == "mirror":
@@ -1087,6 +1134,7 @@ def main(argv: list[str] | None = None) -> int:
                 ("restore", "1 分钟无损恢复原厂单系统安卓"),
                 ("reset-boot-guard", "一键重置 macOS 启动保护（修复开机菜单 'macOS' returned: Not Found）"),
                 ("repair-shared-data", "修复旧版 0700 共享盘（解决切安卓 CrashDump，无损保留双系统）"),
+                ("upgrade-stage0", "无损升级双系统引导（修复进不去安卓 Recovery，不丢数据）"),
                 ("doctor", "只读体检与排错工具箱（备份/固件体检、拉黑匣子日志）"),
                 ("mirror", "网络与镜像源设置（国内 GitHub 加速 / 本地代理 / 一键测速 / 离线模式）"),
                 ("quit", "退出向导"),
@@ -1111,6 +1159,14 @@ def main(argv: list[str] | None = None) -> int:
                 flow_reset_boot_guard(state, dry_run=args.dry_run)
             elif choice == "repair-shared-data":
                 flow_repair_shared_data(state, dry_run=args.dry_run)
+            elif choice == "upgrade-stage0":
+                flow_upgrade_stage0(
+                    state,
+                    dry_run=args.dry_run,
+                    prebuilt_boot=args.prebuilt_boot,
+                    release_tag=args.release_tag,
+                    force=args.force,
+                )
             elif choice == "doctor":
                 flow_doctor(state, env_info, dry_run=args.dry_run)
             elif choice == "mirror":

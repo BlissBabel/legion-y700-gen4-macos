@@ -313,9 +313,12 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
   3. 原厂 ABL 在 GKI v4（`HeaderVersion == 4`）下会把所有 `androidboot.*` 移入 initrd 尾部 `bootconfig`（`#BOOTCONFIG\n`），**不存在 `androidboot.mode=recovery`**，而是仅在正常启动时往 `bootconfig` 写入 `androidboot.force_normal_boot=0`、Recovery 启动时省略该项。**旧版 `stage0.bin`** 只检查 `/chosen/bootargs` 里的 `androidboot.mode=recovery`，因此会把自动 Recovery 和 Fastboot 选 `Recovery mode` 都误判为正常启动并**弹回 UniXNU 双系统菜单**（同时插线时 VBUS 也会导致手按组合键失败）。
 - **处理方式（按当前 `boot_a` 是否含新版 `stage0.bin` 区分，零保护区写入、保留 macOS）**：
   1. **已更新至含 Pitfall #156 修复的新版 `stage0.bin`**：安卓写 `misc` 自动重启，或开机进 macOS 执行 `sudo /usr/local/bin/boot-switch next fastboot && sudo reboot` 后在 Fastboot 按音量键选 **`Recovery mode`** 电源键确认，均可直接穿透 Stage 0 进入联想原厂 Recovery，执行 **`Wipe data/factory reset`** 后重启即可正常进入安卓（动手前请确保安卓个人数据已备份）。
-  2. **若当前仍为旧版 `stage0.bin`（出现「点 `Recovery mode` 或安卓请求 Recovery 后弹回 UniXNU 双系统菜单」）**：
-     - **先试零刷机绕过**：若确认安卓已向 `misc` 写入 `boot-recovery` / `--wipe_data`，可在被弹回的 **UniXNU 双系统菜单里点选一次 Android**（写入 PMK8550 SDAM2 一次性直通标记并冷重启，使 Stage 0 直接放行给 `boot_a` 内核；若 `misc` 仍有效将直接进入原厂 Recovery）；
-     - **100% 确定生效路径（完全保留 macOS 分区）**：先备份当前双系统 `boot`，再通过 9008 **仅将同版本原厂未 hook 的 `boot` 刷回活动槽**（**绝不要**还原 LUN0 分区表，`sda17..sda19` 的 macOS 原封不动）→ 重启即可直接进原厂 Recovery（或 Fastboot 选 `Recovery mode`）执行 `Wipe data/factory reset` 并确认安卓进入桌面 → 最后把双系统 `boot` 刷回活动槽即可。
+  2. **若当前仍为旧版 `stage0.bin`（出现「点 `Recovery mode` 或安卓请求 Recovery 后弹回 UniXNU 双系统菜单」，例如老版本双系统用户仅做过 macOS 机内 OTA 而未更新活动槽 `boot`）**：
+     - **推荐 · 10 秒一键无损升级双系统引导（不丢数据、免找原厂 `boot.img` 备份）**：
+       - **电脑端一键向导**：打开 `Elden一键向导`，在首页底部点 **「修复进不去安卓 Recovery（无损升级双系统引导）」**（或体检备份识别出旧版双系统引导时点黄框内一键跳转），连上 9008 后自动备份当前活动槽引导、无损剥离保留原安卓内核并整套换入最新正式版双系统引导，仅写单个 96 MiB 活动槽 `boot`、逐字节回读校验并自动重启（绝不触碰 LUN0 分区表与双系统数据）；
+       - **命令行等价入口**：`python3 elden.py upgrade-stage0`（或 `python3 scripts/elden_restore.py --upgrade-stage0 --firehose <prog_firehose_ddr.elf>`；默认严格只用最新正式版，如需显式指定版本或本地引导包可加 `--release-tag <版本号>` / `--prebuilt-boot <elden-prebuilt-boot.tar.zst>`）。
+     - **零刷机绕过（临时试探）**：若确认安卓已向 `misc` 写入 `boot-recovery` / `--wipe_data`，可在被弹回的 **UniXNU 双系统菜单里点选一次 Android**（写入 PMK8550 SDAM2 一次性直通标记并冷重启，使 Stage 0 直接放行给 `boot_a` 内核；若 `misc` 仍有效将直接进入原厂 Recovery）；
+     - **手工 9008 兜底路径（完全保留 macOS 分区）**：先备份当前双系统 `boot`，再通过 9008 **仅将同版本原厂未 hook 的 `boot` 刷回活动槽**（**绝不要**还原 LUN0 分区表，`sda17..sda19` 的 macOS 原封不动）→ 重启即可直接进原厂 Recovery（或 Fastboot 选 `Recovery mode`）执行 `Wipe data/factory reset` 并确认安卓进入桌面 → 最后把双系统 `boot` 刷回活动槽即可。
 - **原厂 Recovery 清除范围提醒（Issue #87）**：不同 ZUXOS/Android 版本的原厂 Recovery 执行恢复出厂设置时，除格式化 `/data`（`sda16`）外，**还可能同时格式化 `/metadata`（实测 Android 17 `ZUXOS 2.5.10.038` 上对应 `sda13`）并重置 `memtag`**。请明确区分「本项目刷写脚本红线禁写 `sda1..sda15`」与「原厂 Recovery 自身执行的清数据操作」；该操作不会修改 LUN0 分区表，也不会触碰 `sda17..sda19` 上的 macOS 分区。
 
 ### 7.7 开机停在菜单报 `macOS failed twice in a row; automatic boot paused` 或点 macOS 提示 `'macOS' returned: Not Found`（Boot Guard 触发，Pitfall #151） {#boot-guard-not-found}

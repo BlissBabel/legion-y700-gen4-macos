@@ -1352,6 +1352,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               <button type="button" class="btn" data-mode="clean_slot">清理系统分区与 A / B 引导</button>
               <button type="button" class="btn" data-mode="clean_gpt">清理脏分区表（恢复原厂 16 分区布局）</button>
               <button type="button" class="btn" data-mode="repair_shared_data">修复旧版共享盘（解决切安卓 CrashDump）</button>
+              <button type="button" class="btn" data-mode="upgrade_stage0">修复进不去安卓 Recovery（无损升级双系统引导）</button>
             </div>
 
             <div id="win-note" class="callout hidden" style="margin-top: 12px; font-size: 12px; color: var(--text-2);">
@@ -1391,6 +1392,15 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               <span style="font-size:12px; color:var(--text-2); line-height:1.6;">
                 旧版多系统划出的跨系统共享盘（<code>shared_data</code>）误用了 <code>0700</code> 分区类型，会与 <code>modem_a</code> 冲突导致切回安卓触发 <code>remoteproc-spss</code> CrashDump。<br>
                 本工具<strong>仅修改这 1 个分区的 16 字节类型 GUID</strong>，只写 44 KiB GPT 主尾表，<code>sda1..sda15</code> 保护区、引导与双系统数据逐字节不动，修完逐字节回读校验并自动重启。
+              </span>
+            </div>
+
+            <!-- Plain-language guide (ONLY shown in upgrade_stage0!) -->
+            <div id="stage0-upgrade-guide" class="callout ok hidden" style="margin-bottom: 12px;">
+              <strong>10 秒无损升级双系统引导，彻底解决进不去安卓 Recovery！</strong><br>
+              <span style="font-size:12px; color:var(--text-2); line-height:1.6;">
+                旧版双系统开机分流引导会把 Fastboot 选择 <code>Recovery mode</code> 误判为普通开机并弹回双系统菜单，且平板机内 macOS 在线更新不会替换这一层。<br>
+                本工具会<strong>直接从平板当前活动槽备份并无损剥离原安卓内核</strong>（无需用户自备原厂引导），整套换入最新正式版双系统引导并按原签名模式重签回写，<strong>只改单个引导分区、完全不碰分区表与双系统数据</strong>，完成后逐字节回读并自动重启。
               </span>
             </div>
 
@@ -1743,6 +1753,12 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
                 已仅修正 <code>shared_data</code> 的 16 字节分区类型并完成 44 KiB GPT 主尾表回读校验，原厂保护区与 macOS / Android 全部数据完好保留。现在可在开机菜单正常切回安卓，不再触发 <code>remoteproc-spss</code> CrashDump。
               </span>
             </div>
+            <div id="stage0-upgrade-next-guide" class="callout ok hidden">
+              <strong>✓ 双系统引导已无损升级！平板正在自动重启</strong><br>
+              <span style="font-size:12px; color:var(--text-2); line-height:1.65;">
+                已保留你原有的安卓内核并换入最新正式版双系统引导，完成 96 MiB 逐字节回读校验（分区表及 macOS / 安卓数据全部完好）。现在开机在双系统菜单进入 Fastboot 后选 <strong>Recovery mode</strong>，即可直接进入安卓原厂 Recovery。
+              </span>
+            </div>
             <div id="pc-recovery-next-guide" class="callout warn hidden">
               <strong>首次切回安卓必看 · 免盲按组合键进原厂 Recovery 两步法</strong><br>
               <span style="font-size:12px; color:var(--text-2); line-height:1.65;">
@@ -1940,6 +1956,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         {{ id: 'prep', title: '连线并检测', sub: '只读核验 0700 冲突' }},
         {{ id: 'run', title: '无损修复与重启', sub: '仅写 44 KiB GPT 并回读' }},
       ],
+      upgrade_stage0: [
+        {{ id: 'home', title: '选择操作', sub: '修复进不去安卓 Recovery' }},
+        {{ id: 'prep', title: '连线并检测备份', sub: '只读备份当前双系统引导' }},
+        {{ id: 'run', title: '无损升级与重启', sub: '仅写 96 MiB 引导并回读' }},
+      ],
       restore_android: [
         {{ id: 'home', title: '选择操作', sub: '点卡片直接开始' }},
         {{ id: 'prep', title: '原厂备份', sub: '引导与分区表' }},
@@ -2085,6 +2106,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         if (app.mode === 'clean_gpt') $('btn-next').textContent = '只读备份并查看清理范围 →';
         if (app.mode === 'reset_boot_guard') $('btn-next').textContent = '一键自动检测并修复 →';
         if (app.mode === 'repair_shared_data') $('btn-next').textContent = '只读检测旧版共享盘 →';
+        if (app.mode === 'upgrade_stage0') $('btn-next').textContent = '只读检测并备份当前引导 →';
         refreshPrepVisibility();
         updateCoachBanners();
       }}
@@ -2103,6 +2125,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       const isDirect9008 = isDirect9008Tool();
       $('boot-guard-guide').classList.toggle('hidden', app.mode !== 'reset_boot_guard');
       $('shared-data-guide').classList.toggle('hidden', app.mode !== 'repair_shared_data');
+      $('stage0-upgrade-guide').classList.toggle('hidden', app.mode !== 'upgrade_stage0');
       $('sec-firehose').classList.toggle('hidden', isUpd);
       $('sec-backups').classList.toggle('hidden', isUpd || isDirect9008);
       $('backup-row').classList.toggle('hidden', isDirect9008);
@@ -2122,6 +2145,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         clean_gpt: ['清理脏分区表', '先读取本机主表和尾表，检查原厂保护区。下一步确认清空数据后才会写入。'],
         reset_boot_guard: ['进不去 macOS / 提示 Not Found？一键修复', '无需备份文件、不碰系统与个人数据，连上 9008 点一下就会自动检测、无损解除锁定并重启。'],
         repair_shared_data: ['修复旧版 0700 共享盘（解决切安卓 CrashDump）', '只读备份本机主尾表并仅修正 shared_data 的 16 字节类型 GUID，保留双系统与全部数据。'],
+        upgrade_stage0: ['修复进不去安卓 Recovery（无损升级双系统引导）', '自动备份并保留原安卓内核，整套换入最新正式版双系统引导，仅写单个引导分区且不丢数据。'],
       }};
       $('prep-title').textContent = heads[app.mode][0];
       $('prep-desc').textContent = heads[app.mode][1];
@@ -2271,13 +2295,17 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             ? '第 2 步：平板彻底关机后只按住「音量加」插长边口连电脑（亮绿灯后自动解锁）'
             : (app.mode === 'repair_shared_data'
                 ? '第 2 步：平板彻底关机后只按住「音量加」插长边口连电脑（亮绿灯后自动解锁检测）'
-                : '等待平板进入 9008 模式…');
+                : (app.mode === 'upgrade_stage0'
+                    ? '第 2 步：平板彻底关机后只按住「音量加」插长边口连电脑（亮绿灯后自动检测并备份当前引导）'
+                    : '等待平板进入 9008 模式…'));
           txt.textContent = canBackup
             ? (app.mode === 'reset_boot_guard'
                 ? '✓ 平板已连上！点右下角「一键自动检测并修复」，约 5 秒全自动完成且不丢数据。'
                 : (app.mode === 'repair_shared_data'
                     ? '✓ 平板已连上！点右下角「只读检测旧版共享盘」，核对无误后仅写 44 KiB GPT 无损修复。'
-                    : '已连接。点击下方按钮读取本机分区表。'))
+                    : (app.mode === 'upgrade_stage0'
+                        ? '✓ 平板已连上！点右下角「只读检测并备份当前引导」，核对无误后 10 秒无损升级双系统引导。'
+                        : '已连接。点击下方按钮读取本机分区表。')))
             : nextBlockReason;
           dot.textContent = canBackup ? '✓' : '2';
         }} else if (unlockedFastbootOnly) {{
@@ -2417,6 +2445,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         clean_gpt: '清理脏分区表',
         reset_boot_guard: '一键重置启动保护并重启',
         repair_shared_data: '一键无损修复旧版共享盘并重启',
+        upgrade_stage0: '一键无损升级双系统引导并重启',
       }};
 
       radar.classList.toggle('hidden', !need9008);
@@ -2554,7 +2583,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     }}
 
     function isDirect9008Tool() {{
-      return isCleanup() || app.mode === 'reset_boot_guard' || app.mode === 'repair_shared_data';
+      return isCleanup() || app.mode === 'reset_boot_guard' || app.mode === 'repair_shared_data' || app.mode === 'upgrade_stage0';
     }}
 
     function collectConfig() {{
@@ -2562,7 +2591,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         return {{ mode: app.mode, firehose_path: $('inp-firehose').value.trim(),
           preview_id: app.cleanPreview?.job_id, target_slot: app.targetSlot, partition_numbers: app.partitionNumbers }};
       }}
-      if (app.mode === 'clean_gpt' || app.mode === 'reset_boot_guard' || app.mode === 'repair_shared_data') {{
+      if (app.mode === 'clean_gpt' || app.mode === 'reset_boot_guard' || app.mode === 'repair_shared_data' || app.mode === 'upgrade_stage0') {{
         return {{ mode: app.mode, firehose_path: $('inp-firehose').value.trim(), preview_id: app.cleanPreview?.job_id }};
       }}
       return {{
@@ -2669,6 +2698,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           app.jobDone ? '旧版共享盘修复完成 · 平板正在自动重启' : '确认无损修复旧版 0700 共享盘',
           app.cleanPreview?.summary || '请先返回上一步连接 9008 完成只读检测。',
         ],
+        upgrade_stage0: [
+          app.jobDone ? '双系统引导升级完成 · 平板正在自动重启' : '确认无损升级双系统引导（修复安卓 Recovery）',
+          app.cleanPreview?.summary || '请先返回上一步连接 9008 完成只读检测与备份。',
+        ],
       }};
       $('run-title').textContent = titles[cfg.mode][0];
       $('run-desc').textContent = titles[cfg.mode][1];
@@ -2680,6 +2713,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       nextPreview.classList.toggle('hidden', cfg.mode !== 'tablet_installer');
       $('boot-guard-next-guide').classList.toggle('hidden', !(cfg.mode === 'reset_boot_guard' && app.jobDone));
       $('shared-data-next-guide').classList.toggle('hidden', !(cfg.mode === 'repair_shared_data' && app.jobDone));
+      $('stage0-upgrade-next-guide').classList.toggle('hidden', !(cfg.mode === 'upgrade_stage0' && app.jobDone));
       $('pc-recovery-next-guide').classList.toggle('hidden', !(cfg.mode === 'pc_install' && cfg.preset !== 'macos-only' && app.jobDone));
       if (cfg.mode === 'tablet_installer') {{
         nextPreview.className = 'callout ' + (unlockedFastbootOnly ? 'warn' : 'ok');
@@ -2706,6 +2740,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         ['写入范围', '仅写入 LUN0 BackupGPT (20 KiB) + PrimaryGPT (24 KiB)，仅修改 shared_data 16 字节类型 GUID，完成后自动重启'],
         ['数据影响', '完全无损：sda1..sda15 原厂保护区、boot 引导与双系统全部数据逐字节不动'],
         ['原表诊断备份', app.cleanPreview?.out_dir || '（尚未读取）'],
+      ] : cfg.mode === 'upgrade_stage0' ? [
+        ['写入范围', '仅写入 LUN4 活动槽 boot（96 MiB），保留原安卓内核并整套换入最新正式版双系统引导，完成后逐字节回读并自动重启'],
+        ['数据影响', '完全无损：不触碰 LUN0 分区表、sda1..sda15 原厂保护区、安卓数据与 macOS 系统盘'],
+        ['原引导完整备份', app.cleanPreview?.out_dir || '（尚未读取）'],
       ] : [
         ['绿锁签名密钥', cfg.unlocked_bl ? (cfg.firehose_path ? '已解锁 Bootloader（9008 6 秒直刷）' : '已解锁 Bootloader（制备镜像，手动 Fastboot）') : '内置公开 AOSP 密钥（免下载）'],
       ];
@@ -2815,6 +2853,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       goStepIndex(1);
     }}
 
+    function jumpToUpgradeStage0() {{
+      app.mode = 'upgrade_stage0';
+      goStepIndex(1);
+    }}
+
     let inspectionId = 0;
     async function inspectSelectedFiles() {{
       const requestId = ++inspectionId;
@@ -2842,6 +2885,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         let hasWarn = false;
         let hasHighRisk = false;
         let hasLegacyShared = false;
+        let hasLegacyStage0 = false;
         if (res.gpt) {{
           if (res.gpt.ok) {{
             app.skuGb = res.gpt.sku_gb;
@@ -2886,6 +2930,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             const ct = res.boot.content;
             if (ct) {{
               lines.push(`引导内核体检：${{ct.label}}`);
+              if (ct.stage0_legacy_recovery) {{
+                hasWarn = true;
+                hasLegacyStage0 = true;
+                lines.push(`双系统引导提示：${{ct.advice}}`);
+              }}
               if (ct.likely_rooted) {{
                 hasWarn = true;
                 lines.push(`Root / Ramdisk 提示：${{ct.advice}}`);
@@ -2961,8 +3010,15 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         const headerBar = hasHighRisk
           ? `<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; flex-wrap:wrap;"><strong>⚠️ 体检发现关键风险，请按提示处理</strong><button type="button" class="btn sm" id="btn-inspect-copy-ai">一键复制诊断信息问 AI</button></div>`
           : '';
-        const repairAction = hasLegacyShared
-          ? `<div style="margin-top:9px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;"><button type="button" class="btn primary sm" id="btn-inspect-repair-shared">一键无损修复旧版共享盘（5 秒修好安卓崩溃，保留双系统）</button></div>`
+        const repairBtns = [];
+        if (hasLegacyShared) {{
+          repairBtns.push('<button type="button" class="btn primary sm" id="btn-inspect-repair-shared">一键无损修复旧版共享盘（5 秒修好安卓崩溃，保留双系统）</button>');
+        }}
+        if (hasLegacyStage0) {{
+          repairBtns.push('<button type="button" class="btn primary sm" id="btn-inspect-upgrade-stage0">一键无损升级双系统引导（10 秒修好进不去安卓 Recovery）</button>');
+        }}
+        const repairAction = repairBtns.length
+          ? `<div style="margin-top:9px; display:flex; align-items:center; gap:8px; flex-wrap:wrap;">${{repairBtns.join('')}}</div>`
           : '';
         box.innerHTML = headerBar + lines.map((l) => `<div>• ${{escapeHtml(l)}}</div>`).join('') + repairAction;
         if ($('btn-inspect-copy-ai')) {{
@@ -2970,6 +3026,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         }}
         if ($('btn-inspect-repair-shared')) {{
           $('btn-inspect-repair-shared').addEventListener('click', jumpToRepairSharedData);
+        }}
+        if ($('btn-inspect-upgrade-stage0')) {{
+          $('btn-inspect-upgrade-stage0').addEventListener('click', jumpToUpgradeStage0);
         }}
       }} catch (err) {{
         if (requestId !== inspectionId) return;
@@ -2996,7 +3055,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               ? '正在只读读取分区表并定位启动保护分区…'
               : (action === 'preview_repair_shared_data'
                   ? '正在只读备份主尾表并检测旧版 0700 共享盘…'
-                  : '正在只读备份原厂分区表与引导…'));
+                  : (action === 'preview_upgrade_stage0'
+                      ? '正在只读备份活动槽引导并检测双系统引导版本…'
+                      : '正在只读备份原厂分区表与引导…')));
         $('backup-inline-prog').value = 8;
         $('backup-inline-pct').textContent = '8%';
         $('btn-backup-run').disabled = true;
@@ -3174,6 +3235,11 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
         $('clean-gpt-note').textContent = (app.cleanPreview?.summary || '') + '仅写入 44 KiB GPT 主尾表修正 16 字节类型 GUID，完成后自动重启平板。';
         $('confirm-scope').textContent = '我已确认仅修正旧版 shared_data 分区类型并自动重启';
         $('btn-dlg-ok').textContent = '确认无损修复共享盘';
+      }} else if (action === 'upgrade_stage0') {{
+        $('clean-gpt-note').classList.remove('hidden');
+        $('clean-gpt-note').textContent = (app.cleanPreview?.summary || '') + '仅写入单个 96 MiB 活动槽引导并完成逐字节回读校验，完成后自动重启平板。';
+        $('confirm-scope').textContent = '我已确认仅无损升级活动槽双系统引导并自动重启';
+        $('btn-dlg-ok').textContent = '确认无损升级双系统引导';
       }}
       document.querySelectorAll('.confirm-chk').forEach((c) => {{ c.checked = false; }});
       $('btn-dlg-ok').disabled = true;
@@ -3337,7 +3403,9 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           ? 'preview_clean_slot'
           : (app.mode === 'reset_boot_guard'
               ? 'preview_reset_boot_guard'
-              : (app.mode === 'repair_shared_data' ? 'preview_repair_shared_data' : 'preview_clean_gpt'));
+              : (app.mode === 'repair_shared_data'
+                  ? 'preview_repair_shared_data'
+                  : (app.mode === 'upgrade_stage0' ? 'preview_upgrade_stage0' : 'preview_clean_gpt')));
         startJob(prevAct, {{ dry_run: false }}, {{ inlineBackup: true }});
       }} else {{
         goStepIndex(app.stepIdx + 1);

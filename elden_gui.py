@@ -855,7 +855,8 @@ class WizardController:
         uses_loader = action in ("backup_9008", "tablet_installer", "pc_install", "restore_android",
                                  "preview_clean_gpt", "clean_gpt", "preview_clean_slot", "clean_slot",
                                  "preview_reset_boot_guard", "reset_boot_guard",
-                                 "preview_repair_shared_data", "repair_shared_data")
+                                 "preview_repair_shared_data", "repair_shared_data",
+                                 "preview_upgrade_stage0", "upgrade_stage0")
         if uses_loader and "firehose_path" in cfg:
             loader = str(cfg.get("firehose_path") or "").strip()
             if loader:
@@ -902,6 +903,8 @@ class WizardController:
                 self._exec_reset_boot_guard(job, cfg, dry_run=dry_run)
             elif job.action in ("preview_repair_shared_data", "repair_shared_data"):
                 self._exec_repair_shared_data(job, cfg, dry_run=dry_run)
+            elif job.action in ("preview_upgrade_stage0", "upgrade_stage0"):
+                self._exec_upgrade_stage0(job, cfg, dry_run=dry_run)
             elif job.action == "tablet_installer":
                 self._exec_tablet_installer(job, cfg, dry_run=dry_run)
             elif job.action == "pc_install":
@@ -1156,6 +1159,132 @@ class WizardController:
         job.summary = (
             "已完成旧版 0700 共享盘无损修复并通过 44 KiB SHA-256 回读校验，平板正在自动重启！"
             "原厂保护区与双系统数据均完好保留，现在可正常切回安卓不再触发 remoteproc-spss CrashDump。"
+        )
+
+    def _exec_upgrade_stage0(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:
+        import elden_restore
+
+        if dry_run:
+            job.summary = (
+                "预演流程：只读备份 LUN4 与当前活动槽双系统引导，剥离保留原安卓内核并换入最新正式版整套双系统引导，"
+                "仅写回单个 96 MiB 活动槽 boot、逐字节回读校验并自动重启。"
+            )
+            job.log(job.summary)
+            return
+        fh = self._require_path(cfg.get("firehose_path", ""), "Firehose 引导文件", dry_run=False)
+        qdl = _resolve_qdl_executable()
+        if job.action == "preview_upgrade_stage0":
+            folder = backup.new_backup_dir(self.work_dir)
+            job.out_dir = str(folder)
+            job.log(f"双系统引导升级备份：{folder}")
+            job.set_progress(25, "正在只读备份本机 LUN4、活动槽引导与 Recovery 头信息…")
+            snap = elden_restore.read_lun4_boot_and_recovery_head(folder, fh, qdl, job.run_subproc, slot=None)
+            job.set_progress(75, "正在体检双系统引导版本、签名模式与 Recovery 类型…")
+            info = elden_restore.inspect_boot_for_stage0_upgrade(
+                snap["boot_path"],
+                recovery_has_no_kernel=snap["recovery_has_no_kernel"],
+            )
+            preview_meta = {
+                "slot": snap["slot"],
+                "gpt4_digest": snap["gpt4_digest"],
+                "boot_sha256": snap["boot_sha256"],
+                "recovery_has_no_kernel": snap["recovery_has_no_kernel"],
+                "sealing_mode": info["sealing_mode"],
+                "rollback_index": info["rollback_index"],
+                "already_up_to_date": info["already_up_to_date"],
+            }
+            (folder / "stage0_preview.json").write_text(
+                json.dumps(preview_meta, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            job.gpt_digest = snap["gpt4_digest"]
+            seal_zh = "锁 BL 绿锁（AOSP testkey）" if info["sealing_mode"] == "avb_rsa4096_locked_bl" else "已解锁 BL（无签名封装）"
+            rec_zh = "原厂无内核 Recovery" if snap["recovery_has_no_kernel"] else "第三方自带内核 Recovery"
+            state_zh = (
+                "当前引导已是新版（包含安卓 Recovery 放行），仍可确认同步最新正式版引导组件"
+                if info["already_up_to_date"]
+                else "检测到旧版双系统引导（会拦截安卓 Recovery 并弹回菜单），可直接一键无损升级"
+            )
+            job.summary = (
+                f"已备份当前活动槽 {snap['slot'].upper()} 槽引导（{seal_zh}，{rec_zh}）。{state_zh}。"
+                "本次仅刷新单个 96 MiB 活动槽 boot 分区，不触碰分区表、安卓数据与 macOS 系统盘。"
+            )
+            return
+
+        preview = self.jobs.get(cfg.get("preview_id"))
+        if (
+            cfg.get("confirm_flash") is not True
+            or not preview
+            or preview.action != "preview_upgrade_stage0"
+            or preview.status != "done"
+            or not preview.gpt_digest
+        ):
+            raise ValueError("请先只读检测并备份当前活动槽双系统引导后再执行升级。")
+        folder = Path(preview.out_dir)
+        job.out_dir = str(folder)
+        meta_path = folder / "stage0_preview.json"
+        if not meta_path.is_file():
+            raise ValueError("缺少预检元数据，请返回重新读取。")
+        preview_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        gpt4_path = folder / "gpt_main4.bin"
+        gpt4_bak = folder / "gpt_backup4.bin"
+        p4 = gpt4_path.read_bytes()
+        b4 = gpt4_bak.read_bytes()
+        if hashlib.sha256(p4 + b4).hexdigest() != preview.gpt_digest:
+            raise ValueError("LUN4 分区表备份已变化，请返回重新读取。")
+        slot = str(preview_meta["slot"])
+        boot_backup = folder / f"boot_{slot}.img"
+        if elden_restore.sha256(boot_backup) != preview_meta["boot_sha256"]:
+            raise ValueError("活动槽引导备份已变化，请返回重新读取。")
+
+        job.log(f"双系统引导升级备份：{folder}")
+        job.set_progress(20, "正在拉取并校验最新正式版双系统引导组件（约 360 KiB）…")
+        rel_tag = str(cfg.get("release_tag") or "").strip() or None
+        pb_raw = str(cfg.get("prebuilt_boot") or "").strip()
+        pb_path = Path(pb_raw).expanduser().resolve() if pb_raw else None
+        arc_path = releases.ensure_prebuilt_boot_archive(
+            self.state,
+            tag=rel_tag,
+            local_dir=pb_path if (pb_path and pb_path.is_dir()) else None,
+            boot_archive=pb_path if (pb_path and pb_path.is_file()) else None,
+            require_bootconfig_stage0=True,
+            dry_run=False,
+        )
+        sealing_mode = str(preview_meta["sealing_mode"])
+        avb_key = (
+            keys.ensure_aosp_testkey(self.state, dry_run=False)
+            if sealing_mode == "avb_rsa4096_locked_bl"
+            else None
+        )
+        job.set_progress(45, f"正在无损剥离原安卓内核、换入新版引导并重签 boot_{slot}…")
+        with tempfile.TemporaryDirectory(dir=self.work_dir, prefix="upgrade-stage0-") as tmp:
+            xml, _ = elden_restore.stage_upgrade_stage0(
+                Path(tmp),
+                slot=slot,
+                boot_backup=boot_backup,
+                gpt4=gpt4_path,
+                prebuilt_boot_archive=arc_path,
+                recovery_has_no_kernel=bool(preview_meta["recovery_has_no_kernel"]),
+                sealing_mode=sealing_mode,
+                avb_key_path=avb_key,
+                expected_rollback_index=int(preview_meta["rollback_index"]),
+            )
+            job.set_progress(70, f"正在空跑校验、复核 LUN4 并刷写回读 96 MiB boot_{slot}…")
+            elden_restore.execute_plan(
+                xml,
+                config=DEFAULT_CONFIG,
+                qdl=qdl,
+                firehose=fh,
+                serial="",
+                flash=True,
+                run=job.run_subproc,
+                gpt4=gpt4_path,
+                lun4_source=(p4, b4),
+                keep_in_edl=False,
+            )
+        job.summary = (
+            f"已完成 {slot.upper()} 槽双系统引导无损升级并通过 96 MiB SHA-256 回读校验，平板正在自动重启！"
+            "原安卓内核与双系统数据完好保留，现在可正常从 Fastboot 进入安卓原厂 Recovery。"
         )
 
     def _exec_tablet_installer(self, job: JobRecord, cfg: dict[str, Any], *, dry_run: bool) -> None:

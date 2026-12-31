@@ -45,6 +45,13 @@ STAGE0_BOOTARG_CAP = 64
 STAGE0_STACK_BYTES = 8192
 # Metadata flag bit in stage0_meta.flags (byte 133; matches boot/stage0/handoff.h)
 STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT = 0x01
+# Known pre-Pitfall-#156 stage0.bin digests (v1.0.0..v1.0.6, ignore stage0_meta.flags byte 133)
+LEGACY_STAGE0_NO_BOOTCONFIG_SHA256 = frozenset({
+    "faf630d2054a4c1a25532a8361659c49adb42dc9bf9e19cc4d1a951efc3c14ef",
+})
+# ARM64 `ldrb Wt, [Xn, #0x85]` (unsigned immediate offset 133 = offsetof(stage0_meta, flags))
+_ARM64_LDRB_IMM_0x85_MASK = 0xFFFFFC00
+_ARM64_LDRB_IMM_0x85_OP = 0x39421400
 
 ERHAI_RAMOOPS_BASE_U64 = struct.pack("<Q", 0xAFFF00000)
 ERHAI_RAMOOPS_CONSOLE_U64 = struct.pack("<Q", 0xAFFFA0000)
@@ -278,6 +285,64 @@ def validate_stage0_template(stage0: bytes) -> int:
     if any(stage0[stack_off : stack_off + STAGE0_STACK_BYTES]):
         raise ValueError("stage0.bin stack region is non-zero")
     return pos
+
+
+def stage0_supports_bootconfig(stage0: bytes) -> bool:
+    """Verify a stage0.bin template includes Pitfall #156 GKI v4 bootconfig/flags support."""
+    pos = validate_stage0_template(stage0)
+    if hashlib.sha256(stage0).hexdigest() in LEGACY_STAGE0_NO_BOOTCONFIG_SHA256:
+        return False
+    code_regions = (
+        stage0[:pos],
+        stage0[pos + STAGE0_META_BYTES + STAGE0_STACK_BYTES :],
+    )
+    for region in code_regions:
+        usable = len(region) - (len(region) % 4)
+        for off in range(0, usable, 4):
+            insn = struct.unpack_from("<I", region, off)[0]
+            if (insn & _ARM64_LDRB_IMM_0x85_MASK) == _ARM64_LDRB_IMM_0x85_OP:
+                return True
+    return False
+
+
+def recovery_header_has_no_kernel(hdr: bytes) -> bool:
+    """Return True when a GKI v4 recovery partition header carries no kernel (stock TB322FC)."""
+    if len(hdr) >= 44 and hdr[:8] == b"ANDROID!":
+        kernel_size = struct.unpack_from("<I", hdr, 8)[0]
+        header_version = struct.unpack_from("<I", hdr, 40)[0]
+        if header_version >= 3 and kernel_size > 0:
+            return False
+    return True
+
+
+def inspect_stage0_recovery_status(
+    data: bytes,
+    *,
+    board_toml: Path = DEFAULT_BOARD_TOML,
+    gop_toml: Path | None = None,
+    recovery_has_no_kernel: bool | None = None,
+) -> dict:
+    """Classify whether a TB322FC boot image carries legacy pre-Pitfall-#156 Stage 0 metadata."""
+    info = inspect_elden_boot_image(data, board_toml=board_toml, gop_toml=gop_toml)
+    meta = info.get("stage0_meta") or {}
+    flags = meta.get("stage0_flags") if info.get("stage0_present") else None
+    charger_tokens = str(meta.get("charger_args") or "").split() if info.get("stage0_present") else []
+    has_bc_flag = bool(isinstance(flags, int) and (flags & STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT))
+    has_ufsffu = "ufsffu.boot_mode=charger" in charger_tokens
+
+    legacy = False
+    if info.get("stage0_present") and info.get("have_android"):
+        if recovery_has_no_kernel is False:
+            legacy = has_bc_flag or (not has_ufsffu)
+        else:
+            legacy = (not has_bc_flag) or (not has_ufsffu)
+
+    info["stage0_flags"] = flags
+    info["has_bootconfig_flag"] = has_bc_flag
+    info["has_ufsffu_charger_arg"] = has_ufsffu
+    info["recovery_has_no_kernel"] = recovery_has_no_kernel
+    info["legacy_recovery_stage0"] = legacy
+    return info
 
 
 def strip_avb_footer_if_present(data: bytes) -> dict:

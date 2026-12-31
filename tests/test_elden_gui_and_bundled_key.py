@@ -454,6 +454,8 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
             ("reset_boot_guard", {"confirm_flash": True}),
             ("preview_repair_shared_data", {}),
             ("repair_shared_data", {"confirm_flash": True}),
+            ("preview_upgrade_stage0", {}),
+            ("upgrade_stage0", {"confirm_flash": True}),
             ("update_macos", {"ota_channel": "dbg3", "ssh_host": "user@tablet.local"}),
             ("tablet_installer", {"slot": "a", "unlocked_bl": False}),
             ("pc_install", {"preset": "android-linux-macos", "android_gib": 128, "linux_gib": 96, "include_linux_rootfs": True}),
@@ -1234,9 +1236,183 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         # Case 6: Frontend HTML renders repair_shared_data entry, AI diagnostic copy buttons, and Recovery guide
         html = gui.render_gui_html(session_token="tok-test", release_tag="v1.0.6-elden")
         self.assertIn('data-mode="repair_shared_data"', html)
+        self.assertIn('data-mode="upgrade_stage0"', html)
+        self.assertIn("stage0-upgrade-guide", html)
         self.assertIn("btn-sidebar-ai-report", html)
         self.assertIn("btn-tool-ai-report", html)
         self.assertIn("boot-switch next fastboot", html)
+
+    def test_upgrade_stage0_preview_confirmation_and_boot_only(self):
+        import io
+        import shutil
+        import subprocess
+        import tarfile
+        import xml.etree.ElementTree as ET
+        from unittest import mock
+        from elden_wizard import releases
+        from multiboot.boot_hook_elden import (
+            STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT,
+            _seal_avb_none,
+            build_multiboot_boot_a,
+            inspect_stage0_recovery_status,
+        )
+        from _gpt_fixtures import (
+            BOARD_TOML,
+            make_gpt4,
+            make_synthetic_android_v4_boot,
+            make_synthetic_bootshim,
+            make_synthetic_stage0,
+        )
+
+        loader = self.work_dir / "prog_firehose_ddr.elf"
+        loader.write_bytes(make_loader())
+        shim = make_synthetic_bootshim()
+        android_v4, _ = make_synthetic_android_v4_boot()
+        legacy_stage0 = make_synthetic_stage0(bootconfig_support=False)
+        new_stage0 = make_synthetic_stage0(bootconfig_support=True)
+        testkey = REPO_ROOT / "keys/aosp_testkey_rsa4096.pem"
+
+        import importlib.util
+
+        raw_ab = self.work_dir / "stock_v4_raw.img"
+        raw_ab.write_bytes(android_v4)
+        ab = self.work_dir / "stock_v4.img"
+        sign_spec = importlib.util.spec_from_file_location("sign_boot_gui_test", REPO_ROOT / "scripts/elden-sign-boot.py")
+        sign_mod = importlib.util.module_from_spec(sign_spec)
+        sign_spec.loader.exec_module(sign_mod)
+        sign_mod.sign_boot(
+            raw_path=raw_ab,
+            out_path=ab,
+            key_path=testkey,
+            ref_path=None,
+            match_reference_rollback=False,
+            allow_unlocked=True,
+        )
+        legacy_boot = self.work_dir / "legacy_boot_a.img"
+        build_multiboot_boot_a(
+            stage0_bytes=legacy_stage0,
+            bootshim_uefi_bytes=shim,
+            out_path=legacy_boot,
+            android_boot_path=ab,
+            board_toml=BOARD_TOML,
+            avb_key_path=testkey,
+            reference_boot_path=ab,
+            match_reference_rollback=True,
+            charger_bootargs=["androidboot.mode=charger"],
+            bootconfig_require_force_normal_boot=False,
+        )
+        # /api/inspect detects legacy dual-boot stage0 immediately
+        code, insp_resp = self._post("/api/inspect", {"stock_boot": str(legacy_boot)}, token=self.token)
+        self.assertEqual(code, 200)
+        self.assertTrue(insp_resp["boot"]["ok"])
+        self.assertTrue(insp_resp["boot"]["content"]["stage0_legacy_recovery"])
+
+        # Pack new prebuilt boot archive (.tar.zst)
+        new_arc = self.work_dir / "elden-prebuilt-boot.tar.zst"
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            for name, blob in (
+                ("stage0.bin", new_stage0),
+                ("boot-inputs/esp-shim.bin", shim[:4096]),
+                ("erhai-esp.fd", shim[4096:]),
+                ("UniXNU.efi", b"MZ" + b"\x00" * 64),
+            ):
+                ti = tarfile.TarInfo(name=name)
+                ti.size = len(blob)
+                tf.addfile(ti, io.BytesIO(blob))
+        try:
+            from compression import zstd
+            new_arc.write_bytes(zstd.compress(buf.getvalue()))
+        except ImportError:
+            raw_tar = new_arc.with_suffix(".tar")
+            raw_tar.write_bytes(buf.getvalue())
+            subprocess.run(["zstd", "-q", "-f", str(raw_tar), "-o", str(new_arc)], check=True)
+            raw_tar.unlink(missing_ok=True)
+
+        gpt4_a = self.work_dir / "gpt4_a.bin"
+        gpt4_a_bak = self.work_dir / "gpt4_a_bak.bin"
+        make_gpt4(gpt4_a, "a", backup_path=gpt4_a_bak)
+        gpt4_b = self.work_dir / "gpt4_b.bin"
+        gpt4_b_bak = self.work_dir / "gpt4_b_bak.bin"
+        make_gpt4(gpt4_b, "b", backup_path=gpt4_b_bak)
+
+        live_lun4 = (gpt4_a.read_bytes(), gpt4_a_bak.read_bytes())
+        live_boot = legacy_boot.read_bytes()
+        events: list[str] = []
+        written_boot: list[bytes] = []
+
+        def fake_qdl(job, cmd, *, cwd=None, dry_run=False):
+            self.assertFalse(dry_run)
+            if cmd[0] == sys.executable:
+                self.assertIn("--allow-boot-a", cmd)
+                self.assertIn("--gpt4", cmd)
+                xml = Path(cmd[cmd.index("--xml") + 1])
+                progs = list(ET.parse(xml).getroot())
+                self.assertEqual([p.get("label") for p in progs], ["boot_a"])
+                subprocess.run(cmd, check=True, capture_output=True)
+                events.append("verify")
+                return
+            if cmd[-1] == "read_lun4.xml":
+                self.assertIn("-R", cmd)
+                items = ET.parse(cwd / cmd[-1]).getroot()
+                for item, blob in zip(items, live_lun4):
+                    (cwd / item.get("filename")).write_bytes(blob)
+                events.append("read_lun4")
+                return
+            if "read" in cmd and "write" not in cmd:
+                self.assertIn("-R", cmd)
+                for idx, tok in enumerate(cmd):
+                    if tok == "read" and idx + 2 < len(cmd):
+                        out_name = cmd[idx + 2]
+                        if out_name.startswith("boot_"):
+                            (cwd / out_name).write_bytes(live_boot)
+                        elif out_name.startswith("recovery_"):
+                            (cwd / out_name).write_bytes(b"ANDROID!" + b"\x00" * 4088)
+                events.append("read_boot")
+                return
+            # Final write MUST NOT pass -R so tablet auto-reboots
+            self.assertNotIn("-R", cmd)
+            if "-n" in cmd:
+                events.append("dry")
+            else:
+                self.assertEqual(events[-3:], ["verify", "dry", "read_lun4"])
+                events.append("write")
+                written_boot.append((cwd / "boot_a.img").read_bytes())
+            rb = cwd / "readback_boot_a.img"
+            self.assertFalse(rb.exists())
+            shutil.copyfile(cwd / "boot_a.img", rb)
+
+        cfg = {"firehose_path": str(loader)}
+        with (
+            mock.patch.object(gui.JobRecord, "run_subproc", fake_qdl),
+            mock.patch.object(releases, "ensure_prebuilt_boot_archive", return_value=new_arc),
+        ):
+            preview = self._run_job_to_completion("preview_upgrade_stage0", cfg)
+            self.assertEqual(preview["status"], "done", preview)
+            self.assertIn("旧版双系统引导", preview["summary"])
+
+            # Missing confirm_flash must be refused
+            denied = self._run_job_to_completion("upgrade_stage0", dict(cfg, preview_id=preview["job_id"]))
+            self.assertEqual(denied["status"], "error")
+            self.assertNotIn("write", events)
+
+            # Live LUN4 drift must abort before write
+            live_lun4 = (gpt4_b.read_bytes(), gpt4_b_bak.read_bytes())
+            req = dict(cfg, preview_id=preview["job_id"], confirm_flash=True)
+            stale = self._run_job_to_completion("upgrade_stage0", req)
+            self.assertEqual(stale["status"], "error")
+            self.assertIn("预检快照不符", stale["error"])
+            self.assertNotIn("write", events)
+
+            # Happy path: writes ONLY upgraded boot_a with Pitfall #156 flag and auto-reboots
+            live_lun4 = (gpt4_a.read_bytes(), gpt4_a_bak.read_bytes())
+            ok = self._run_job_to_completion("upgrade_stage0", req)
+            self.assertEqual(ok["status"], "done", ok)
+            self.assertEqual(events[-4:], ["verify", "dry", "read_lun4", "write"])
+            self.assertEqual(len(written_boot), 1)
+            insp_new = inspect_stage0_recovery_status(written_boot[0], recovery_has_no_kernel=True)
+            self.assertFalse(insp_new["legacy_recovery_stage0"])
+            self.assertEqual(insp_new["stage0_flags"], STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT)
 
     def test_firehose_selection_and_job_start_reject_renamed_abl(self) -> None:
         from test_avb_downgrade_diag import _build_synthetic_abl_pe
