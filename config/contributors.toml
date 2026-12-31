@@ -102,6 +102,7 @@ highlights = [
   { summary = "feat(display): expand UBWC 5.0-safe HiDPI/1x modes and shorten About product name", ref = "#79" },
   { summary = "feat(status,diag): add Wi-Fi low-latency toggle and LoginWindow VirtualDisplay deadlock guard (Pitfall #157)", ref = "#57" },
   { summary = "perf(wifi): lower DP MSI coalescing, double TX ring/BSD queue, and add traffic-aware bgscan control", ref = "#80" },
+  { summary = "feat(usb,power): support dual USB-C concurrent charging and short-edge device mode", ref = "#91" },
 ]
 
 [[contributors]]
