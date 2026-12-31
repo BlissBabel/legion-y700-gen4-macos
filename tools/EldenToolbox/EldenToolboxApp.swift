@@ -394,7 +394,7 @@ private struct OverviewPage: View {
                             vm.permissionFilter = .ungrantedOnly
                             vm.selectedSection = .permissions
                         }
-                        QuickActionButton(title: "辅助功能设置", subtitle: "键盘与触控板授权入口", symbol: "accessibility", tint: .blue) {
+                        QuickActionButton(title: "系统与App保护覆盖", subtitle: "状态栏、键盘与触控板授权入口", symbol: "accessibility", tint: .blue) {
                             ToolboxScanner.openTarget(.accessibility)
                         }
                         QuickActionButton(title: "登录项与扩展", subtitle: "管理后台守护进程许可", symbol: "switch.2", tint: .indigo) {
@@ -544,7 +544,7 @@ private struct PermissionsPage: View {
                             Text("系统设置直达").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                             Spacer()
                             ForEach([
-                                ("辅助功能", SettingsTarget.accessibility),
+                                ("系统与App保护覆盖", SettingsTarget.accessibility),
                                 ("输入监控", SettingsTarget.inputMonitoring),
                                 ("自动化", SettingsTarget.automation),
                                 ("相机", SettingsTarget.camera),
@@ -904,10 +904,10 @@ private struct DiagnosticsPage: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("打开系统设置 → 隐私与安全性").font(.headline)
-                        Text("快速核对辅助功能、输入监控、自动化与登录项设置。").font(.caption).foregroundStyle(.secondary)
+                        Text("快速核对系统与App保护覆盖、输入监控、自动化与登录项设置。").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("打开辅助功能") { ToolboxScanner.openTarget(.accessibility) }
+                    Button("系统与App保护覆盖") { ToolboxScanner.openTarget(.accessibility) }
                     Button("登录项与扩展") { ToolboxScanner.openTarget(.loginItems) }
                 }
             }

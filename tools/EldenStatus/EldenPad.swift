@@ -342,6 +342,7 @@ final class PadDriver: NSObject, NSApplicationDelegate {
 
     private var device: IOHIDDevice?
     private var manager: IOHIDManager?
+    private var parentDeathSource: DispatchSourceProcess?
     private let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity:64)
     private var gesture = PadGesture()
     private var timer: Timer?
@@ -370,6 +371,17 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n:Notification) {
         // XNU AMP 2P+6E placement: elevate HID forwarding thread QoS without hard-pinning onto 2 Prime cores.
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
+        // If spawned as a hosted worker under EldenStatus, immediately release HID seize and exit on host death (even SIGKILL).
+        let ppid = getppid()
+        if ppid > 1 {
+            let src = DispatchSource.makeProcessSource(identifier: ppid, eventMask: .exit, queue: .main)
+            src.setEventHandler { [weak self] in
+                self?.stop()
+                _exit(0)
+            }
+            src.resume()
+            parentDeathSource = src
+        }
         guard allowed(), let internalID = builtInDisplay() else { stop(); return }
         panel = internalID
         guard externalOnly || padCanPostEvents(requestIfNeeded: true) else {

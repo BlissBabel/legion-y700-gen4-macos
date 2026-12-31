@@ -2295,7 +2295,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             return
         }
         let voiceTarget = item.isVoice ? SpeechTarget() : nil
-        if item.isVoice && !AXIsProcessTrusted() { shortcutNotice("请开启辅助功能"); return }
+        if item.isVoice && !AXIsProcessTrusted() { shortcutNotice("请开启系统与App保护覆盖"); return }
         if voiceTarget?.valid() == false {
             shortcutNotice("请先点输入框")
             return
@@ -2311,6 +2311,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     private var managedByHost: Bool { CommandLine.arguments.contains("--managed-by-host") }
+    private var parentDeathSource: DispatchSourceProcess?
 
     private func restartKeyboard() {
         guard !model.restarting, !screenLocked else { return }
@@ -2722,6 +2723,18 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if managedByHost {
+            let ppid = getppid()
+            if ppid > 1 {
+                let src = DispatchSource.makeProcessSource(identifier: ppid, eventMask: .exit, queue: .main)
+                src.setEventHandler {
+                    NSApp.terminate(nil)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { _exit(0) }
+                }
+                src.resume()
+                parentDeathSource = src
+            }
+        }
         if CommandLine.arguments.contains("--preview-t9") {
             model.previewText = ""
             model.prefs = Preferences()
@@ -3096,7 +3109,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         let needsTrust = autoEnabled && !trusted && !panel.isVisible
         let ownerLabel = managedByHost ? "EldenStatus" : "EldenKeyboard"
         btn.toolTip = needsTrust
-            ? "EldenKeyboard（请在辅助功能中授权 \(ownerLabel)，右键打开授权页）"
+            ? "EldenKeyboard（请在“系统与App保护覆盖”中授权 \(ownerLabel)，右键打开授权页）"
             : (panel.isVisible ? "收起键盘" : "显示键盘")
         let name = panel.isVisible
             ? "keyboard.chevron.compact.down"
@@ -3208,7 +3221,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             auto.state = autoEnabled ? .on : .off
             menu.addItem(auto)
             if autoEnabled || !KernelHidBridge.shared.isConnected {
-                let ax = NSMenuItem(title: AXIsProcessTrusted() ? "辅助功能已授权" : "打开辅助功能授权页…", action: #selector(menuAX), keyEquivalent: "")
+                let ax = NSMenuItem(title: AXIsProcessTrusted() ? "系统与App保护覆盖已授权" : "打开系统与App保护覆盖授权页…", action: #selector(menuAX), keyEquivalent: "")
                 ax.target = self; ax.isEnabled = !AXIsProcessTrusted(); menu.addItem(ax)
             }
 

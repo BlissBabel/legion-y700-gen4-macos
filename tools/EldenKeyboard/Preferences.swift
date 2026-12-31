@@ -535,15 +535,15 @@ struct KeyboardSettings: View {
                         Toggle("触屏全拼显示数字行", isOn: $model.prefs.numberRow).disabled(model.board != .touch)
                         Toggle("聚焦输入框时自动显示", isOn: $model.prefs.auto)
                         HStack {
-                            Button("打开辅助功能设置…") { model.action?("授权") }
+                            Button("打开系统与App保护覆盖设置…") { model.action?("授权") }
                             Spacer()
                             Button(model.restarting ? "正在重启…" : "重启输入法", systemImage: "arrow.clockwise") {
                                 model.action?("重启输入法")
                             }
                             .disabled(model.restarting)
-                            .help("重新启动触控键盘并检查辅助功能权限，保留当前设置")
+                            .help("重新启动触控键盘并检查系统与App保护覆盖权限，保留当前设置")
                         }
-                        Text("拖动键盘四角调节宽高，拖动键盘外侧的横条移动。内置文字和表情上屏需辅助功能权限，外接键盘始终使用系统输入源。").foregroundStyle(.secondary)
+                        Text("拖动键盘四角调节宽高，拖动键盘外侧的横条移动。内置文字和表情上屏需系统与App保护覆盖权限，外接键盘始终使用系统输入源。").foregroundStyle(.secondary)
                     }
                     Section("按键反馈") {
                         Toggle("按键音", isOn: $model.prefs.sounds)

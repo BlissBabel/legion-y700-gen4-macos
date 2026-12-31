@@ -1116,9 +1116,9 @@ private enum PermissionGuide {
     static func showAccessibilityGuide(feature: String, appName: String) {
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "「\(feature)」需要开启辅助功能权限"
+        alert.messageText = "「\(feature)」需要开启系统与App保护覆盖权限"
         alert.informativeText = """
-        请前往“系统设置 → 隐私与安全性 → 辅助功能”，打开「\(appName)」右侧的开关。
+        请前往“系统设置 → 隐私与安全性 → 系统与App保护覆盖”，打开「\(appName)」右侧的开关。
 
         如果列表里已经勾选但仍无反应，请先取消勾选再重新开启。
         """
@@ -1683,7 +1683,7 @@ final class StatusPopoverController: NSViewController {
             permissionBanner.isHidden = false
         } else if !axTrusted {
             bannerActionKind = 2
-            bannerTitle.stringValue = "需要开启“辅助功能”权限"
+            bannerTitle.stringValue = "需要开启“系统与App保护覆盖”权限"
             bannerDetail.stringValue = "开启后状态栏快捷键、触控板与全局交互才能正常工作。"
             bannerActionBtn.title = "去授权"
             permissionBanner.isHidden = false
@@ -1924,10 +1924,10 @@ final class StatusPopoverController: NSViewController {
         let kbAutoBlock = makeSwitchBlock(
             "点击输入框自动弹出键盘", symbol: "keyboard",
             toggle: kbAutoShowSwitch,
-            note: Theme.label("仅需在“辅助功能”中授权 \(kbAuthTarget)，外接物理键盘时自动避让。", size: 11.5, color: .secondaryLabelColor),
+            note: Theme.label("仅需在“系统与App保护覆盖”中授权 \(kbAuthTarget)，外接物理键盘时自动避让。", size: 11.5, color: .secondaryLabelColor),
             action: #selector(kbAutoShowChanged(_:))
         )
-        let kbAuthBtn = NSButton(title: "前往授权辅助功能 ›", target: self, action: #selector(openKeyboardAccessibilityGuide))
+        let kbAuthBtn = NSButton(title: "前往授权系统与App保护覆盖 ›", target: self, action: #selector(openKeyboardAccessibilityGuide))
         kbAuthBtn.isBordered = false
         kbAuthBtn.font = .systemFont(ofSize: 12, weight: .medium)
         kbAuthBtn.contentTintColor = .controlAccentColor
@@ -2181,7 +2181,7 @@ final class StatusPopoverController: NSViewController {
         axGrantBtn.bezelStyle = .rounded; axGrantBtn.controlSize = .small
         daemonGrantBtn.target = self; daemonGrantBtn.action = #selector(openDaemonLoginItemsGuide)
         daemonGrantBtn.bezelStyle = .rounded; daemonGrantBtn.controlSize = .small
-        let axRow = Theme.row([Theme.icon("hand.raised", size: 13), Theme.label("辅助功能权限", size: 12.5),
+        let axRow = Theme.row([Theme.icon("hand.raised", size: 13), Theme.label("系统与App保护覆盖", size: 12.5),
                                Theme.spacer(), axStatusLabel, axGrantBtn], spacing: 6)
         let daemonRow = Theme.row([Theme.icon("bolt.shield", size: 13), Theme.label("后台电源服务", size: 12.5),
                                    Theme.spacer(), daemonStatusLabel, daemonGrantBtn], spacing: 6)
@@ -4700,7 +4700,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let ownerApp = HelperSupervisor.shared.padWorkerURL != nil ? "EldenStatus" : "EldenPad"
         alert.messageText = "触控板模式需要授权"
         alert.informativeText = """
-        已回到直接触控。请前往“系统设置 → 隐私与安全性 → 辅助功能”，允许「\(ownerApp)」控制指针。
+        已回到直接触控。请前往“系统设置 → 隐私与安全性 → 系统与App保护覆盖”，允许「\(ownerApp)」控制指针。
 
         开启权限后，请回到状态中心重新选择“触控板”，或在“显示与休眠”里重新选择“黑屏触控板”。
         """

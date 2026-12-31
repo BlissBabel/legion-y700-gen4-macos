@@ -435,7 +435,7 @@ install_tool() {
           run_as_user launchctl bootout "gui/${TARGET_UID}/org.elden.EldenKeyboard" 2>/dev/null || true
           run_as_user pkill -x EldenKeyboard 2>/dev/null || true
         fi
-        echo "    [单权限宿主] 触控板与悬浮键盘已内置托管于 EldenStatus.app，仅需为 EldenStatus 开启一次辅助功能权限"
+        echo "    [单权限宿主] 触控板与悬浮键盘已内置托管于 EldenStatus.app，仅需为 EldenStatus 开启一次「系统与App保护覆盖」权限"
       fi
       run_root install -d -m 755 /usr/local/bin
       run_root install -o root -g wheel -m 755 "$daemon_src" /usr/local/bin/elden-refreshd
