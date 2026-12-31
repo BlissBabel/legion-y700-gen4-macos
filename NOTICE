@@ -147,3 +147,8 @@ https://github.com/MiaM1ku/Y700-5th-Gen-macOS/pull/40
 The Gen 5 repository documents BSD-2-Clause-Patent for its original code
 (`xnu-kit/LICENSES/BSD-2-Clause-Patent.txt`). This port keeps Elden's
 `image/system-settings` / `project-links.sh` boot path.
+
+AirPlay receiver `receiverSupports444=false` and the MacBook extend-display
+helper are adapted from:
+https://github.com/MiaM1ku/Y700-5th-Gen-macOS/pull/41
+

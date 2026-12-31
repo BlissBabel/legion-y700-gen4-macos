@@ -1078,6 +1078,14 @@ ELDEN_SYSTEM_SETTINGS_EXTRAS: tuple[tuple[str, str], ...] = (
         "# online playback fails with -42765. noHLS=true falls back to progressive 256 kbps AAC.\n"
         "com.apple.Music noHLS bool true once\n",
     ),
+    (
+        "com.apple.airplay receiverSupports444",
+        "# AirPlay receivers on this tablet use the Iris VPU, which accepts HEVC Main/Main10/Still\n"
+        "# and AVC 8-bit 4:2:0 only. Advertise 4:2:0 so senders that honor receiverSupports444 skip 4:4:4.\n"
+        "# Do not disable AVConfBasedMirroringReceiverAllowAllDevices: macOS 27 senders hide receivers\n"
+        "# whose /info lacks hasUDPMirroringSupport.\n"
+        "com.apple.airplay receiverSupports444 bool false once\n",
+    ),
 )
 
 
@@ -1111,11 +1119,15 @@ def overlay_elden_project_links(upstream: Path, work: Path) -> Path:
         for marker, block in ELDEN_SYSTEM_SETTINGS_EXTRAS:
             parts = marker.split()
             domain, key = parts[0], parts[1]
+            seed = next(
+                line for line in block.splitlines() if line.startswith(domain + " ")
+            ).split()
+            value_type, value = seed[2], seed[3]
             extras.extend(
                 [
                     f"_elden_pref=/Library/Preferences/{domain}",
                     f'/usr/bin/defaults read "$_elden_pref" {key} >/dev/null 2>&1 || {{',
-                    f'    /usr/bin/defaults write "$_elden_pref" {key} -bool true &&',
+                    f'    /usr/bin/defaults write "$_elden_pref" {key} -{value_type} {value} &&',
                     f'        printf \'project-links: %s {key}\\n\' "$_elden_pref"',
                     "}",
                 ]
