@@ -7,6 +7,7 @@ struct SystemRelease: Decodable, Sendable {
     let releaseTag: String
     let isPrerelease: Bool?
     let mirrorMode: String?
+    let activeMirrorLabel: String?
     let sumsSha256: String
     let installedSumsSha256: String?
     let pendingRestart: Bool
@@ -58,8 +59,8 @@ enum UpdateSource: String, CaseIterable, Sendable, Identifiable {
     }
     var title: String {
         switch self {
-        case .configured: return "默认设置"
-        case .official: return "官网镜像"
+        case .configured: return "自动择优"
+        case .official: return "官网公益站"
         case .direct: return "GitHub 直连"
         }
     }
@@ -360,6 +361,8 @@ private final class OtaUpdateViewModel: ObservableObject {
     @Published var phase: Phase = .checking
     @Published var release: SystemRelease?
     @Published var selectedSource: UpdateSource = UpdateSource.selected
+    @Published var activeMirrorLabel: String = ""
+    @Published var mirrorNotice: String?
     @Published var includePrerelease: Bool = UpdateSource.includePrerelease
     @Published var updateUefi: Bool = false
     @Published var repairMenuMode: Bool = false
@@ -439,13 +442,15 @@ private final class OtaUpdateViewModel: ObservableObject {
         self.warnings = []
         self.logs = []
         self.activeDownload = nil
+        self.activeMirrorLabel = ""
+        self.mirrorNotice = nil
         self.lastStructuredError = nil
         self.overallPercent = 0
         self.currentStep = 0
         self.phase = .checking
         self.stageHeadline = "正在检查系统更新…"
-        self.stageDetail = includePrerelease
-            ? "正在从「\(selectedSource.title)」获取最新测试版与正式版清单"
+        self.stageDetail = selectedSource == .configured
+            ? "正在自动测速公益站与多路加速源，并获取最新版本清单…"
             : "正在从「\(selectedSource.title)」获取最新发布清单"
 
         activeTask?.cancel()
@@ -491,6 +496,9 @@ private final class OtaUpdateViewModel: ObservableObject {
 
         do {
             var checkArgs = ["--check-only"] + source.arguments
+            if source == .configured {
+                checkArgs.append("--auto-mirror")
+            }
             if includePrerelease {
                 checkArgs.append("--include-prerelease")
             }
@@ -514,8 +522,10 @@ private final class OtaUpdateViewModel: ObservableObject {
             }
             checked = decoded
             self.release = decoded
-            if let modeStr = decoded.mirrorMode, let resolved = UpdateSource(rawValue: modeStr) {
-                self.selectedSource = resolved
+            if let label = decoded.activeMirrorLabel, !label.isEmpty {
+                self.activeMirrorLabel = label
+            } else if let modeStr = decoded.mirrorMode, let resolved = UpdateSource(rawValue: modeStr) {
+                self.activeMirrorLabel = resolved.title
             }
             withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
                 if decoded.pendingRestart {
@@ -656,6 +666,9 @@ private final class OtaUpdateViewModel: ObservableObject {
             "--gui-progress",
             "--stage-only",
         ] + source.arguments
+        if source == .configured {
+            args.append("--auto-mirror")
+        }
         if release.releaseTag.wholeMatch(of: #/v[0-9]+(?:\.[0-9]+)*-elden/#) != nil {
             args += ["--release-tag", release.releaseTag]
         }
@@ -728,11 +741,15 @@ private final class OtaUpdateViewModel: ObservableObject {
             "--status-file", statusURL.path,
             "--no-save-mirror",
         ] + source.arguments
+        if source == .configured {
+            applyArgs.append("--auto-mirror")
+        }
         if repairMenuMode {
             applyArgs.append("--repair-menu")
         }
 
-        let envPrefix = "SUDO_USER=\(Self.shellQuote(currentUser)) ELDEN_OTA_GUI_PROGRESS=1 ELDEN_OTA_STATUS_FILE=\(Self.shellQuote(statusURL.path))"
+        let autoEnv = source == .configured ? " ELDEN_OTA_AUTO_MIRROR=1" : ""
+        let envPrefix = "SUDO_USER=\(Self.shellQuote(currentUser)) ELDEN_OTA_GUI_PROGRESS=1\(autoEnv) ELDEN_OTA_STATUS_FILE=\(Self.shellQuote(statusURL.path))"
         let shellCmd = "\(envPrefix) " + applyArgs.map(Self.shellQuote).joined(separator: " ") + " 2>&1"
         let appleScript = "do shell script \"\(Self.appleScriptEscape(shellCmd))\" with administrator privileges"
 
@@ -940,6 +957,17 @@ private final class OtaUpdateViewModel: ObservableObject {
                 if let detail = event.detail { stageDetail = detail }
             }
             appendLog("✅ 本地准备与校验通过，准备进入授权写入阶段")
+
+        case "mirror":
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if let label = event.title, !label.isEmpty {
+                    activeMirrorLabel = label
+                }
+                if let detail = event.detail, !detail.isEmpty {
+                    mirrorNotice = detail
+                    appendLog("🌐 \(detail)")
+                }
+            }
 
         case "warn":
             if let msg = event.message, !warnings.contains(msg) {
@@ -1257,10 +1285,13 @@ private struct OtaUpdateSheetView: View {
     }
 
     private var headerSubtitle: String {
+        let liveSource = vm.activeMirrorLabel.isEmpty ? vm.selectedSource.title : "\(vm.selectedSource.title) · 当前：\(vm.activeMirrorLabel)"
         switch vm.phase {
-        case .checking: return "下载源：\(vm.selectedSource.title)"
-        case .running, .awaitingAuth: return "下载源：\(vm.selectedSource.title) · 全程图形化可视，无需终端"
-        default: return "联想拯救者 Y700 四代 · 机内原子更新（自动保留回滚槽位）"
+        case .checking: return "下载策略：\(liveSource)"
+        case .running, .awaitingAuth: return "\(liveSource) · 多源自动兜底，无需终端"
+        default: return vm.activeMirrorLabel.isEmpty
+            ? "联想拯救者 Y700 四代 · 机内原子更新（自动保留回滚槽位）"
+            : "当前优选源：\(vm.activeMirrorLabel) · 自动保留回滚槽位"
         }
     }
 
@@ -1458,6 +1489,16 @@ private struct OtaUpdateSheetView: View {
             .padding(12)
             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
 
+            if let notice = vm.mirrorNotice, !notice.isEmpty {
+                Label(notice, systemImage: "network")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+            }
+
             if !vm.warnings.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(vm.warnings, id: \.self) { warn in
@@ -1544,6 +1585,16 @@ private struct OtaUpdateSheetView: View {
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.green.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+
+            if let notice = vm.mirrorNotice, !notice.isEmpty {
+                Label(notice, systemImage: "network")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+            }
 
             if !vm.warnings.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {

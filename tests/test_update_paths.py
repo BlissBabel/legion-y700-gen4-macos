@@ -734,6 +734,26 @@ class UpdatePaths(unittest.TestCase):
             with mock.patch.object(su.network, "_build_url_opener", return_value=_FakeOpener()):
                 tag, is_pre = su.resolve_latest_prerelease_tag(state)
             self.assertEqual((tag, is_pre), ("v1.1.0-elden", True))
+
+            # Verify --auto-mirror rotates across official -> ghproxy_org -> wget_la -> hk_ghproxy -> direct
+            os.environ["ELDEN_OTA_AUTO_MIRROR"] = "1"
+            try:
+                seen_modes: list[str] = []
+                rot_state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
+
+                def flaky_op():
+                    seen_modes.append(rot_state.mirror_mode)
+                    if rot_state.mirror_mode != "wget_la":
+                        raise TimeoutError(f"{rot_state.mirror_mode} timeout")
+                    return "OK"
+
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    res = su.tablet_downloads.with_consent(rot_state, flaky_op)
+                self.assertEqual(res, "OK")
+                self.assertEqual(seen_modes, ["official", "ghproxy_org", "wget_la"])
+                self.assertEqual(rot_state.mirror_mode, "wget_la")
+            finally:
+                os.environ.pop("ELDEN_OTA_AUTO_MIRROR", None)
         finally:
             if old_gui is None:
                 os.environ.pop("ELDEN_OTA_GUI_PROGRESS", None)

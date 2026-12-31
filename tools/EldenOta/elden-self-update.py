@@ -355,20 +355,28 @@ def resolve_latest_prerelease_tag(state: WizardState) -> tuple[str, bool]:
     except Exception:
         pass
 
-    # Fallback: mirrored GitHub releases page HTML (works through ghproxy_org / custom mirrors)
-    fallback_mode = "ghproxy_org" if state.mirror_mode == "official" else state.mirror_mode
-    page_url = network.rewrite_github_url(
-        f"https://github.com/{network.GITHUB_REPO}/releases",
-        fallback_mode,
-        state.custom_mirror_prefix,
+    # Fallback: mirrored GitHub releases page HTML (rotates across all mirrors so China users work reliably)
+    html_modes = (
+        tablet_downloads.auto_mirror_candidates(state.mirror_mode, dependency=True)
+        if tablet_downloads.auto_mirror_enabled()
+        else ["ghproxy_org" if state.mirror_mode == "official" else state.mirror_mode]
     )
-    req = urllib.request.Request(page_url, headers={"User-Agent": "elden-self-update/1.0"})
-    with opener.open(req, timeout=12) as resp:
-        html = resp.read(2 << 20).decode("utf-8", errors="ignore")
-    match = re.search(r"/releases/tag/(v[0-9]+(?:\.[0-9]+)*-elden)", html)
-    if not match:
-        raise RuntimeError("未能从 GitHub 发现可用的测试版 Release，请切换下载源或稍后重试。")
-    return match.group(1), True
+    for m in html_modes:
+        try:
+            page_url = network.rewrite_github_url(
+                f"https://github.com/{network.GITHUB_REPO}/releases",
+                m,
+                state.custom_mirror_prefix,
+            )
+            req = urllib.request.Request(page_url, headers={"User-Agent": "elden-self-update/1.0"})
+            with opener.open(req, timeout=10) as resp:
+                html = resp.read(2 << 20).decode("utf-8", errors="ignore")
+            match = re.search(r"/releases/tag/(v[0-9]+(?:\.[0-9]+)*-elden)", html)
+            if match:
+                return match.group(1), True
+        except Exception:
+            continue
+    raise RuntimeError("未能从 GitHub 及加速镜像发现可用的测试版 Release，请检查网络或稍后重试。")
 
 
 def check_remote_release(
@@ -386,8 +394,8 @@ def check_remote_release(
     if tag is None and include_prerelease:
         rel_tag, is_prerelease = resolve_latest_prerelease_tag(state)
         if is_prerelease and state.mirror_mode == "official":
-            # Official mirror indexes stable releases only; route prerelease checks to direct GitHub.
-            state.mirror_mode = "direct"
+            # Official mirror indexes stable releases only; route prerelease checks to direct/mirrors.
+            state.mirror_mode = "ghproxy_org" if tablet_downloads.auto_mirror_enabled() else "direct"
     elif tag is None and state.mirror_mode in ("direct", "proxy"):
         try:
             opener = network._build_url_opener(state)
@@ -402,10 +410,20 @@ def check_remote_release(
         except Exception:
             pass
 
+    if tablet_downloads.auto_mirror_enabled():
+        tablet_downloads.probe_fastest_mirror(
+            state,
+            tag=rel_tag,
+            allow_official=not is_prerelease,
+            timeout_s=5.0,
+        )
+
     def fetch():
         return tablet_downloads.TabletDownloads(rel_tag).metadata(state)
 
-    used_url, sums_sha, expected, remote = tablet_downloads.with_consent(state, fetch) if ask else fetch()
+    used_url, sums_sha, expected, remote = (
+        tablet_downloads.with_consent(state, fetch, allow_official=not is_prerelease) if (ask or tablet_downloads.auto_mirror_enabled()) else fetch()
+    )
     # Project is mounted from the running BOOT.BIN, even after automatic rollback.
     local_sums_sha = sha256_file(RUNNING_SUMS) if RUNNING_SUMS.is_file() else None
     pending = Path(state.work_dir) / "pending-restart"
@@ -417,6 +435,7 @@ def check_remote_release(
     return {
         "release_tag": release_tag,
         "is_prerelease": is_prerelease,
+        "active_mirror_label": tablet_downloads.mirror_label(state.mirror_mode),
         "ota_revision": remote.get("ota_revision"),
         "update_blocker": blocker,
         "mirror_mode": state.mirror_mode,
@@ -971,7 +990,15 @@ def run_self_update(args: argparse.Namespace) -> int:
         print(console.c_green(f"  [2/5] 已就绪无盘系统锚点：{scan_dir}"))
 
     # 3. Verify the selected system release before assembly.
-    emit_gui_event("step", step=3, total=5, stage="download", title="下载系统预编译包", detail="正在从选定下载源拉取内核、驱动与图形预编译包…", percent=22)
+    if tablet_downloads.auto_mirror_enabled():
+        emit_gui_event("step", step=3, total=5, stage="download", title="自动测速择优下载源", detail="正在并发测速公益站与多路加速镜像，自动选用最快可用源…", percent=20)
+        tablet_downloads.probe_fastest_mirror(
+            state,
+            tag=args.release_tag or "latest",
+            allow_official=True,
+            timeout_s=5.0,
+        )
+    emit_gui_event("step", step=3, total=5, stage="download", title="下载系统预编译包", detail=f"正在通过 {tablet_downloads.mirror_label(state.mirror_mode)} 拉取内核、驱动与图形预编译包（支持自动轮转兜底）…", percent=22)
     prebuilt_dir = verified_prebuilt(state, args, live_disk, writing=writing)
     emit_gui_event("step", step=3, total=5, stage="download", title="准备驱动补丁集", detail="正在校验并准备上游驱动补丁…", percent=52)
     if args.upstream_dir:
@@ -1151,6 +1178,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--profile", default=DEFAULT_PROFILE)
     ap.add_argument("--release-tag", default=None, help="指定 Release 标签（默认最新）")
     ap.add_argument("--include-prerelease", action="store_true", help="检查更新时包含 GitHub Pre-release 测试版")
+    ap.add_argument("--auto-mirror", action="store_true", help="自动并发测速择优，并在超时/限速时自动在公益站与多路镜像间轮转")
     ap.add_argument("--mirror", choices=(*network.MIRROR_PRESETS, "official"), default=None, help="切换镜像源模式（official 为官网镜像）")
     ap.add_argument("--no-save-mirror", action="store_true", help="仅本次使用所选下载源，保留已保存的镜像设置")
     ap.add_argument("--custom-mirror", default=None, help="自定义 GitHub 加速前缀")
@@ -1178,6 +1206,8 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.gui_progress:
         os.environ["ELDEN_OTA_GUI_PROGRESS"] = "1"
+    if args.auto_mirror:
+        os.environ["ELDEN_OTA_AUTO_MIRROR"] = "1"
     if args.status_file is not None:
         os.environ["ELDEN_OTA_STATUS_FILE"] = str(args.status_file.expanduser().resolve())
     if args.repair_menu and (args.update_uefi or args.reboot):

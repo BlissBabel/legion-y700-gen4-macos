@@ -2,6 +2,7 @@
 """Single-source transfers for the tablet. Desktop wizard failover stays independent."""
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -18,6 +19,124 @@ from .state import WizardState
 
 T = TypeVar("T")
 GUI_PROGRESS_PREFIX = "@@ELDEN_OTA_JSON@@ "
+
+MIRROR_LABELS: dict[str, str] = {
+    "official": "公益加速站（elden.0v0.live）",
+    "ghproxy_org": "加速源 1（gh-proxy.org）",
+    "wget_la": "加速源 2（wget.la）",
+    "hk_ghproxy": "加速源 3（hk.gh-proxy.org）",
+    "direct": "GitHub 官方直连",
+    "proxy": "本地代理",
+    "custom": "自定义镜像",
+    "offline": "离线模式",
+}
+
+
+def mirror_label(mode: str) -> str:
+    return MIRROR_LABELS.get(mode, mode)
+
+
+def auto_mirror_enabled() -> bool:
+    return os.environ.get("ELDEN_OTA_AUTO_MIRROR") == "1"
+
+
+def emit_mirror_event(mode: str, reason: str = "") -> None:
+    if os.environ.get("ELDEN_OTA_GUI_PROGRESS") != "1":
+        return
+    payload = {
+        "kind": "mirror",
+        "mode": mode,
+        "title": mirror_label(mode),
+        "detail": reason,
+    }
+    line = GUI_PROGRESS_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+    try:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+    except OSError:
+        pass
+    status_file = os.environ.get("ELDEN_OTA_STATUS_FILE") or ""
+    if status_file:
+        try:
+            with open(status_file, "a", encoding="utf-8") as fh:
+                fh.write(line)
+        except OSError:
+            pass
+
+
+def auto_mirror_candidates(current: str, *, dependency: bool = False, allow_official: bool = True) -> list[str]:
+    """Build ordered full failover rotation list across mirrors + official public site."""
+    if current in ("offline", "proxy"):
+        return [current]
+    if dependency or not allow_official:
+        pool = ["ghproxy_org", "wget_la", "hk_ghproxy", "direct"]
+    else:
+        pool = ["official", "ghproxy_org", "wget_la", "hk_ghproxy", "direct"]
+    ordered: list[str] = []
+    if current in pool or current == "custom":
+        ordered.append(current)
+    for m in pool:
+        if m not in ordered:
+            ordered.append(m)
+    return ordered
+
+
+def probe_fastest_mirror(
+    state: WizardState,
+    *,
+    tag: str = "latest",
+    allow_official: bool = True,
+    timeout_s: float = 5.0,
+) -> tuple[str, int | None]:
+    """Concurrently probe mirrors (+ official public site when eligible) and return fastest reachable mode."""
+    if state.mirror_mode in ("offline", "proxy", "custom"):
+        return state.mirror_mode, None
+
+    modes = ["official", "ghproxy_org", "wget_la", "hk_ghproxy", "direct"] if allow_official else [
+        "ghproxy_org", "wget_la", "hk_ghproxy", "direct",
+    ]
+    base_url = network._release_download_url(tag, "PREBUILT-SHA256SUMS")
+
+    def _probe_one(mode: str) -> tuple[str, bool, int]:
+        t0 = time.monotonic()
+        try:
+            opener = network._build_url_opener(state)
+            if mode == "official":
+                req = urllib.request.Request(
+                    network.OFFICIAL_INDEX,
+                    headers={"User-Agent": "elden-self-update/1.0"},
+                )
+                with opener.open(req, timeout=timeout_s) as resp:
+                    data = json.loads(resp.read(1 << 20))
+                rels = data.get("releases") or []
+                if not rels:
+                    return mode, False, 99999
+                top_tag = str(rels[0].get("tag") or "")
+                if tag not in ("", "latest", top_tag):
+                    return mode, False, 99999
+                return mode, True, int((time.monotonic() - t0) * 1000)
+            url = network.rewrite_github_url(base_url, mode, state.custom_mirror_prefix)
+            req = urllib.request.Request(url, headers={"User-Agent": "elden-self-update/1.0"})
+            with opener.open(req, timeout=timeout_s) as resp:
+                body = resp.read(8192).decode("utf-8", errors="ignore")
+            ok = "elden-prebuilt-boot.tar.zst" in body and "prebuilt-manifest.json" in body
+            return mode, ok, int((time.monotonic() - t0) * 1000)
+        except Exception:
+            return mode, False, 99999
+
+    results: list[tuple[str, bool, int]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(modes)) as ex:
+        futs = [ex.submit(_probe_one, m) for m in modes]
+        for fut in concurrent.futures.as_completed(futs):
+            results.append(fut.result())
+
+    ok_results = sorted((r for r in results if r[1]), key=lambda r: r[2])
+    if ok_results:
+        best_mode, _, latency_ms = ok_results[0]
+        state.mirror_mode = best_mode
+        emit_mirror_event(best_mode, f"已自动测速优选：{mirror_label(best_mode)}（{latency_ms} ms）")
+        return best_mode, latency_ms
+    return state.mirror_mode, None
 
 
 def make_gui_download_progress_cb(filename: str) -> Callable[[int, int], None] | None:
@@ -79,9 +198,51 @@ def confirm_switch(mode: str, other: str, error: Exception) -> bool:
     return sys.stdin.readline().strip().lower() in ("y", "yes", "是")
 
 
-def with_consent(state: WizardState, operation: Callable[[], T], *, dependency: bool = False) -> T:
-    """Retry only the failed transfer, once. Never retry assembly or writes."""
+def with_consent(
+    state: WizardState,
+    operation: Callable[[], T],
+    *,
+    dependency: bool = False,
+    allow_official: bool = True,
+) -> T:
+    """Retry failed transfer: full multi-mirror auto-rotation when --auto-mirror is active, else single consent."""
     mode = state.mirror_mode
+    if auto_mirror_enabled() and mode != "offline":
+        candidates = auto_mirror_candidates(mode, dependency=dependency, allow_official=allow_official)
+        orig_mode = mode
+        last_exc: Exception | None = None
+        last_mode = mode
+        for idx, cand in enumerate(candidates):
+            is_last = idx == len(candidates) - 1
+            state.mirror_mode = cand
+            last_mode = cand
+            if idx == 0:
+                emit_mirror_event(cand)
+            tok = network._TRANSFER_OPTIONS.set(
+                (network.FAILOVER_SOCKET_TIMEOUT_S if not is_last else 30.0, not is_last)
+            )
+            try:
+                result = operation()
+                if dependency:
+                    state.mirror_mode = orig_mode
+                return result
+            except (PermissionError, FileNotFoundError, IsADirectoryError):
+                if dependency:
+                    state.mirror_mode = orig_mode
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if not is_last:
+                    nxt = candidates[idx + 1]
+                    msg = f"{mirror_label(cand)} 不可用（{exc}），已自动切换至 {mirror_label(nxt)}"
+                    print(f"  [自动换源] {msg}", file=sys.stderr, flush=True)
+                    emit_mirror_event(nxt, msg)
+            finally:
+                network._TRANSFER_OPTIONS.reset(tok)
+        if dependency:
+            state.mirror_mode = orig_mode
+        raise DownloadFailure(last_mode, last_exc or RuntimeError("所有下载源均不可用")) from last_exc
+
     if dependency:
         other = "ghproxy_org" if mode in ("direct", "official") else "direct"
     else:
