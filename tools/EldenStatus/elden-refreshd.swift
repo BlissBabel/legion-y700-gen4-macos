@@ -1060,9 +1060,14 @@ struct PowerCurve {
         }
         previous = preset
         if r.thermalState >= 2 { return (PowerPreset.eco.limits(2),"过热保护") }
+        // While display is off (screen-off keep-alive), clamp CPU/GPU to the lowest verified eco ceiling
+        // (1.56 / 1.96 GHz, GPU 443 MHz, zero active floors) across ALL presets so background daemon
+        // wakeups cannot spike voltage/power; display wake restores the chosen preset on the next tick.
+        if !displayOn {
+            return (PowerPreset.eco.limits(2), "息屏节能")
+        }
         let label = low && request != .eco ? "低电量" : ["常温","温热","高温"][stage]
         if preset == .performance {
-            if !displayOn { return (.init(0,0,0,thermalProfile:0,allClusters:0), label) }
             if stage >= 2 && r.skinC >= curve[1].skin {
                 return (PowerPreset.perfHotSkinLimits, "壳温保护")
             }
@@ -1071,7 +1076,7 @@ struct PowerCurve {
             }
             return (preset.limits(stage), label)
         }
-        if preset == .eco && stage == 0 && displayOn && !low {
+        if preset == .eco && stage == 0 && !low {
             return (PowerPreset.ecoDisplayLimits,label)
         }
         return (preset.limits(stage),label)

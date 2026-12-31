@@ -34,9 +34,10 @@ for p in [PowerPreset.eco,.balanced,.performance] {
     assert(run(sample(50,.nan),40) == PowerPreset.eco.limits(2))
     var lp=PowerCurve()
     assert(lp.evaluate(p,sample(),low:true,now:41).0==PowerPreset.eco.limits(0))
-    if p == .performance {
-        assert(lp.evaluate(.performance,sample(),low:false,now:42,displayOn:false).0 == ClockLimits(0,0,0,thermalProfile:0,allClusters:0))
-    }
+    // Display-off keep-alive clamps ALL presets to lowest verified eco ceiling and restores immediately on wake.
+    let dark = lp.evaluate(p,sample(),low:false,now:42,displayOn:false)
+    assert(dark.0 == PowerPreset.eco.limits(2) && dark.1 == "息屏节能")
+    assert(lp.evaluate(p,sample(),low:false,now:43,displayOn:true).0 == normal)
     print(p, "PASS thresholds, cooldown, GPU, pressure, sensor loss, low power")
 }
 do {
@@ -56,7 +57,7 @@ do {
         }))
         assert(writes == 2)
     }
-    assert(c.evaluate(.eco,cold,low:false,now:22,displayOn:false).0 == saver)
+    assert(c.evaluate(.eco,cold,low:false,now:22,displayOn:false).0 == PowerPreset.eco.limits(2))
     assert(c.evaluate(.eco,cold,low:true,now:24).0 == saver)
     assert(c.evaluate(.eco,cold,low:false,now:26).0 == interactive)
     assert(c.evaluate(.eco,sample(64),low:false,now:28).0 == ClockLimits(1996800,2246400,525))
