@@ -38,9 +38,20 @@ LZ4_FRAME_MAGIC = b"\x04\x22\x4d\x18"
 _ROOT_PATCH_MARKERS = (b"magisk", b"kernelsu", b"ksu_", b"apatch")
 
 
-def _lz4_decompress_block(src: bytes, max_out: int = 128 << 20) -> bytes:
-    """Pure-Python LZ4 raw block decompressor (zero third-party deps)."""
-    out = bytearray()
+def _lz4_decompress_block(
+    src: bytes,
+    out: bytearray,
+    max_out: int = 128 << 20,
+    *,
+    independent: bool = True,
+) -> None:
+    """Pure-Python LZ4 raw block decompressor appending in-place to ``out`` (zero third-party deps).
+
+    When ``independent=True`` (LZ4 Legacy or LZ4 Frame with FLG B.Indep=1), match offsets are
+    bounded by the current block. When ``independent=False`` (LZ4 Frame with B.Indep=0), matches
+    may reference previously decoded bytes in ``out`` across block boundaries (64 KiB window).
+    """
+    block_start = len(out)
     pos = 0
     n = len(src)
     while pos < n:
@@ -58,17 +69,18 @@ def _lz4_decompress_block(src: bytes, max_out: int = 128 << 20) -> bytes:
                     break
         if pos + lit_len > n:
             raise ValueError("Truncated LZ4 literals")
+        if len(out) + lit_len > max_out:
+            raise ValueError("LZ4 block exceeds output limit")
         out.extend(src[pos : pos + lit_len])
         pos += lit_len
-        if len(out) > max_out:
-            raise ValueError("LZ4 block exceeds output limit")
         if pos >= n:
             break
         if pos + 2 > n:
             raise ValueError("Truncated LZ4 match offset")
         offset = src[pos] | (src[pos + 1] << 8)
         pos += 2
-        if offset == 0 or offset > len(out):
+        avail = (len(out) - block_start) if independent else len(out)
+        if offset == 0 or offset > avail:
             raise ValueError("Invalid LZ4 match offset")
         match_len = (token & 0x0F) + 4
         if (token & 0x0F) == 15:
@@ -90,7 +102,6 @@ def _lz4_decompress_block(src: bytes, max_out: int = 128 << 20) -> bytes:
             for _ in range(match_len):
                 out.append(out[start])
                 start += 1
-    return bytes(out)
 
 
 def _decompress_lz4_kernel(blob: bytes, max_out: int = 128 << 20) -> bytes:
@@ -108,7 +119,7 @@ def _decompress_lz4_kernel(blob: bytes, max_out: int = 128 << 20) -> bytes:
                 continue
             if pos + blk_sz > n:
                 raise ValueError("Truncated LZ4 legacy block")
-            out.extend(_lz4_decompress_block(blob[pos : pos + blk_sz], max_out=max_out - len(out)))
+            _lz4_decompress_block(blob[pos : pos + blk_sz], out, max_out=max_out, independent=True)
             pos += blk_sz
             if len(out) > max_out:
                 raise ValueError("LZ4 legacy stream exceeds limit")
@@ -123,9 +134,12 @@ def _decompress_lz4_kernel(blob: bytes, max_out: int = 128 << 20) -> bytes:
         if flg & 0x01:  # dict id present
             pos += 4
         pos += 1  # header checksum byte
+        n = len(blob)
+        if pos > n:
+            raise ValueError("Truncated LZ4 frame header")
+        blk_indep = bool(flg & 0x20)
         has_blk_cksum = bool(flg & 0x10)
         out = bytearray()
-        n = len(blob)
         while pos + 4 <= n:
             raw_sz = struct.unpack_from("<I", blob, pos)[0]
             pos += 4
@@ -140,9 +154,11 @@ def _decompress_lz4_kernel(blob: bytes, max_out: int = 128 << 20) -> bytes:
             if has_blk_cksum:
                 pos += 4
             if uncompressed:
+                if len(out) + len(chunk) > max_out:
+                    raise ValueError("LZ4 frame stream exceeds limit")
                 out.extend(chunk)
             else:
-                out.extend(_lz4_decompress_block(chunk, max_out=max_out - len(out)))
+                _lz4_decompress_block(chunk, out, max_out=max_out, independent=blk_indep)
             if len(out) > max_out:
                 raise ValueError("LZ4 frame stream exceeds limit")
         return bytes(out)

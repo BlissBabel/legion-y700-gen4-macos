@@ -3298,6 +3298,81 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "插上充电器即可立即开始"):
                     ENG.run_on_device_install(cfg)
 
+    def test_p1_b_lz4_frame_dependent_blocks_and_p2_a_ui_done_screen(self) -> None:
+        """P1-B: LZ4 Frame with B.Indep=0 (dependent blocks) supports cross-block 64 KiB back-refs;
+        P2-A: ui.c dynamically formats A/B slot warning & renders recovery_hint on install/deep-clean."""
+        import struct
+        import elden_boot_image as ebi
+        from elden_wizard.backup import classify_boot_image_content
+
+        # 1. Build a 2-block LZ4 Frame where Block 2 back-references bytes decoded in Block 1
+        blk1_raw = bytearray(128)
+        blk1_raw[56:60] = b"ARMd"
+        blk1_raw[64:80] = b"ELDEN_CROSS_BLK!"
+        # Block 2: 2 literals ("XY") + match referencing offset 66 (64 bytes back into blk1_raw[64:80]), len 16
+        # After 2 literals, len(out) = 130; start = 130 - 66 = 64 -> blk1_raw[64:80] == b"ELDEN_CROSS_BLK!"
+        blk2_comp = bytes([
+            (2 << 4) | 12,  # lit_len=2, match_len=12+4=16
+            ord("X"), ord("Y"),
+            66 & 0xFF, (66 >> 8) & 0xFF,  # offset=66 > 2 (crosses into block 1!)
+        ])
+        expected_raw = bytes(blk1_raw) + b"XY" + b"ELDEN_CROSS_BLK!"
+
+        def _make_lz4_frame(flg_byte: int) -> bytes:
+            hdr = ebi.LZ4_FRAME_MAGIC + bytes([flg_byte, 0x40, 0x00])  # FLG, BD, HC
+            b1 = struct.pack("<I", 0x80000000 | len(blk1_raw)) + bytes(blk1_raw)  # uncompressed block 1
+            b2 = struct.pack("<I", len(blk2_comp)) + blk2_comp                    # compressed block 2
+            end = struct.pack("<I", 0)
+            return hdr + b1 + b2 + end
+
+        # Dependent blocks (FLG=0x40, B.Indep=0) MUST decompress cleanly and classify as stock_android
+        dep_stream = _make_lz4_frame(0x40)
+        self.assertEqual(ebi._decompress_lz4_kernel(dep_stream), expected_raw)
+
+        # Independent blocks (FLG=0x60, B.Indep=1) MUST reject cross-block offset
+        indep_stream = _make_lz4_frame(0x60)
+        with self.assertRaisesRegex(ValueError, "Invalid LZ4 match offset"):
+            ebi._decompress_lz4_kernel(indep_stream)
+
+        with tempfile.TemporaryDirectory() as td:
+            boot_p = Path(td) / "lz4_dep_boot.img"
+            hdr = bytearray(4096)
+            struct.pack_into("<8sIIII", hdr, 0, b"ANDROID!", len(dep_stream), 0, 0, 1584)
+            struct.pack_into("<I", hdr, 40, 4)
+            boot_p.write_bytes(bytes(hdr) + dep_stream)
+            cls = classify_boot_image_content(boot_p)
+            self.assertEqual(cls["kind"], "stock_android")
+            self.assertEqual(cls["kernel_compression"], "lz4")
+
+        # 2. P2-A: server emits recovery_hint only when Android userdata may be shrunk/rebuilt,
+        #    respects en/zh language, and ui.c dynamically formats slot warning & renders recovery_hint.
+        server = _load("elden_setup_server_p2a", "scripts/installer/elden_setup_server.py")
+        srv = server.EldenSetupServer(lambda line: None, async_net=False)
+        for mode, layout, lang, expect_hint in (
+            ("install", "android-macos", "zh", True),
+            ("deep-clean-install", "android-linux-macos", "en", True),
+            ("install", "macos-only", "zh", False),
+            ("update", "android-macos", "zh", False),
+            ("reinstall-macos", "android-macos", "zh", False),
+        ):
+            srv.mode = mode
+            srv.layout = layout
+            srv.lang = lang
+            with mock.patch.object(server.engine, "run_on_device_install", return_value={"slot": "b", "slot_marked": True}):
+                srv._run_install()
+            done = srv.current()
+            self.assertEqual(done["layout"], layout)
+            if expect_hint:
+                self.assertIn("fastboot -w", done["recovery_hint"])
+            else:
+                self.assertEqual(done["recovery_hint"], "")
+
+        ui_src = (REPO_ROOT / "scripts/builder/elden-ui/ui.c").read_text(encoding="utf-8")
+        self.assertIn("%c 槽未标记为启动成功", ui_src)
+        self.assertIn("Slot %c was not marked successful", ui_src)
+        self.assertIn('jstr(m, "slot")', ui_src)
+        self.assertIn('jstr(m, "recovery_hint")', ui_src)
+
 
 if __name__ == "__main__":
     unittest.main()
