@@ -195,6 +195,12 @@ python3 scripts/elden_gpt_carve.py --gpt-main <备份的gpt_main0.bin> --inspect
 ### 5.1 远程诊断（按需）
 在平板 macOS「系统设置 → 通用 → 共享」打开 **远程登录（SSH）**，确认局域网 IP `<tablet-lan-ip>`。开启 SSH 后，AI 可直接远程完成工具箱安装、日志抓取、参数修复与紧急系统切换，**极大降低触控操作或锁屏卡死的风险**。
 
+> **无 Wi-Fi / 手机热点 AP 隔离 / 未开 SSH 时的带外通道要点**（完整排障见 [`TROUBLESHOOTING.md §8.1`](TROUBLESHOOTING.md#windows-usb-serial-ssh)）：
+> 1. **按 USB ID 认设备**：将平板**长边 USB-C 口**直连电脑，按 `VID_1209&PID_0001` 锁定 Y700（避免误操同机其他 Android 设备或猜热点网段 IP）。
+> 2. **Windows 双 `COMx` 串口探针**：Windows 下 `ERHAIDBG1`（只读内核日志）与 `ERHAIDBG3`（免密 root shell）均枚举为 `COMx`；打开串口必须置位 **`DtrEnable=true`、`RtsEnable=true`**（115200 8N1），再逐口发 `echo` 探针识别 root shell；若卡在 `pipe>` / `quote>` 提示符，发 `Ctrl+C`（`0x03`）+ 回车恢复。
+> 3. **串口拉起 SSH 与动态 NCM IP**：未开远程登录时可在 `ERHAIDBG3` 执行 `launchctl load -w /System/Library/LaunchDaemons/ssh.plist`；USB NCM 的 IPv4（`169.254.x.x`）**每次重启都会变**，切勿写死 IP 或写死 `en1`，应每次经串口查 `ifconfig`（或走固定 IPv6 `fe80::50:49ff:fe41:4e02%<if>`）。
+> 4. **Windows PowerShell → SSH 防吃引号**：多层转义易断，复杂命令统一本地 base64 编码后走 `echo <b64> | base64 -d | bash -l`。
+
 ### 5.2 安装完整配套工具箱、启用触控锁屏与配置权限
 新装用户先打开内置工具箱，按需安装组件。老用户按「老用户升级与下载排障」操作。需要从完整工具包批量安装时，可在解压目录选择以下命令。
 ```bash
@@ -207,12 +213,12 @@ bash tools/install_elden_toolkit.sh --install all --autostart
 > **关于 `EldenUnlock`（`unlock`）的安全机制**：安装 `unlock` 本身**默认不强制改写系统 AuthorizationDB**；在打开 `/Applications/EldenUnlock.app` 首次设置触控 PIN / 图案后才会安全启用自绘锁屏，并在应用内提供带密码校验的随时开关（也可随时通过 `/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh` 回退到原生锁屏）。最新版已自动在 LoginWindow 侧抑制原生无障碍键盘叠加（Pitfall #123）。
 
 随后必须完成 **TCC 权限授权、触控锁屏启用与软键盘切换**：
-1. **优先用 `EldenToolbox.app` 自检权限**：打开 `/Applications/EldenToolbox.app` 一键检查各组件权限与状态，或在「系统设置 → 隐私与安全性 → **辅助功能** / **输入监控** / **系统与 App 保护覆盖**」中点击 `+` 号加入 `/Applications/Elden*.app` 并开启开关（AI 可通过 SSH 运行 `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"` 直接把设置页弹到平板前台）。
-2. **SSH 下重启 GUI App 的正确姿势**：SSH 会话中直接 `open -a` 容易报 `-600`，改用 `launchctl kickstart -k gui/$(id -u)/<LaunchAgentLabel>` 刷新生效。
+1. **优先用 `EldenCenter` / `EldenToolbox` 自检权限**：打开工具箱一键检查各组件权限与状态，或在「系统设置 → 隐私与安全性 → **系统与 App 保护覆盖**（macOS 27.3 中原「辅助功能」）/ **输入监控**」中点击 `+` 号加入对应 App 并开启开关（旧版分体工具升级换签名后须**先 `-` 移除旧条目再 `+` 重加**；AI 可通过 SSH 运行 `open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"` 直接把设置页弹到平板前台）。
+2. **SSH 下重启 GUI App 的正确姿势**：SSH 会话中直接 `open -a` 容易报 `-600`，改用 `launchctl kickstart -k gui/$(id -u)/<LaunchAgentLabel>` 刷新生效；修改锁屏/自动登录配置后**不要**用 `launchctl bootout gui/501` 试图“重新自动登录”（无效且会踢断会话），直接重启即可。
 3. **关闭原生黑色无障碍键盘的安全红线**：
    - `EldenKeyboard` 属于用户级进程，macOS 原生 LoginWindow 锁屏界面无法拉起它；而苹果自带的无障碍键盘（`Assistive Control`）仅用于装机兜底，在横屏下不便日常使用。
    - **严禁在「未启用 `EldenUnlock` 且开启锁屏密码」的情况下关闭原生无障碍键盘**，否则平板一旦锁屏将没有任何软键盘可输入密码！
-   - 正确顺序：**先在桌面确认 `EldenKeyboard` 正常弹出打字，再打开 `EldenUnlock.app` 设好触控 PIN/图案并启用自绘锁屏**（开启后系统会自动抑制 LoginWindow 的无障碍键盘）；仅在已启用 `EldenUnlock`（或用户明确关闭锁屏密码 / 仅外接实体键盘）的前提下，才关闭桌面侧的原生无障碍键盘（`virtualKeyboardOnOff = 0` 并结束 `Assistive Control`）。
+   - 正确顺序：**先在桌面确认 `EldenKeyboard` 正常弹出打字，再打开 `EldenUnlock.app` 设好触控 PIN/图案并启用自绘锁屏**（开启后系统会自动抑制 LoginWindow 的无障碍键盘）；仅在已启用 `EldenUnlock`（或用户明确关闭锁屏密码 / 仅外接实体键盘）的前提下，才关闭桌面侧的原生无障碍键盘——注意 `virtualKeyboardOnOff` 属**当前登录用户域** `com.apple.universalaccess`（勿在 root 串口误写到 `/var/root`），且必须**先 `pkill -9 -x "Assistive Control"`（`SIGKILL`，Pitfall #16）再写 `false`**，避免进程在 `SIGTERM` 退出时回写 `1`。
 
 ### 5.3 首次切回 Android 对齐缩容分区（仅含 Android 的双/三系统需要）
 1. 在顶部 `EldenStatus` 菜单栏选择切回 Android 并重启，或在终端/SSH 执行（`boot-switch` 仅设置下次启动目标，**必须随后执行 `sudo reboot` 重启**）：
@@ -269,7 +275,7 @@ bash tools/install_elden_toolkit.sh --install all --autostart
 | 故障现象 / 日志签名 | 根因 | AI 诊断与修复动作 |
 | --- | --- | --- |
 | **插着快充头依然充不进电甚至净放电** | 常见于**长边连着电脑 USB 口**（仅 5V / 500–900 mA）同时短边插快充头，高通 ADSP 强制「长边优先」取电导致短边不供电；或开启了固件 80% 限充 | 运行 `ioreg -rc ErhaiPower` 核查功率与 `FirmwareChargeCtrlEnable`；拔掉连电脑的 USB 线，单口直插 PD 快充（调试传文件改用 Wi-Fi SSH + 单口 PD 快充）。详见 [`TROUBLESHOOTING.md §8`](TROUBLESHOOTING.md#dual-usbc-charging) |
-| **锁屏后点密码框弹不出软键盘** | `EldenKeyboard` 是用户级进程，原生 LoginWindow 无法拉起它；常见于未安装/未启用 `EldenUnlock` 却提前关闭了原生无障碍键盘 | **不要直接强刷**：通过 SSH 连入平板安装并启用最新 `EldenUnlock`（`bash tools/install_elden_toolkit.sh --install unlock` 并在 `EldenUnlock.app` 设 PIN/图案），或临时关闭锁屏密码 / 外接 USB 键盘解锁；必要时可 `sudo /usr/local/bin/boot-switch next android && sudo reboot` 切回 Android |
+| **锁屏后点密码框弹不出软键盘** | `EldenKeyboard` 是用户级进程，原生 LoginWindow 无法拉起它；常见于未安装/未启用 `EldenUnlock` 却提前关闭了原生无障碍键盘 | **不要直接强刷**：通过 SSH（或长边 `ERHAIDBG3` 串口）连入平板安装并启用最新 `EldenUnlock`，或在串口急救执行 `defaults delete /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked && sync && shutdown -r now`（**勿用** `launchctl bootout gui/501`，改完直接重启；亦可外接 USB 键盘解锁或 `sudo /usr/local/bin/boot-switch next android && sudo reboot` 切回 Android）。详见 [`TROUBLESHOOTING.md §8.1`](TROUBLESHOOTING.md#windows-usb-serial-ssh) |
 | **息屏/休眠唤醒有背光黑屏或异常硬重启** | 休眠唤醒链路、显示拓扑切换、旧版内核仅息屏触发 `DW forceIdle`（Pitfall #152，已在 `v1.0.6` 修复）或外设睡眠状态异常 | 重新开机进桌面后**第一时间**跑 `sudo bash scripts/collect_blackbox_logs.sh` 导出三大硬件黑匣子（`sm8750_last_reset` / `sm8750_last_panic` / `sm8750_last_console`）；无法进桌面时通过长边口连接 `ERHAIDBG1` / `ERHAIDBG3` 实时硬件串口取日志（见 [`USB_HOST_DEBUG_SPEC.md`](USB_HOST_DEBUG_SPEC.md) 与 [`TROUBLESHOOTING.md §4`](TROUBLESHOOTING.md#sleep-powerkey-bt)） |
 | **Wi-Fi 连不上部分 Wi-Fi 6 / HE160 路由或连上后断流假死**（Pitfall #140 / #154 / #155） | 旧版驱动在低 ACK 踢出后 TX 停滞、EAPOL M4 与密钥乱序或 HE160 / 5 GHz 能力协商不兼容 | 升级至包含最新 `Sm8750Wifi` 修复的内核，复现时跑 `sudo bash scripts/collect_blackbox_logs.sh` 留存日志（详见 [`TROUBLESHOOTING.md §10`](TROUBLESHOOTING.md#wifi-compat)） |
 | **自动旋转与自动亮度失效**（Pitfall #82） | `macos_esp` 缺少 `EFI/DARWIN/erhai-sensors.pack` | 用 `ioreg -rc Sm8750Sensors -d 1` 确认 `sm8750-sensors-pack`；按 [`TROUBLESHOOTING.md §7.5`](TROUBLESHOOTING.md#fresh-install-sensors-pack) 在 macOS 机内原地补写（免 9008、不动系统盘） |
@@ -278,9 +284,10 @@ bash tools/install_elden_toolkit.sh --install all --autostart
 ### 6.4 恢复原厂 Android 引导与分区表
 恢复引导和恢复分区布局是两项独立操作。回写原厂分区表会改变多系统分区的可访问性。仅在明确要求恢复原厂布局时，核对本机成对备份及全部预演目标。
 ```bash
-# 1. AOSP testkey 原厂备份（.096 / .073 / .063）：
+# 1. AOSP testkey 原厂备份（.096 默认 rb=0；若 .073 / .063 或 testkey 改包为 rb=1738713600，请追加 --expected-rollback-index 1738713600）：
 scripts/restore_android_boot.sh \
   --boot-img <原厂boot_a.img> \
+  [--expected-rollback-index 1738713600] \
   --restore-gpt <原厂gpt_main0.bin> \
   --gpt-backup <原厂gpt_backup0.bin>
 

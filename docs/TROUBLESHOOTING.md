@@ -17,14 +17,14 @@
 | §4 | 休眠硬重启、电源键不息屏与蓝牙外设排查（Issue #3） | `#19`, `#63`, `#64`, `#66`, `#113`, `#114` … | [直达](#sleep-powerkey-bt) |
 | §5 | 禁装模块与 `boot-args` 拼写门禁 | — | [直达](#banned-modules) |
 | §6 | 进 9008、快速重启脱困与无损还原原厂安卓 | — | [直达](#recovery) |
-| §6.1 | 刷机中途出现「快速无限重启、无法长按关机、进不去 9008」怎么脱困？（Pitfall #78） | `#7`, `#71`, `#77`, `#78` | L187 |
-| §6.2 | 进 9008 后一键无损还原原厂安卓 | — | L207 |
+| §6.1 | 刷机中途出现「快速无限重启、无法长按关机、进不去 9008」怎么脱困？（Pitfall #78） | `#7`, `#71`, `#77`, `#78` | L188 |
+| §6.2 | 进 9008 后一键无损还原原厂安卓 | — | L208 |
 | §6.3 | 电脑端向导与 9008 握手常见报错（Pitfall #124 / #131 / #139 / #148） | `#124`, `#131`, `#139`, `#148` | [直达](#wizard-and-9008-errors) |
 | §7 | 首次装机黑屏拒挂系统盘与条纹花屏滚代码排查 | — | [直达](#stage2b-store-and-uefi-fb) |
-| §7.1 | 内核串口报 `NativeRamBlock: persistent store refused: the macos partition is sma`… | `#74`, `#118` | L235 |
-| §7.2 | 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75） | `#75` | L248 |
-| §7.3 | 进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfa… | `#76`, `#130` | L255 |
-| §7.4 | 登录后修改密码失败，日志报 `Access token exists and is already bound` / `Failed to add/u`… | `#79` | L263 |
+| §7.1 | 内核串口报 `NativeRamBlock: persistent store refused: the macos partition is sma`… | `#74`, `#118` | L236 |
+| §7.2 | 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75） | `#75` | L249 |
+| §7.3 | 进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfa… | `#76`, `#130` | L256 |
+| §7.4 | 登录后修改密码失败，日志报 `Access token exists and is already bound` / `Failed to add/u`… | `#79` | L264 |
 | §7.5 | 新装机后自动旋转与自动亮度不工作（`sm8750-sensors-pack = no pack`，Pitfall #82） | `#82` | [直达](#fresh-install-sensors-pack) |
 | §7.6 | 多系统切回原厂安卓触发 `188101c.remoteproc-spss` CrashDump（Issue #31 / Pitfall #115） | `#115` | [直达](#multiboot-spss-0700) |
 | §7.6.1 | 双系统缩容后卡拯救者安卓动画、或进 Recovery 被弹回双系统菜单怎么办？（Pitfall #156） | `#156` | [直达](#android-recovery-via-fastboot) |
@@ -33,6 +33,7 @@
 | §7.9 | 锁屏/息屏重亮后黑屏无输入界面（第三方 `LoginWindow` `VirtualDisplay` 死锁，Pitfall #157）与远程桌面延迟抖动 | `#157` | [直达](#loginwindow-virtualdisplay-and-wifi-latency) |
 | §7.10 | 机内安装器装机后 Apple ID 登录报「验证失败 发生未知错误」（缺 `EFI/DARWIN/IDENTITY.BIN`，Pitfall #158） | `#158` | [直达](#apple-id-missing-identity) |
 | §8 | 双 USB-C 口（长边 / 短边）同时连电脑与充电行为说明 | — | [直达](#dual-usbc-charging) |
+| §8.1 | Windows / 跨平台通过 USB 串口（`ERHAIDBG3`）与 USB NCM / SSH 排障 | `#16` | [直达](#windows-usb-serial-ssh) |
 | §9 | macOS 原生屏幕共享卡在“正在连接”（Issue #27） | — | [直达](#screen-sharing) |
 | §10 | Wi-Fi 连不上特定路由器或连上后假死断流（Pitfall #140 / #154 / #155） | `#140`, `#154`, `#155` | [直达](#wifi-compat) |
 | §11 | 外接显示器（DP / HDMI）分辨率、高刷与音频排障（Pitfall #112 / #125 / #126） | `#112`, `#125`, `#126` | [直达](#external-display) |
@@ -410,6 +411,26 @@ Y700 四代双 USB-C 口共享同一颗 `usb@a600000` 控制器（通过 TLMM GP
 | **长边连电脑（PC/Mac USB 数据）+ 短边插 PD 充电器** | ❌ **仅通数据，短边不供电（甚至掉电）** | **ADSP `battery_charger` 固件「长边优先」选口策略**（已在 `elden-linux` 与 macOS 实机验证）：当双口同时有外部 VBUS 输入时，ADSP 虽能在短边握手 PD 契约，但**强制只从长边（电脑 5V SDP 口）取电**；电脑 USB 口仅 100–500 mA，低于平板亮屏功耗，导致短边空插不充甚至净放电。**建议**：需要边连电脑调试/传文件边快充时，改用 **Wi-Fi SSH / SMB + 单口 68W PD 快充** |
 | **长边插 PD 充电器 + 短边连电脑** | ℹ️ **充电正常，短边暂不枚举为电脑调试口** | 当前 macOS `EldenUsbMux` 仅支持将 USB Host（接外设）切换至短边，Device 模式（`DBG1`/`DBG3`/`en1` 连电脑）目前固定绑定长边（GPIO 29 LOW） |
 
+### 8.1 Windows / 跨平台通过 USB 串口（`ERHAIDBG3`）与 USB NCM / SSH 排障 {#windows-usb-serial-ssh}
+
+在桌面未开启 Wi-Fi、手机热点存在 AP 隔离或锁屏无键盘时，可将平板**长边 USB-C 口**直连电脑，利用带外通道（`ERHAIDBG` 串口 + USB NCM 网卡）完成诊断与急救。Windows 实机排查需特别注意以下 6 个常见陷阱：
+
+1. **按 USB VID/PID 锁定平板，勿扫热点/局域网 IP 盲猜**：
+   - 同机若插着其他 Android 手机（或连着存在 AP 隔离的手机热点），切勿凭局域网 IP 或模糊设备名操作。Y700 四代进入 macOS 后枚举的 USB 调试设备固定为 **`VID_1209&PID_0001`**（包含两路 CDC-ACM 串口与一路 USB NCM 网卡）。
+2. **Windows 双 `COMx` 串口必须拉高 DTR/RTS 并用探针区分 `DBG1` / `DBG3`**：
+   - macOS 下会直接区分 `/dev/cu.usbmodemERHAIDBG1`（只读内核日志）与 `ERHAIDBG3`（免密 root shell）；但 Windows 下两路串口都只显示为普通 `COMx`（共用 `VID_1209&PID_0001`）。
+   - 用 PowerShell / `.NET SerialPort` 等脚本打开串口时，**必须显式置位 `DtrEnable=true`、`RtsEnable=true`**（115200 8N1），否则串口无输出；随后逐口发送一条 `echo` 标记探针，有命令回显的即为 `ERHAIDBG3` root shell，持续吐内核日志的为 `ERHAIDBG1`（单行发送尽量保持 `< 220` 字符）。
+3. **串口卡在 `pipe>` / `quote>` 续行提示符**：
+   - `ERHAIDBG3` 是持久化交互 shell，前一条命令若引号或管道未闭合（或被行长截断），后续输入会一直卡在 `pipe>` / `quote>` 无响应；向串口发送 **`Ctrl+C`（`0x03`）** 再补一个回车即可清空恢复。
+4. **桌面未开「远程登录」时经串口紧急拉起 `sshd`**：
+   - 在 `ERHAIDBG3` root shell 中直接执行：`launchctl load -w /System/Library/LaunchDaemons/ssh.plist`。
+5. **USB NCM 的 IPv4（`169.254.x.x`）每次重启变化 & 接口名勿写死**：
+   - Windows 收件箱 `UsbNcm` 驱动与平板建立点对点链路后，APIPA `169.254.x.x` 地址**每次重启都会变化**，且平板外接扩展坞/USB 网卡时接口名未必固定为 `en1`。每次重启后请先通过 `ERHAIDBG3` 串口扫描 `ifconfig` 中的 `169.254.` 地址（或直接使用固定 MAC 派生的链路本地 IPv6 `fe80::50:49ff:fe41:4e02%<if>`）；换 IP 或重装后用 SSH 连接可加 `-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null`（Windows 为 `NUL`）跳过主机指纹变动拦截。
+6. **Windows PowerShell → OpenSSH 多层引号被吃、偏好域混淆与 `bootout` 无效**：
+   - **防引号被吃**：PowerShell 调 `ssh` 传给远端 zsh 时引号极易在多层解析中丢失，复杂命令建议本地 base64 编码后走 `echo <b64> | base64 -d | bash -l`；Windows 无 `sshpass` 时非交互脚本可用 `SSH_ASKPASS` + `SSH_ASKPASS_REQUIRE=force`（勿将明文密码写入仓库或日志）。
+   - **偏好域勿写串（含 Pitfall #16）**：`virtualKeyboardOnOff` 位于**当前登录用户域** `com.apple.universalaccess`（在 `ERHAIDBG3` root shell 下直接运行 `defaults write` 会误写进 `/var/root` 而对桌面用户无效）；关闭 `Assistive Control` 须先 `pkill -9 -x "Assistive Control"`（`SIGKILL`）再写 `false`，防止进程在 `SIGTERM` 退出时把 `virtualKeyboardOnOff=1` 回写覆盖。
+   - **锁屏急救勿用 `launchctl bootout gui/501`**：`autoLoginUserScreenLocked` 位于**系统全局域** `/Library/Preferences/com.apple.loginwindow`；卡在锁屏无键盘时，在 `ERHAIDBG3` 串口执行 `defaults delete /Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked && sync && shutdown -r now`。**不要**使用 `launchctl bootout gui/501` 试图“免重启重新自动登录”——该命令不会触发重新自动登录，反而会踢断当前会话。
+
 ---
 
 ## 9. macOS 原生屏幕共享卡在“正在连接”（Issue #27） {#screen-sharing}
@@ -491,7 +512,7 @@ fi
   - 旧版 `EldenUnlock.app` 设完密码后不会自动切换 `system.login.console`（`AuthDB`），且未按 CFPreferences 正确抑制 LoginWindow 无障碍键盘。升级到最新版 `EldenUnlock` 后，首次设 PIN/图案会自动启用自绘锁屏并在应用内提供带密码校验的开关（也可随时运行 `/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh` 回退原生锁屏）。
   - **安全红线**：**切勿在「未启用 `EldenUnlock` 且开启了锁屏密码」时关闭系统无障碍键盘**，否则锁屏时无法弹出任何软键盘输入密码。
 - **更新工具箱组件后，辅助功能 / 输入监控等权限突然失效**：
-  - 组件重新编译签名后若身份标识（`csreq`）变化，macOS 会认为其与原 TCC 授权记录不匹配。新版 `EldenToolbox` 与 `tools/install_elden_toolkit.sh` 已支持在更新时保留既有 TCC 签名标识并主动拉起系统原生权限弹窗；如遇旧版升级遗留权限异常，打开 `EldenToolbox` 自检权限，或在「系统设置 → 隐私与安全性 → 辅助功能 / 输入监控」中移除旧项后重新添加勾选即可。
+  - 组件重新编译签名后若身份标识（`csreq`）变化，macOS 会认为其与原 TCC 授权记录不匹配。新版 `EldenCenter` / `EldenToolbox` 与 `tools/install_elden_toolkit.sh` 已支持本机证书封签以保留既有 TCC 签名标识并主动拉起系统原生权限弹窗；如遇旧版分体工具升级遗留权限异常，打开工具箱自检权限，或在「系统设置 → 隐私与安全性 → **系统与 App 保护覆盖**（macOS 27.3 中原「辅助功能」改称此名）/ 输入监控」中**先点 `-` 移除旧条目（仅勾选旧项仍会失效）再点 `+` 重新添加勾选**即可。
 
 ### 12.1 正式版旧键盘文件被拒绝，或系统和配套工具版本不一致（Pitfall #159） {#ota-release-pairing}
 
