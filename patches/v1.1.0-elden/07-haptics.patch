@@ -306,7 +306,7 @@ index 00000000..39414452
 +
 +} // namespace eldenhaptics
 diff --git a/drivers/soc/input/ErhaiButtons/ErhaiButtons.cpp b/drivers/soc/input/ErhaiButtons/ErhaiButtons.cpp
-index 153cdd88..6d495bc2 100644
+index 153cdd88..e18475c5 100644
 --- a/drivers/soc/input/ErhaiButtons/ErhaiButtons.cpp
 +++ b/drivers/soc/input/ErhaiButtons/ErhaiButtons.cpp
 @@ -36,6 +36,8 @@
@@ -411,7 +411,7 @@ index 153cdd88..6d495bc2 100644
  struct Args {
    uint32_t level;   // erhai-buttons
  };
-@@ -222,6 +310,21 @@ class ErhaiButtons : public IOService {
+@@ -222,6 +310,22 @@ class ErhaiButtons : public IOService {
    IOLock *fLock = nullptr;
    bool fRunning = false, fSleepWanted = false, fParked = false, fWentOff = false;
    uint32_t fSleeps = 0;
@@ -430,17 +430,10 @@ index 153cdd88..6d495bc2 100644
 +                                uint32_t retries, uint32_t pulses, uint32_t errs, bool logSummary);
 +  void initHaptics();
 +  void standbyHaptics();
++  IOReturn handleHapticPulse(OSNumber *num);
  
    bool probeKeys();
    bool publishButtons();
-@@ -242,6 +345,7 @@ public:
-   bool start(IOService *provider) override;
-   IOReturn setProperties(OSObject *properties) override;
-   IOReturn setPowerState(unsigned long state, IOService *device) override;
-+  IOReturn setProperties(OSObject *properties) override;
- };
- 
- OSDefineMetaClassAndStructors(ErhaiButtons, IOService)
 @@ -273,6 +377,10 @@ bool ErhaiButtons::start(IOService *provider)
    }
    thread_deallocate(thread);
@@ -452,7 +445,19 @@ index 153cdd88..6d495bc2 100644
    registerService();
    stage(6, "running: the keys go to macOS as consumer usages Power 0x30, Volume Increment 0xE9, Volume Decrement 0xEA");
    setProperty("erhai-buttons-stage", uint64_t(uint32_t(erhai_buttons_stage)), 32);
-@@ -632,6 +740,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
+@@ -501,7 +609,10 @@ void ErhaiButtons::keyThread(void *self, wait_result_t)
+ IOReturn ErhaiButtons::setProperties(OSObject *properties)
+ {
+   auto *dict = OSDynamicCast(OSDictionary, properties);
+-  auto *value = dict ? dict->getObject(kButtonsRotation) : nullptr;
++  if (!dict) return IOService::setProperties(properties);
++  if (auto *num = OSDynamicCast(OSNumber, dict->getObject("elden-haptic-pulse")))
++    return handleHapticPulse(num);
++  auto *value = dict->getObject(kButtonsRotation);
+   if (!value) return IOService::setProperties(properties);
+   auto *number = OSDynamicCast(OSNumber, value);
+   if (!number || dict->getCount() != 1) return kIOReturnBadArgument;
+@@ -632,6 +743,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
      }
      const bool parked = fParked;
      IOLockUnlock(fLock);
@@ -460,7 +465,7 @@ index 153cdd88..6d495bc2 100644
      fWentOff = true;
      note("sleep %u: %s; power key presses %u short (Sm8750Policy took %u, macOS %u), %u long", ++fSleeps,
           parked ? "the key thread is parked (the kernel reads the power key while suspended)"
-@@ -645,6 +754,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
+@@ -645,6 +757,7 @@ IOReturn ErhaiButtons::setPowerState(unsigned long state, IOService *)
    __atomic_store_n(&fSleepWanted, false, __ATOMIC_RELEASE);
    IOLockWakeup(fLock, &fSleepWanted, false);
    IOLockUnlock(fLock);
@@ -468,7 +473,7 @@ index 153cdd88..6d495bc2 100644
    return sm8750power::kAckNow;
  }
  
-@@ -691,3 +801,112 @@ void ErhaiButtons::describe(uint64_t seconds)
+@@ -691,3 +804,108 @@ void ErhaiButtons::describe(uint64_t seconds)
    }
    OSSafeReleaseNULL(interfaces);
  }
@@ -534,12 +539,8 @@ index 153cdd88..6d495bc2 100644
 +  IOLockUnlock(fHapticsLock);
 +}
 +
-+IOReturn ErhaiButtons::setProperties(OSObject *properties)
++IOReturn ErhaiButtons::handleHapticPulse(OSNumber *num)
 +{
-+  auto *dict = OSDynamicCast(OSDictionary, properties);
-+  if (!dict) return kIOReturnBadArgument;
-+  auto *num = OSDynamicCast(OSNumber, dict->getObject("elden-haptic-pulse"));
-+  if (!num) return IOService::setProperties(properties);
 +  if (!fHapticsLock) return kIOReturnNotReady;
 +  const auto req = eldenhaptics::decodePulse(num->unsigned32BitValue());
 +  if (!req.valid) return kIOReturnBadArgument;
