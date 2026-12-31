@@ -675,6 +675,7 @@ if [ -n "$KEYSTORE_CRYPTO_LIBS" ]; then
     -include drivers/common/platform/tests/KeyStoreHostFixture.h $KEYSTORE_CRYPTO_CFLAGS \
     drivers/common/platform/tests/keystore.cpp $KEYSTORE_CRYPTO_LIBS
 fi
+run_cxx platform_physical_memory -Idrivers/common/platform drivers/common/platform/tests/physical_memory_host.cpp
 run_cxx gpu_idle -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_idle.cpp
 run_cxx gpu_ceiling -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_ceiling.cpp
 run_cxx vendor_firmware_host -I"$OUT/gen-elden" -Idrivers/board/erhai/gpu -Idrivers/soc/gpu -Idrivers/soc/video -Idrivers/common/mdt -Idrivers/common/scm -Idrivers/common/include drivers/soc/gpu/tests/vendor_firmware_host.cpp
