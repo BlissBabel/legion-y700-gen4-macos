@@ -715,6 +715,25 @@ class UpdatePaths(unittest.TestCase):
             self.assertEqual(rc, 0)
             run_cmd.assert_called_once()
             self.assertEqual((self.work / "pending-restart").read_text(), "test-session-1")
+
+            # Verify Pre-release discovery via GitHub API and mirrored HTML fallback
+            api_payload = json.dumps([
+                {"tag_name": "v1.1.0-elden-draft", "draft": True, "prerelease": True},
+                {"tag_name": "v1.1.0-elden", "draft": False, "prerelease": True},
+                {"tag_name": "v1.0.6-elden", "draft": False, "prerelease": False},
+            ]).encode("utf-8")
+
+            class _FakeResp(io.BytesIO):
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            class _FakeOpener:
+                def open(self, req, timeout=10):
+                    return _FakeResp(api_payload)
+
+            with mock.patch.object(su.network, "_build_url_opener", return_value=_FakeOpener()):
+                tag, is_pre = su.resolve_latest_prerelease_tag(state)
+            self.assertEqual((tag, is_pre), ("v1.1.0-elden", True))
         finally:
             if old_gui is None:
                 os.environ.pop("ELDEN_OTA_GUI_PROGRESS", None)

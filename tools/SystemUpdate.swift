@@ -5,6 +5,7 @@ import SwiftUI
 
 struct SystemRelease: Decodable, Sendable {
     let releaseTag: String
+    let isPrerelease: Bool?
     let mirrorMode: String?
     let sumsSha256: String
     let installedSumsSha256: String?
@@ -46,9 +47,14 @@ enum UpdateSource: String, CaseIterable, Sendable, Identifiable {
 
     static let preferences = UserDefaults(suiteName: "org.elden.Updates")!
     static let key = "releaseSource"
+    static let prereleaseKey = "includePrerelease"
     static var selected: Self {
         get { Self(rawValue: preferences.string(forKey: key) ?? "") ?? .configured }
         set { preferences.set(newValue.rawValue, forKey: key) }
+    }
+    static var includePrerelease: Bool {
+        get { preferences.bool(forKey: prereleaseKey) }
+        set { preferences.set(newValue, forKey: prereleaseKey) }
     }
     var title: String {
         switch self {
@@ -354,6 +360,7 @@ private final class OtaUpdateViewModel: ObservableObject {
     @Published var phase: Phase = .checking
     @Published var release: SystemRelease?
     @Published var selectedSource: UpdateSource = UpdateSource.selected
+    @Published var includePrerelease: Bool = UpdateSource.includePrerelease
     @Published var updateUefi: Bool = false
     @Published var repairMenuMode: Bool = false
 
@@ -425,6 +432,7 @@ private final class OtaUpdateViewModel: ObservableObject {
         self.expectedUpdater = expectedUpdater
         self.completionHandler = finished
         self.selectedSource = UpdateSource.selected
+        self.includePrerelease = UpdateSource.includePrerelease
         self.repairMenuMode = false
         self.stagedReady = false
         self.isAtomicWriteLocked = false
@@ -436,15 +444,28 @@ private final class OtaUpdateViewModel: ObservableObject {
         self.currentStep = 0
         self.phase = .checking
         self.stageHeadline = "正在检查系统更新…"
-        self.stageDetail = "正在从「\(selectedSource.title)」获取最新发布清单"
+        self.stageDetail = includePrerelease
+            ? "正在从「\(selectedSource.title)」获取最新测试版与正式版清单"
+            : "正在从「\(selectedSource.title)」获取最新发布清单"
 
         activeTask?.cancel()
         activeTask = Task { [weak self] in
-            await self?.performCheck(source: self?.selectedSource ?? .configured)
+            await self?.performCheck(
+                source: self?.selectedSource ?? .configured,
+                includePrerelease: self?.includePrerelease ?? false
+            )
         }
     }
 
-    private func performCheck(source: UpdateSource) async {
+    func setIncludePrerelease(_ enabled: Bool) {
+        UpdateSource.includePrerelease = enabled
+        includePrerelease = enabled
+        guard !isBusy else { return }
+        release = nil
+        startCheck(expectedUpdater: expectedUpdater) { _ in }
+    }
+
+    private func performCheck(source: UpdateSource, includePrerelease: Bool) async {
         SystemUpdate.setChecking(true)
         var checked: SystemRelease?
         defer {
@@ -469,8 +490,13 @@ private final class OtaUpdateViewModel: ObservableObject {
         }
 
         do {
+            var checkArgs = ["--check-only"] + source.arguments
+            if includePrerelease {
+                checkArgs.append("--include-prerelease")
+            }
+            let finalCheckArgs = checkArgs
             let data = try await Task.detached {
-                try Self.runQuickCommand(Self.executable, ["--check-only"] + source.arguments)
+                try Self.runQuickCommand(Self.executable, finalCheckArgs)
             }.value
             let decoded = try SystemRelease.decode(data)
             if let reason = decoded.blocker(expectedUpdater: expectedUpdater) {
@@ -1183,6 +1209,14 @@ private struct OtaUpdateSheetView: View {
                             .background(Color.accentColor.opacity(0.14), in: Capsule())
                             .foregroundStyle(Color.accentColor)
                     }
+                    if vm.release?.isPrerelease == true {
+                        Text("测试版")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                            .foregroundStyle(.orange)
+                    }
                 }
                 HStack(spacing: 8) {
                     Text(headerSubtitle)
@@ -1271,6 +1305,8 @@ private struct OtaUpdateSheetView: View {
                 .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
             }
 
+            prereleaseToggleRow
+
             HStack {
                 if vm.release?.menuRepairAvailable == true {
                     Button("单独修复启动菜单") { vm.beginInstall(repairMenu: true) }
@@ -1325,6 +1361,8 @@ private struct OtaUpdateSheetView: View {
                     }
                 }
                 .toggleStyle(.checkbox)
+
+                prereleaseToggleRow
             }
             .padding(14)
             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
@@ -1579,6 +1617,24 @@ private struct OtaUpdateSheetView: View {
                 }
             }
         }
+    }
+
+    private var prereleaseToggleRow: some View {
+        Toggle(
+            isOn: Binding(
+                get: { vm.includePrerelease },
+                set: { vm.setIncludePrerelease($0) }
+            )
+        ) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("接收测试版（Pre-release）")
+                    .font(.system(size: 12.5))
+                Text("默认仅检测正式版；开启后可尝鲜尚未转正的预发布版本")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .toggleStyle(.checkbox)
     }
 
     private var logDrawer: some View {

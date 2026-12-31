@@ -329,12 +329,66 @@ def migration_blocker(remote: dict, live_disk: dict | None) -> str | None:
     return None
 
 
-def check_remote_release(state: WizardState, *, tag: str | None = None, ask: bool = False) -> dict[str, Any]:
+def resolve_latest_prerelease_tag(state: WizardState) -> tuple[str, bool]:
+    """Discover the newest non-draft elden release tag (including Pre-releases).
+
+    Tries the GitHub Releases API first, then falls back to scraping the mirrored
+    /releases HTML page so mainland China users without a proxy can still opt in.
+    """
+    tag_re = re.compile(r"^v[0-9]+(?:\.[0-9]+)*-elden$")
+    opener = network._build_url_opener(state)
+    api_url = f"https://api.github.com/repos/{network.GITHUB_REPO}/releases?per_page=10"
+    try:
+        req = urllib.request.Request(
+            api_url,
+            headers={"User-Agent": "elden-self-update/1.0", "Accept": "application/vnd.github+json"},
+        )
+        with opener.open(req, timeout=8) as resp:
+            items = json.loads(resp.read(1 << 20).decode("utf-8"))
+        if isinstance(items, list):
+            for rel in items:
+                if not isinstance(rel, dict) or rel.get("draft"):
+                    continue
+                t = str(rel.get("tag_name") or "")
+                if tag_re.fullmatch(t):
+                    return t, bool(rel.get("prerelease", False))
+    except Exception:
+        pass
+
+    # Fallback: mirrored GitHub releases page HTML (works through ghproxy_org / custom mirrors)
+    fallback_mode = "ghproxy_org" if state.mirror_mode == "official" else state.mirror_mode
+    page_url = network.rewrite_github_url(
+        f"https://github.com/{network.GITHUB_REPO}/releases",
+        fallback_mode,
+        state.custom_mirror_prefix,
+    )
+    req = urllib.request.Request(page_url, headers={"User-Agent": "elden-self-update/1.0"})
+    with opener.open(req, timeout=12) as resp:
+        html = resp.read(2 << 20).decode("utf-8", errors="ignore")
+    match = re.search(r"/releases/tag/(v[0-9]+(?:\.[0-9]+)*-elden)", html)
+    if not match:
+        raise RuntimeError("未能从 GitHub 发现可用的测试版 Release，请切换下载源或稍后重试。")
+    return match.group(1), True
+
+
+def check_remote_release(
+    state: WizardState,
+    *,
+    tag: str | None = None,
+    ask: bool = False,
+    include_prerelease: bool = False,
+) -> dict[str, Any]:
     """Query available release tag & PREBUILT-SHA256SUMS digest from the selected source."""
     if state.mirror_mode == "offline":
         raise RuntimeError("当前为离线模式，请切换在线源后检查系统更新。")
     rel_tag = tag or "latest"
-    if tag is None and state.mirror_mode in ("direct", "proxy"):
+    is_prerelease = False
+    if tag is None and include_prerelease:
+        rel_tag, is_prerelease = resolve_latest_prerelease_tag(state)
+        if is_prerelease and state.mirror_mode == "official":
+            # Official mirror indexes stable releases only; route prerelease checks to direct GitHub.
+            state.mirror_mode = "direct"
+    elif tag is None and state.mirror_mode in ("direct", "proxy"):
         try:
             opener = network._build_url_opener(state)
             req = urllib.request.Request(
@@ -362,6 +416,7 @@ def check_remote_release(state: WizardState, *, tag: str | None = None, ask: boo
     release_tag = remote.get("release_tag", rel_tag)
     return {
         "release_tag": release_tag,
+        "is_prerelease": is_prerelease,
         "ota_revision": remote.get("ota_revision"),
         "update_blocker": blocker,
         "mirror_mode": state.mirror_mode,
@@ -857,7 +912,12 @@ def run_self_update(args: argparse.Namespace) -> int:
         return 0 if any(r["ok"] for r in res) else 1
 
     if args.check_only:
-        info = check_remote_release(state, tag=args.release_tag, ask=True)
+        info = check_remote_release(
+            state,
+            tag=args.release_tag,
+            ask=True,
+            include_prerelease=bool(args.include_prerelease),
+        )
         print(json.dumps(info, indent=2, ensure_ascii=False))
         return 0
 
@@ -1090,6 +1150,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--work-dir", type=Path, default=DEFAULT_CACHE_ROOT, help="本地缓存与组装目录")
     ap.add_argument("--profile", default=DEFAULT_PROFILE)
     ap.add_argument("--release-tag", default=None, help="指定 Release 标签（默认最新）")
+    ap.add_argument("--include-prerelease", action="store_true", help="检查更新时包含 GitHub Pre-release 测试版")
     ap.add_argument("--mirror", choices=(*network.MIRROR_PRESETS, "official"), default=None, help="切换镜像源模式（official 为官网镜像）")
     ap.add_argument("--no-save-mirror", action="store_true", help="仅本次使用所选下载源，保留已保存的镜像设置")
     ap.add_argument("--custom-mirror", default=None, help="自定义 GitHub 加速前缀")
