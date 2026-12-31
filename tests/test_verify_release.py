@@ -3365,27 +3365,50 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         asm = importlib.util.module_from_spec(asm_spec)
         asm_spec.loader.exec_module(asm)
 
-        # Extract and execute desktop.py's _ubwc_safe_hidpi_backing from patch 08 to verify exact
-        # behavioral parity with elden-assemble-macos.py::ubwc_safe_hidpi_backing.
-        patch08 = (REPO_ROOT / "patches/v0.17.0-elden/08-build-tools-and-signing.patch").read_text(encoding="utf-8")
-        fn_lines: list[str] = []
-        in_fn = False
-        for line in patch08.splitlines():
-            if not in_fn:
-                if line == "+def _ubwc_safe_hidpi_backing(width, height):":
-                    in_fn = True
-                    fn_lines.append(line[1:])
-            else:
-                if line == "+" or (line.startswith("+") and not line.startswith("+    ")):
-                    break
-                if line.startswith("+"):
-                    fn_lines.append(line[1:])
-        self.assertTrue(fn_lines, "Failed to extract _ubwc_safe_hidpi_backing from 08-build-tools-and-signing.patch")
-        desktop_ns: dict[str, object] = {}
-        exec("\n".join(fn_lines), desktop_ns)
-        desktop_ubwc_safe = desktop_ns["_ubwc_safe_hidpi_backing"]
+        # Extract and execute desktop.py's _ubwc_safe_hidpi_backing from both v0.17.0-elden and
+        # v1.0.0-elden patch 08 to verify exact behavioral parity with elden-assemble-macos.py.
+        def _extract_desktop_fn(patch_rel: str, sig: str, *, include_context: bool = False) -> str:
+            patch_text = (REPO_ROOT / patch_rel).read_text(encoding="utf-8")
+            lines_out: list[str] = []
+            in_fn = False
+            for line in patch_text.splitlines():
+                if not in_fn:
+                    if line == f"+{sig}" or (include_context and line == f" {sig}"):
+                        in_fn = True
+                        lines_out.append(line[1:])
+                else:
+                    if line.startswith(("@@", "diff --git ")):
+                        break
+                    if include_context and line.startswith("-"):
+                        continue
+                    if not line:
+                        break
+                    prefix, rest = line[0], line[1:]
+                    if prefix == "+" or (include_context and prefix == " "):
+                        if rest == "" or (not rest.startswith(" ") and not rest.startswith("\t")):
+                            if rest.startswith("def ") or rest.startswith("class "):
+                                break
+                            if rest == "":
+                                lines_out.append("")
+                                continue
+                        lines_out.append(rest)
+                    else:
+                        break
+            return "\n".join(lines_out).rstrip() + "\n"
 
-        # Overflowing TB322FC scales must adjust identically in both implementations.
+        desktop_ubwc_fns = {}
+        for series in ("v0.17.0-elden", "v1.0.0-elden"):
+            src = _extract_desktop_fn(
+                f"patches/{series}/08-build-tools-and-signing.patch",
+                "def _ubwc_safe_hidpi_backing(width, height):",
+            )
+            self.assertIn("def _ubwc_safe_hidpi_backing", src, f"Failed to extract from {series}")
+            ns: dict[str, object] = {}
+            exec(src, ns)
+            desktop_ubwc_fns[series] = ns["_ubwc_safe_hidpi_backing"]
+        desktop_ubwc_safe = desktop_ubwc_fns["v1.0.0-elden"]
+
+        # Overflowing TB322FC scales must adjust identically across all implementations.
         self.assertEqual(asm.ubwc_required_bytes(1524, 2432) - asm.agx_min_alloc_bytes(1524, 2432), 12288)
         for raw_dim, expected_dim in (
             ((1524, 2432), (1524, 2434)),
@@ -3393,9 +3416,10 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             ((2432, 1524), (2432, 1538)),
         ):
             self.assertEqual(asm.ubwc_safe_hidpi_backing(*raw_dim), expected_dim)
-            self.assertEqual(desktop_ubwc_safe(*raw_dim), expected_dim)
+            for fn in desktop_ubwc_fns.values():
+                self.assertEqual(fn(*raw_dim), expected_dim)
 
-        # Already-safe TB322FC dimensions must remain completely unchanged in both implementations.
+        # Already-safe TB322FC dimensions must remain completely unchanged in all implementations.
         for safe_dim in (
             (1524, 2434),
             (1692, 2702),
@@ -3407,7 +3431,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             (4054, 2538),
         ):
             self.assertEqual(asm.ubwc_safe_hidpi_backing(*safe_dim), safe_dim)
-            self.assertEqual(desktop_ubwc_safe(*safe_dim), safe_dim)
+            for fn in desktop_ubwc_fns.values():
+                self.assertEqual(fn(*safe_dim), safe_dim)
 
         board_cfg = tomllib.loads((REPO_ROOT / "boards/elden/board.toml").read_text())
         display = board_cfg["display"]
@@ -3435,6 +3460,82 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
                     asm.agx_min_alloc_bytes(bw, bh),
                     f"{orientation_name} {pct}% ({bw}x{bh}) overflows macOS AGX '&BGA' UBWC 5.0 budget",
                 )
+
+        # Every explicit HiDPI logical_sizes (2x backing) and 1x low_res_sizes entry in
+        # boards/elden/board.toml must stay even, <= 4096 px, and UBWC 5.0-safe WITHOUT
+        # adjustment in BOTH portrait and landscape orientations.
+        for w_land, h_land in display["hidpi"]["logical_sizes"]:
+            self.assertEqual(w_land % 2, 0, f"HiDPI logical width {w_land} must be even")
+            self.assertEqual(h_land % 2, 0, f"HiDPI logical height {h_land} must be even")
+            for orient, (bw, bh) in (("portrait", (2 * h_land, 2 * w_land)), ("landscape", (2 * w_land, 2 * h_land))):
+                self.assertLessEqual(max(bw, bh), 4096, f"HiDPI {orient} {w_land}x{h_land} backing {bw}x{bh} > 4096")
+                self.assertEqual(
+                    asm.ubwc_safe_hidpi_backing(bw, bh),
+                    (bw, bh),
+                    f"HiDPI {orient} {w_land}x{h_land} ({bw}x{bh}) unexpectedly triggers UBWC adjustment",
+                )
+                self.assertEqual(desktop_ubwc_safe(bw, bh), (bw, bh))
+                self.assertLessEqual(asm.ubwc_required_bytes(bw, bh), asm.agx_min_alloc_bytes(bw, bh))
+        for w_land, h_land in display["hidpi"].get("low_res_sizes", []):
+            self.assertEqual(w_land % 2, 0, f"1x width {w_land} must be even")
+            self.assertEqual(h_land % 2, 0, f"1x height {h_land} must be even")
+            for orient, (bw, bh) in (("portrait", (h_land, w_land)), ("landscape", (w_land, h_land))):
+                self.assertLessEqual(max(bw, bh), 4096)
+                self.assertEqual(
+                    asm.ubwc_safe_hidpi_backing(bw, bh),
+                    (bw, bh),
+                    f"1x {orient} {w_land}x{h_land} ({bw}x{bh}) unexpectedly triggers UBWC adjustment",
+                )
+                self.assertEqual(desktop_ubwc_safe(bw, bh), (bw, bh))
+                self.assertLessEqual(asm.ubwc_required_bytes(bw, bh), asm.agx_min_alloc_bytes(bw, bh))
+
+        # Verify v1.0.0-elden desktop.py::display_override and scripts/elden-assemble-macos.py produce
+        # identical display-override.plist (including scale-resolutions) in BOTH portrait and landscape modes.
+        import os, plistlib
+        desktop_override_src = (
+            _extract_desktop_fn("patches/v1.0.0-elden/08-build-tools-and-signing.patch", "def _ubwc_safe_hidpi_backing(width, height):")
+            + "\n"
+            + _extract_desktop_fn("patches/v1.0.0-elden/08-build-tools-and-signing.patch", "def display_override(work):", include_context=True)
+        )
+        self.assertIn("def display_override", desktop_override_src)
+        override_ns: dict[str, object] = {
+            "os": os,
+            "plistlib": plistlib,
+            "struct": struct,
+            "PROJECT": REPO_ROOT,
+            "runpy": type("_MockRunpy", (), {"run_path": staticmethod(lambda _p: {"CONFIG": board_cfg})})(),
+        }
+        exec(desktop_override_src, override_ns)
+        desktop_display_override = override_ns["display_override"]
+        prev_env = os.environ.get("ELDEN_HIDPI_PORTRAIT")
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                for portrait_flag in (True, False):
+                    os.environ["ELDEN_HIDPI_PORTRAIT"] = "1" if portrait_flag else "0"
+                    plist_file, _rel_dest = desktop_display_override(td_path)
+                    got_desktop = plistlib.loads(Path(plist_file).read_bytes())
+                    got_macos = asm.build_display_override_dict(board_cfg, hidpi_portrait=portrait_flag)
+                    self.assertEqual(
+                        got_desktop,
+                        got_macos,
+                        f"v1.0.0 desktop.py vs elden-assemble-macos.py display-override.plist mismatch (portrait={portrait_flag})",
+                    )
+                    expected_hidpi = [
+                        struct.pack(">II", 2 * (h if portrait_flag else w), 2 * (w if portrait_flag else h))
+                        for w, h in display["hidpi"]["logical_sizes"]
+                    ]
+                    expected_1x = [
+                        struct.pack(">III", (h if portrait_flag else w), (w if portrait_flag else h), 1)
+                        for w, h in display["hidpi"].get("low_res_sizes", [])
+                    ]
+                    self.assertEqual(got_desktop["scale-resolutions"], expected_hidpi + expected_1x)
+                    self.assertEqual(got_desktop["DisplayProductName"], "Legion Y700 Gen 4")
+        finally:
+            if prev_env is None:
+                os.environ.pop("ELDEN_HIDPI_PORTRAIT", None)
+            else:
+                os.environ["ELDEN_HIDPI_PORTRAIT"] = prev_env
 
         # Verify tablet_selfcheck.py evaluate_refreshd_state handles dynamic 90/120/60 Hz and multi-display order.
         sc_spec = importlib.util.spec_from_file_location("tablet_selfcheck_p87", REPO_ROOT / "scripts/tablet_selfcheck.py")

@@ -10197,7 +10197,7 @@ index daaf6b6..968c4d2 100644
  TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
  MT_DRIVER = 'com.apple.driver.AppleTopCaseHIDEventDriver'
 diff --git a/tools/build-support/desktop.py b/tools/build-support/desktop.py
-index 016ebff..d43c010 100644
+index 016ebff..bdc7eb7 100644
 --- a/tools/build-support/desktop.py
 +++ b/tools/build-support/desktop.py
 @@ -25,9 +25,10 @@ BUNDLE = 'TurnipMetal.bundle'
@@ -10244,7 +10244,7 @@ index 016ebff..d43c010 100644
              raise ValueError(f'GPU firmware differs from the board pin: {src}')
          yield src, 'Library/Firmware/Adreno830/' + name
  
-@@ -137,17 +152,64 @@ def driver_firmware():
+@@ -137,20 +152,80 @@ def driver_firmware():
          pin, = [f for f in pins['file'] if f['path'] == member]
          src = board['FIRMWARE'] / member
          data = src.read_bytes()
@@ -10299,19 +10299,40 @@ index 016ebff..d43c010 100644
 +
 +
  def display_override(work):
-     """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
-     driver publishes. Each mode is the 2x backing of one size, two big-endian 32-bit numbers."""
-     hidpi = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG']['display']['hidpi']
+-    """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
+-    driver publishes. Each mode is the 2x backing of one size, two big-endian 32-bit numbers."""
+-    hidpi = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG']['display']['hidpi']
++    """The built-in panel's HiDPI and standard 1x modes from board.toml, in the override file macOS reads for the display
++    identity the driver publishes. Each HiDPI mode is an 8-byte 2x backing (UBWC 5.0-safe); each 1x mode is a 12-byte
++    entry with flag 0x1 matching Apple built-in Retina display overrides."""
++    cfg = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG']
++    hidpi = cfg['display']['hidpi']
      vendor, product = hidpi['vendor_id'], hidpi['product_id']
 -    modes = [struct.pack('>II', 2 * w, 2 * h) for w, h in hidpi['logical_sizes']]
++    portrait = os.environ.get('ELDEN_HIDPI_PORTRAIT') == '1'
 +    sizes = hidpi['logical_sizes']
-+    if os.environ.get('ELDEN_HIDPI_PORTRAIT') == '1':
++    low_res = hidpi.get('low_res_sizes', [])
++    if portrait:
 +        sizes = [(h, w) for w, h in sizes]
++        low_res = [(h, w) for w, h in low_res]
 +    modes = [struct.pack('>II', *_ubwc_safe_hidpi_backing(2 * w, 2 * h)) for w, h in sizes]
++    modes += [struct.pack('>III', *_ubwc_safe_hidpi_backing(w, h), 1) for w, h in low_res]
++    plist = {
++        'DisplayVendorID': vendor,
++        'DisplayProductID': product,
++        'DisplayProductName': cfg['adt']['product']['string']['product-name'],
++        'IOGFlags': 4,
++        'display-refresh-rate-policy': b'\x00\x00\x00\x00\x00\x00\x00\x01',
++        'scale-resolutions': modes,
++    }
      source = work / 'display-override.plist'
-     source.write_bytes(plistlib.dumps({'DisplayVendorID': vendor, 'DisplayProductID': product, 'IOGFlags': 4,
-                                        'scale-resolutions': modes}))
-@@ -183,12 +245,23 @@ def desktop_recipe(output, recipe, work, development=False):
+-    source.write_bytes(plistlib.dumps({'DisplayVendorID': vendor, 'DisplayProductID': product, 'IOGFlags': 4,
+-                                       'scale-resolutions': modes}))
++    source.write_bytes(plistlib.dumps(plist))
+     return source, f'Library/Displays/Contents/Resources/Overrides/DisplayVendorID-{vendor:x}/DisplayProductID-{product:x}'
+ 
+ 
+@@ -183,12 +258,23 @@ def desktop_recipe(output, recipe, work, development=False):
          for file, mode in runpy.run_path(str(SUPPORT / 'rotate.py'))['install_entries'](rot):
              add(file, str(file.relative_to(rot)), mode=mode)
      utilities = output / 'utilities/install'
@@ -10335,7 +10356,7 @@ index 016ebff..d43c010 100644
      for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
          target = Path('System/Library/Extensions') / BUNDLE / src.relative_to(bundle)
          add(src, str(target), mode=src.stat().st_mode & 0o777)
-@@ -202,9 +275,10 @@ def desktop_recipe(output, recipe, work, development=False):
+@@ -202,9 +288,10 @@ def desktop_recipe(output, recipe, work, development=False):
      add(PROJECT / 'image/erhai-persist.sh', 'opt/erhai/libexec/erhai-persist', mode=0o755)
      add(PROJECT / 'image/org.erhai.persist.plist', 'System/Library/LaunchDaemons/org.erhai.persist.plist')
      add(PROJECT / 'image/org.erhai.boot-healthy.plist', 'System/Library/LaunchAgents/org.erhai.boot-healthy.plist')
