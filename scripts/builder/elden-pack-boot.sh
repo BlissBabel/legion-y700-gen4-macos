@@ -54,8 +54,11 @@ if [[ -n "$ENV_SCRIPT" && -f "$ENV_SCRIPT" ]]; then
 fi
 cd "$REPO"
 # The build host can receive a plain copy of the pinned source without Git metadata.
-if [[ ! -e .git && "$(<VERSION)" == 1.0.0 ]]; then
-  export PROJECT_REVISION="${PROJECT_REVISION:-4c19514fc784}"
+if [[ ! -e .git ]]; then
+  case "$(<VERSION)" in
+    1.1.0) export PROJECT_REVISION="${PROJECT_REVISION:-7e6ee045c7da}" ;;
+    1.0.0) export PROJECT_REVISION="${PROJECT_REVISION:-4c19514fc784}" ;;
+  esac
 fi
 
 ROOT_IMAGE="${ELDEN_ROOT_IMAGE:-$OUT/desktop/volumes/disk.img}"

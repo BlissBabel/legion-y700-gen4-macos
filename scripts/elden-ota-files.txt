@@ -14,5 +14,5 @@ scripts/builder/elden-pack-prebuilt.py
 tools/EldenOta/elden-self-update.py
 config/elden_config.toml
 boards/elden
-patches/v1.0.0-elden
+patches/v1.1.0-elden
 scripts/elden_wizard

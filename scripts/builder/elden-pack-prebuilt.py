@@ -101,6 +101,8 @@ FORBIDDEN_SUBSTRINGS = (
     "erhaistatus.app",
     "org.erhai.status.plist",
     "org.erhai.osk.plist",
+    "org.erhai.touchkeyboard.plist",
+    "erhaitouchkeyboard.app",
     "erhai-osk",
     "aw88261.o",
 )
@@ -139,8 +141,10 @@ ELDEN_SKIP_UTILITIES = (
     "Library/LaunchAgents/org.erhai.cover.plist",
     "Library/LaunchAgents/org.erhai.panel-rate.plist",
     "Library/LaunchAgents/org.erhai.osk.plist",
+    "Library/LaunchAgents/org.erhai.touchkeyboard.plist",
     "Library/LaunchAgents/org.erhai.status.plist",
     "Applications/ErhaiStatus.app",
+    "Library/Input Methods/ErhaiTouchKeyboard.app",
     "usr/local/libexec/erhai-osk",
     "usr/local/bin/erhai-bt-probe",
     "usr/local/bin/erhai-abi-probe",
@@ -637,9 +641,9 @@ def pack_npu(args, cfg):
         work = Path(temp)
         out, tree = work / "out", work / "tree"
         base = hydrate_prebuilt(args.base, out, cfg)
-        if (base["upstream_commit"] != stage.BASE or base["upstream_version"] != "1.0.0"
+        if (base["upstream_commit"] != stage.BASE or base["upstream_version"] != "1.1.0"
                 or base["profile"] != DEFAULT_PROFILE or base.get("npu") or (out / NPU_OBJECT).exists()):
-            raise ValueError("need a clean matching v1.0.0 Elden prebuilt")
+            raise ValueError("need a clean matching v1.1.0 Elden prebuilt")
         stage.stage(args.repo, None, tree, False, release=True)
         objects = work / "objects"
         objects.mkdir()

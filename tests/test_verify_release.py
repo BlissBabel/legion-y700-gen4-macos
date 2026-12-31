@@ -1812,7 +1812,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_camera_wake_interlocks(self) -> None:
         """Pitfall #114. A rejected calibration read never powered the sensor."""
-        for series in ("v0.17.0-elden", "v1.0.0-elden"):
+        for series in ("v0.17.0-elden", "v1.0.0-elden", "v1.1.0-elden"):
             with self.subTest(series=series):
                 patch = vr.load_elden_patch_text(REPO_ROOT / "patches" / series)
                 camera = vr._extract_patch_section(patch, "drivers/soc/camera/EldenCamera.cpp") or ""
@@ -2538,8 +2538,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertTrue(runner.is_file(), "Missing scripts/run_upstream_host_tests.sh")
         rtxt = runner.read_text()
         self.assertIn("SPDX-License-Identifier: BSD-2-Clause-Patent", rtxt)
-        self.assertIn("4c19514fc7847b5dd0d81e6828c0347e28923fb3", rtxt)
-        self.assertIn("patches/v1.0.0-elden", rtxt)
+        self.assertIn("7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0", rtxt)
+        self.assertIn("patches/v1.1.0-elden", rtxt)
         self.assertIn("pins/turnipmetal.lock.toml", rtxt)
         for req_test in (
             "write_booster.cpp",
@@ -3400,7 +3400,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             return "\n".join(lines_out).rstrip() + "\n"
 
         desktop_ubwc_fns = {}
-        for series in ("v0.17.0-elden", "v1.0.0-elden"):
+        for series in ("v0.17.0-elden", "v1.0.0-elden", "v1.1.0-elden"):
             src = _extract_desktop_fn(
                 f"patches/{series}/08-build-tools-and-signing.patch",
                 "def _ubwc_safe_hidpi_backing(width, height):",
@@ -3627,7 +3627,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
     def test_pitfall152_policy_no_kernel_dw_force_idle_guard(self) -> None:
         """Pitfall #152: Sm8750Policy.cpp must never write IODisplayWrangler IORequestIdle from kernel_task."""
-        patch_all = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.0.0-elden")
+        patch_all = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.1.0-elden")
         self.assertEqual(vr.check_policy_no_kernel_dw_force_idle_patch(patch_all), [])
         self.assertTrue(vr.check_policy_no_kernel_dw_force_idle_patch(""))
 

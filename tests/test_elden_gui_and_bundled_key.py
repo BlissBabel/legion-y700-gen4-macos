@@ -225,7 +225,7 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn("scripts/elden_runtime.py ensure", wf_txt)
         self.assertIn("Contents/Resources/python", wf_txt)
         self.assertIn("MAC_BUNDLE_SMOKE_OK", wf_txt)
-        self.assertIn("patches/v1.0.0-elden", wf_txt)
+        self.assertIn("patches/v1.1.0-elden", wf_txt)
         self.assertIn("tools/EldenOta/elden-self-update.py", wf_txt)
         self.assertIn("ensure_patched_upstream", wf_txt)
         secret = "sample password ' $"

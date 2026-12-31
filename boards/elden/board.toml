@@ -639,7 +639,7 @@ spmi-observer = 0x0c440000
 spmi-channels = 0x0c500000
 
 [input]
-# SM8750 PMK8550 PON KPDPWR (power) + RESIN (volume).
+# SM8750 PMK8550 PON KPDPWR (power) + RESIN (volume down, physically beside power).
 pon_ppid = 0x013
 pon_power_bit = 0x80
 pon_vol_up_bit = 0x00
@@ -647,6 +647,7 @@ pon_vol_down_bit = 0x40
 gpio_ppid = 0x18d
 gpio_vol_down_bit = 0x00
 gpio_vol_up_bit = 0x01
+near_volume_bit = 0x04
 
 [boot.firmware]
 base = 0xA7000000

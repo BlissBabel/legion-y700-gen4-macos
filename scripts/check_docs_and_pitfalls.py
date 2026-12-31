@@ -712,7 +712,7 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
             cfg_boot_tokens.extend(prof.get("extra_boot_args", []))
         errors.extend(_vr.check_boot_arg_keys(cfg_boot_tokens))
 
-        for baseline in ("v0.17.0-elden", "v1.0.0-elden"):
+        for baseline in ("v0.17.0-elden", "v1.0.0-elden", "v1.1.0-elden"):
             pub_patch_dir_static = repo_root / "patches" / baseline
             if not pub_patch_dir_static.is_dir():
                 errors.append(f"Missing patch series: {baseline}")

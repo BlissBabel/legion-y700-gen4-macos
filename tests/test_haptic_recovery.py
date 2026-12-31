@@ -8,7 +8,7 @@ import unittest
 
 class HapticRecovery(unittest.TestCase):
     def test_wake(self):
-        patch = (Path(__file__).resolve().parents[1] / "patches/v1.0.0-elden/07-haptics.patch").read_text()
+        patch = (Path(__file__).resolve().parents[1] / "patches/v1.1.0-elden/07-haptics.patch").read_text()
 
         def additions(name):
             body = patch.split("+++ b/drivers/soc/input/ErhaiButtons/" + name + "\n", 1)[1]

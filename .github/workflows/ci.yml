@@ -96,7 +96,7 @@ jobs:
           clang++ --version
           python3 --version
 
-      - name: Apply patches to upstream v1.0.0 (4c19514f) & run C/C++ ASan+UBSan host tests
+      - name: Apply patches to upstream v1.1.0 (7e6ee045) & run C/C++ ASan+UBSan host tests
         run: bash scripts/run_upstream_host_tests.sh
 
   macos-tools:

@@ -1186,7 +1186,7 @@ summary = "QuickWake blanks the panel before acknowledging sleep. Keep the pendi
 enforcement = "script_and_live"
 guards = [
   "run_upstream_host_tests.sh::suite:policy_host",
-  "patches/v1.0.0-elden/05-power-charge-thermal.patch::token:quickWake();",
+  "patches/v1.1.0-elden/05-power-charge-thermal.patch::token:quickWake();",
   "tests/powerkey_wake_smoke.py::test_powerkey_wake",
 ]
 
@@ -1662,7 +1662,7 @@ enforcement = "automated_guard"
 guards = [
   "run_upstream_host_tests.sh::suite:dp_d0_host",
   "run_upstream_host_tests.sh::suite:dp_d6_handoff",
-  "patches/v1.0.0-elden/06-dp.patch::token:testHdmiFhd120()",
+  "patches/v1.1.0-elden/06-dp.patch::token:testHdmiFhd120()",
   "tools/EldenStatus/EldenStatus.swift::token:elden-dp-1080p120",
 ]
 
@@ -1676,8 +1676,8 @@ enforcement = "automated_guard"
 guards = [
   "run_upstream_host_tests.sh::suite:audio_output_volume",
   "run_upstream_host_tests.sh::suite:audio_device_controls",
-  "patches/v1.0.0-elden/04-audio-aw88461-mic.patch::token:testDisplayVolume()",
-  "patches/v1.0.0-elden/04-audio-aw88461-mic.patch::token:erhai_output_scale_display(static_cast",
+  "patches/v1.1.0-elden/04-audio-aw88461-mic.patch::token:testDisplayVolume()",
+  "patches/v1.1.0-elden/04-audio-aw88461-mic.patch::token:erhai_output_scale_display(static_cast",
 ]
 
 [[pitfalls]]
@@ -1689,8 +1689,8 @@ summary = "Issue #50 investigation. Updating the scan flag before controller ack
 enforcement = "automated_guard"
 guards = [
   "run_upstream_host_tests.sh::suite:bt_hci_shim",
-  "patches/v1.0.0-elden/06-bluetooth.patch::token:testLeReconnectScan()",
-  "patches/v1.0.0-elden/06-bluetooth.patch::token:sm8750-bt-le-reconnect",
+  "patches/v1.1.0-elden/06-bluetooth.patch::token:testLeReconnectScan()",
+  "patches/v1.1.0-elden/06-bluetooth.patch::token:sm8750-bt-le-reconnect",
   "scripts/collect_blackbox_logs.sh::token:le-reconnect",
 ]
 
@@ -1883,11 +1883,11 @@ guards = [
   "run_upstream_host_tests.sh::suite:wifi_tx_recovery_host",
   "test_prebuilt_and_macos_assembly.py::test_driver_check_distinguishes_current_build_from_legacy_archive",
   "run_upstream_host_tests.sh::token:awdl-abi.py self-test",
-  "patches/v1.0.0-elden/06-wifi.patch::token:gTxRecovery.observe",
-  "patches/v1.0.0-elden/06-wifi.patch::token:Sm8750WifiTxRecoveryV2",
-  "patches/v1.0.0-elden/06-wifi.patch::token:deadline = restartAfter;",
-  "patches/v1.0.0-elden/06-wifi.patch::token:txRecoveryDeauth",
-  "patches/v1.0.0-elden/06-wifi.patch::token:testTqmReasons",
+  "patches/v1.1.0-elden/06-wifi.patch::token:gTxRecovery.observe",
+  "patches/v1.1.0-elden/06-wifi.patch::token:Sm8750WifiTxRecoveryV2",
+  "patches/v1.1.0-elden/06-wifi.patch::token:deadline = restartAfter;",
+  "patches/v1.1.0-elden/06-wifi.patch::token:txRecoveryDeauth",
+  "patches/v1.1.0-elden/06-wifi.patch::token:testTqmReasons",
   "patches/v1.0.0-elden/06-wifi.patch::token:HiddenInterface",
   "patches/v1.0.0-elden/08-build-tools-and-signing.patch::token:Sm8750SkywalkPacketPool",
 ]
@@ -2067,7 +2067,7 @@ summary = "Calling IODisplayWrangler::setProperties(IORequestIdle=true) directly
 enforcement = "automated_guard"
 guards = [
   "patch_invariants.py::check_policy_no_kernel_dw_force_idle_patch",
-  "patches/v1.0.0-elden/05-power-charge-thermal.patch::token:userspace bridge",
+  "patches/v1.1.0-elden/05-power-charge-thermal.patch::token:userspace bridge",
   "test_verify_release.py::test_pitfall152_policy_no_kernel_dw_force_idle_guard",
 ]
 
@@ -2096,10 +2096,10 @@ summary = "A queued EAPOL M4 can be overtaken by the pairwise key command when b
 enforcement = "automated_guard"
 guards = [
   "run_upstream_host_tests.sh::suite:wifi_perf_host",
-  "patches/v1.0.0-elden/06-wifi.patch::token:+  level8Transmit();",
-  "patches/v1.0.0-elden/06-wifi.patch::token:netQueueHasHandshake(gTxQueue)",
-  "patches/v1.0.0-elden/06-wifi.patch::token:netKeysNext(gKeys, &seq, handshakePending)",
-  "patches/v1.0.0-elden/06-wifi.patch::token:testHandshakeBeforePairwiseKey",
+  "patches/v1.1.0-elden/06-wifi.patch::token:+  level8Transmit();",
+  "patches/v1.1.0-elden/06-wifi.patch::token:netQueueHasHandshake(gTxQueue)",
+  "patches/v1.1.0-elden/06-wifi.patch::token:netKeysNext(gKeys, &seq, handshakePending)",
+  "patches/v1.1.0-elden/06-wifi.patch::token:testHandshakeBeforePairwiseKey",
 ]
 
 [[pitfalls]]
@@ -2113,10 +2113,10 @@ guards = [
   "run_upstream_host_tests.sh::suite:wifi_he_assoc",
   "run_upstream_host_tests.sh::suite:wifi_assoc_host",
   "run_upstream_host_tests.sh::suite:wifi_sta_host",
-  "patches/v1.0.0-elden/06-wifi.patch::token:confirmHePeer(s)",
-  "patches/v1.0.0-elden/06-wifi.patch::token:Sm8750WifiHePeerV1",
-  "patches/v1.0.0-elden/06-wifi.patch::token:channelTupleCount",
-  "patches/v1.0.0-elden/06-wifi.patch::token:tx_max_mcs_nss",
+  "patches/v1.1.0-elden/06-wifi.patch::token:confirmHePeer(s)",
+  "patches/v1.1.0-elden/06-wifi.patch::token:Sm8750WifiHePeerV1",
+  "patches/v1.1.0-elden/06-wifi.patch::token:channelTupleCount",
+  "patches/v1.1.0-elden/06-wifi.patch::token:tx_max_mcs_nss",
   "test_prebuilt_and_macos_assembly.py::test_driver_check_distinguishes_current_build_from_legacy_archive",
 ]
 
@@ -2129,8 +2129,8 @@ summary = "Stock TB322FC GKI v4 ABL (HeaderVersion==4, IsRecoveryHasNoKernel==1)
 enforcement = "automated_guard"
 guards = [
   "run_upstream_host_tests.sh::suite:stage0_host",
-  "patches/v1.0.0-elden/08-build-tools-and-signing.patch::token:STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT",
-  "patches/v1.0.0-elden/08-build-tools-and-signing.patch::token:stage0_fdt_bootmode_ex",
+  "patches/v1.1.0-elden/08-build-tools-and-signing.patch::token:STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT",
+  "patches/v1.1.0-elden/08-build-tools-and-signing.patch::token:stage0_fdt_bootmode_ex",
   "scripts/multiboot/boot_hook_elden.py::token:STAGE0_META_FLAG_BC_REQUIRE_FORCE_NORMAL_BOOT",
   "scripts/installer/elden_on_device_engine.py::_recovery_has_no_kernel",
   "test_multiboot_toolkit.py::test_pitfall156_stage0_bootconfig_flags_and_charger_tokens",

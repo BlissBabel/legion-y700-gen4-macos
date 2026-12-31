@@ -740,7 +740,7 @@ def stage_assembly_sources(root: Path, up_repo: Path, elden_repo: Path) -> None:
     if "def write_metadata(" not in sd_txt or "def clear_store_header(" not in tb_txt:
         raise RuntimeError(
             "Upstream tree passed to --up-repo is UNPATCHED (missing Elden write_metadata / clear_store_header). "
-            "Apply patches/v1.0.0-elden to --up-repo before building elden-installer.img!"
+            "Apply patches/v1.1.0-elden to --up-repo before building elden-installer.img!"
         )
 
 

@@ -20,9 +20,9 @@ baseline_method = "GitHub API (repos/pulls/issues/contents) + upstream README/PR
 macos_repo = "legion-y700-gen4-macos"
 macos_repo_url = "https://github.com/chenyuhao0628/legion-y700-gen4-macos"
 upstream_repo = "yzddmr6/onepluspad-2pro-macos"
-upstream_pin = "4c19514fc7847b5dd0d81e6828c0347e28923fb3"
-upstream_pin_tag = "v1.0.0"
-macos_patch_series = "patches/v1.0.0-elden"
+upstream_pin = "7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0"
+upstream_pin_tag = "v1.1.0"
+macos_patch_series = "patches/v1.1.0-elden"
 linux_repo = "xiaquwan1001/lenovo-legion-y700-gen4-tb322fc-elden-linux"
 linux_report_dir = "kernel/virtualization/archive/20261219-reports-old"
 linux_decision_date = "2026-10-25"
@@ -186,7 +186,7 @@ limits = [
 # ---------------------------------------------------------------------------
 [port]
 board_manifest = "boards/elden/modules.toml"
-patch_series = "patches/v1.0.0-elden/series"
+patch_series = "patches/v1.1.0-elden/series"
 required_reuse = [
   "drivers/soc/virt/Sm8750Gunyah.cpp",
   "drivers/soc/virt/GunyahAbi.h",

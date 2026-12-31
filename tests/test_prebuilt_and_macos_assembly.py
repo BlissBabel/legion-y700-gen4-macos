@@ -205,7 +205,9 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             oneplus_files = (
                 "Library/LaunchAgents/org.erhai.pen.plist",
                 "Library/LaunchAgents/org.erhai.cover.plist",
+                "Library/LaunchAgents/org.erhai.touchkeyboard.plist",
                 "Applications/ErhaiPen.app/Contents/MacOS/ErhaiPen",
+                "Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard",
                 "usr/local/bin/erhai-pen",
                 "usr/local/libexec/erhai-cover",
             )
