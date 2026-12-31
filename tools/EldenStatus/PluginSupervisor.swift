@@ -38,15 +38,58 @@ struct PluginCircuitBreaker {
     }
 }
 
-/// Non-activating translucent HUD pill rendered by host on behalf of plugins with `ui.overlay`.
+/// Lightweight monotonic token bucket used for high-frequency Broker v2 input streams.
+struct PluginTokenBucket {
+    let capacity: Double
+    let refillPerSecond: Double
+    private var tokens: Double
+    private var lastRefill: TimeInterval
+
+    init(capacity: Double, refillPerSecond: Double, initialTime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        self.capacity = capacity
+        self.refillPerSecond = refillPerSecond
+        self.tokens = capacity
+        self.lastRefill = initialTime
+    }
+
+    mutating func consume(at now: TimeInterval, cost: Double = 1.0) -> Bool {
+        if now > lastRefill {
+            let elapsed = now - lastRefill
+            tokens = min(capacity, tokens + elapsed * refillPerSecond)
+            lastRefill = now
+        }
+        guard tokens >= cost else { return false }
+        tokens -= cost
+        return true
+    }
+}
+
+/// Non-activating translucent HUD pill rendered by host on behalf of plugins with `ui.overlay`
+/// and SlotManager non-intrusive fallback notices. Respects active `overlay.theme` and routes
+/// to a third-party `slot.overlay.hud` provider when active and not in safe mode.
 @MainActor
-private final class PluginOverlayHUD {
+final class PluginOverlayHUD {
     static let shared = PluginOverlayHUD()
+    var activeOverlayThemeProvider: (() -> OverlayThemeSpec)?
     private var panel: NSPanel?
     private var dismissTask: DispatchWorkItem?
 
     func show(_ spec: EldenPluginOverlaySpec) {
         guard !Self.isSessionLockedOrOffConsole() else { return }
+        if !PluginSupervisor.shared.slotManager.isSafeModeActive,
+           PluginSupervisor.shared.dispatchSlotEvent(
+               slot: .slotOverlayHud,
+               event: "slot.overlay.hud.show",
+               params: [
+                   "title": spec.title,
+                   "subtitle": spec.subtitle ?? "",
+                   "symbol": spec.symbol ?? "",
+                   "duration_ms": spec.durationMs ?? 1800,
+               ]
+           ) {
+            return
+        }
+        let theme = activeOverlayThemeProvider?() ?? CenterOverlayPackRegistry.activeOverlayTheme().spec
         dismissTask?.cancel()
         if panel == nil {
             let p = NSPanel(
@@ -64,23 +107,48 @@ private final class PluginOverlayHUD {
             panel = p
         }
         guard let panel else { return }
-        let vfx = NSVisualEffectView()
-        vfx.material = .hudWindow
-        vfx.blendingMode = .behindWindow
-        vfx.state = .active
-        vfx.wantsLayer = true
-        vfx.layer?.cornerRadius = 16
-        vfx.layer?.masksToBounds = true
 
+        let corner = theme.clampedCornerRadius
+        let container: NSView
+        if theme.material == "solid" {
+            let solid = NSView()
+            solid.wantsLayer = true
+            solid.layer?.cornerRadius = corner
+            solid.layer?.masksToBounds = true
+            solid.layer?.backgroundColor = (theme.background ?? .gray(0.08, 0.92)).nsColor.cgColor
+            if let br = theme.borderColor {
+                solid.layer?.borderColor = br.nsColor.cgColor
+                solid.layer?.borderWidth = 0.75
+            }
+            container = solid
+        } else {
+            let vfx = NSVisualEffectView()
+            vfx.material = (theme.material == "frosted") ? .underWindowBackground : .hudWindow
+            vfx.blendingMode = .behindWindow
+            vfx.state = .active
+            vfx.wantsLayer = true
+            vfx.layer?.cornerRadius = corner
+            vfx.layer?.masksToBounds = true
+            if let bg = theme.background {
+                vfx.layer?.backgroundColor = bg.nsColor.cgColor
+            }
+            if let br = theme.borderColor {
+                vfx.layer?.borderColor = br.nsColor.cgColor
+                vfx.layer?.borderWidth = 0.75
+            }
+            container = vfx
+        }
+
+        let isLightGlass = (theme.material == "glass" && theme.background == nil)
         let titleLbl = NSTextField(labelWithString: String(spec.title.prefix(48)))
-        titleLbl.font = .systemFont(ofSize: 14, weight: .semibold)
-        titleLbl.textColor = .labelColor
+        titleLbl.font = .systemFont(ofSize: theme.style == "card" ? 15 : 14, weight: .semibold)
+        titleLbl.textColor = isLightGlass ? .labelColor : theme.titleColor.nsColor
 
         var textStackViews: [NSView] = [titleLbl]
         if let sub = spec.subtitle, !sub.isEmpty {
             let subLbl = NSTextField(labelWithString: String(sub.prefix(80)))
             subLbl.font = .systemFont(ofSize: 11.5)
-            subLbl.textColor = .secondaryLabelColor
+            subLbl.textColor = isLightGlass ? .secondaryLabelColor : theme.subtitleColor.nsColor
             textStackViews.append(subLbl)
         }
         let textStack = NSStackView(views: textStackViews)
@@ -91,10 +159,10 @@ private final class PluginOverlayHUD {
         var rowViews: [NSView] = []
         if let sym = spec.symbol, !sym.isEmpty,
            let img = NSImage(systemSymbolName: sym, accessibilityDescription: nil)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 20, weight: .medium)) {
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: theme.style == "card" ? 24 : 20, weight: .medium)) {
             img.isTemplate = true
             let iv = NSImageView(image: img)
-            iv.contentTintColor = .controlAccentColor
+            iv.contentTintColor = isLightGlass ? .controlAccentColor : theme.accentColor.nsColor
             rowViews.append(iv)
         }
         rowViews.append(textStack)
@@ -102,27 +170,42 @@ private final class PluginOverlayHUD {
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 10
-        row.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
+        switch theme.style {
+        case "card":
+            row.edgeInsets = NSEdgeInsets(top: 18, left: 22, bottom: 18, right: 22)
+        case "bottom_bar":
+            row.edgeInsets = NSEdgeInsets(top: 8, left: 16, bottom: 8, right: 16)
+        default:
+            row.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
+        }
         row.translatesAutoresizingMaskIntoConstraints = false
-        vfx.addSubview(row)
+        container.addSubview(row)
         NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: vfx.leadingAnchor),
-            row.trailingAnchor.constraint(equalTo: vfx.trailingAnchor),
-            row.topAnchor.constraint(equalTo: vfx.topAnchor),
-            row.bottomAnchor.constraint(equalTo: vfx.bottomAnchor),
+            row.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            row.topAnchor.constraint(equalTo: container.topAnchor),
+            row.bottomAnchor.constraint(equalTo: container.bottomAnchor),
         ])
-        panel.contentView = vfx
+        panel.contentView = container
         let fitting = row.fittingSize
-        let size = NSSize(width: max(180, min(360, fitting.width)), height: max(48, fitting.height))
+        let size = NSSize(width: max(180, min(380, fitting.width)), height: max(42, fitting.height))
         if let screen = NSScreen.main ?? NSScreen.screens.first {
             let vf = screen.visibleFrame
-            let origin = NSPoint(x: vf.midX - size.width / 2, y: vf.maxY - size.height - 56)
+            let origin: NSPoint
+            switch theme.style {
+            case "card":
+                origin = NSPoint(x: vf.midX - size.width / 2, y: vf.midY - size.height / 2)
+            case "bottom_bar":
+                origin = NSPoint(x: vf.midX - size.width / 2, y: vf.minY + 36)
+            default:
+                origin = NSPoint(x: vf.midX - size.width / 2, y: vf.maxY - size.height - 56)
+            }
             panel.setFrame(NSRect(origin: origin, size: size), display: true)
         }
         panel.alphaValue = 1.0
         panel.orderFrontRegardless()
 
-        let durationSec = Double(min(5000, max(500, spec.durationMs ?? 1800))) / 1000.0
+        let durationSec = Double(min(5000, max(500, spec.durationMs ?? theme.clampedDurationMs))) / 1000.0
         let task = DispatchWorkItem { [weak self] in
             self?.panel?.orderOut(nil)
         }
@@ -186,6 +269,11 @@ final class PluginSupervisor {
         var lastControlAt: TimeInterval = -.infinity
         var pendingActionTimers: [String: DispatchWorkItem] = [:]
         var intentionallyStopped = false
+        var handshakeCompleted = false
+        var subscribedFocus = false
+        var subscribedDisplay = false
+        var keyBucket = PluginTokenBucket(capacity: 12, refillPerSecond: 60)
+        var pointerBucket = PluginTokenBucket(capacity: 40, refillPerSecond: 240)
 
         init(plugin: EldenDiscoveredPlugin) {
             self.plugin = plugin
@@ -204,6 +292,16 @@ final class PluginSupervisor {
 
     /// Host callback executing vetted allowlisted `system.control` actions.
     var systemControlHandler: ((EldenPluginSystemControlRequest) -> Result<Void, EldenPluginSystemControlGate.GateError>)?
+
+    /// Broker v2 hooks (overridable for headless unit testing without TCC).
+    var keyEventHandler: ((EldenPluginKeyEventRequest) -> Bool)?
+    var pointerEventHandler: ((EldenPluginPointerEventRequest) -> Bool)?
+    var focusProvider: (() -> EldenFocusObservation)?
+    var displayProvider: (() -> EldenDisplayObservation)?
+
+    /// SlotManager dependency & optional test override for the 3.0s startup handshake timeout.
+    var slotManager: SlotManager = .shared
+    var slotHandshakeTimeoutOverride: TimeInterval?
 
     /// Custom directory overrides for unit testing.
     var builtinDirOverride: URL?
@@ -316,6 +414,18 @@ final class PluginSupervisor {
             name: EldenPluginPaths.openPanelNotificationName,
             object: nil
         )
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleReloadNotification(_:)),
+            name: EldenPluginPaths.reloadSlotsNotificationName,
+            object: nil
+        )
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleReloadNotification(_:)),
+            name: EldenPluginPaths.safeModeNotificationName,
+            object: nil
+        )
         reloadPlugins()
     }
 
@@ -331,6 +441,13 @@ final class PluginSupervisor {
         DistributedNotificationCenter.default().removeObserver(
             self, name: EldenPluginPaths.openPanelNotificationName, object: nil
         )
+        DistributedNotificationCenter.default().removeObserver(
+            self, name: EldenPluginPaths.reloadSlotsNotificationName, object: nil
+        )
+        DistributedNotificationCenter.default().removeObserver(
+            self, name: EldenPluginPaths.safeModeNotificationName, object: nil
+        )
+        slotManager.cancelAllHandshakeTimers()
         for m in managed.values {
             stopManagedPlugin(m, clearUI: true)
         }
@@ -378,6 +495,7 @@ final class PluginSupervisor {
     }
 
     func reloadPlugins() {
+        slotManager.reloadStore()
         let discovered = EldenPluginDiscovery.discoverAll(
             builtinDir: builtinDirOverride ?? EldenPluginPaths.builtinPluginsDir,
             adminDir: adminDirOverride ?? EldenPluginPaths.adminPluginsDir,
@@ -386,9 +504,11 @@ final class PluginSupervisor {
         discoveredAll = discovered
         let store = EldenPluginTrustStore.load(from: trustFileURL)
         let activeIds = Set(discovered.map(\.id))
+        let safeMode = slotManager.isSafeModeActive
 
         // Stop plugins removed from disk.
         for (id, m) in managed where !activeIds.contains(id) {
+            slotManager.markHandshakeCompleted(for: id)
             stopManagedPlugin(m, clearUI: true)
             managed.removeValue(forKey: id)
         }
@@ -397,14 +517,31 @@ final class PluginSupervisor {
             let eval = store.effectiveTrust(for: plugin)
             let existing = managed[plugin.id]
 
-            // If manifest/entrypoint changed, restart cleanly under new validation.
+            // If manifest/files changed, restart cleanly under new validation.
             if let ex = existing, ex.plugin.manifestDigest != plugin.manifestDigest {
+                slotManager.markHandshakeCompleted(for: plugin.id)
                 stopManagedPlugin(ex, clearUI: true)
                 managed.removeValue(forKey: plugin.id)
             }
 
             let entry = managed[plugin.id] ?? ManagedPlugin(plugin: plugin)
             managed[plugin.id] = entry
+
+            // Layer 1 declarative packs (`theme_pack` / `layout_pack`) never execute code or spawn processes.
+            if !plugin.manifest.parsedKind.executesCode {
+                stopManagedPlugin(entry, clearUI: true)
+                if safeMode && plugin.source != .builtin {
+                    entry.state = .disabled
+                    entry.faultReason = "安全模式已启用（仅使用官方默认样式）"
+                } else if !eval.enabled {
+                    entry.state = .disabled
+                    entry.faultReason = nil
+                } else {
+                    entry.state = .running
+                    entry.faultReason = nil
+                }
+                continue
+            }
 
             if eval.trust != .approved {
                 stopManagedPlugin(entry, clearUI: true)
@@ -417,6 +554,16 @@ final class PluginSupervisor {
                 entry.state = .disabled
                 entry.faultReason = nil
                 entry.breaker.reset()
+                slotManager.clearFault(for: plugin.id)
+                continue
+            }
+
+            // Safe mode skips all non-builtin executable plugins immediately.
+            if safeMode && plugin.source != .builtin {
+                slotManager.markHandshakeCompleted(for: plugin.id)
+                stopManagedPlugin(entry, clearUI: true)
+                entry.state = .disabled
+                entry.faultReason = "安全模式已启用（仅运行官方默认）"
                 continue
             }
 
@@ -424,18 +571,33 @@ final class PluginSupervisor {
             let storeNonce = store.records[plugin.id]?.resetNonce
             if let storeNonce, storeNonce != entry.lastResetNonce {
                 entry.lastResetNonce = storeNonce
-                if entry.state == .faulted {
+                if entry.state == .faulted || slotManager.faultedSlotPlugins.contains(plugin.id) {
                     entry.breaker.reset()
+                    slotManager.clearFault(for: plugin.id)
                     entry.faultReason = nil
                     entry.degradedNote = nil
                     entry.state = .stopped
                 }
             }
 
-            if entry.state == .faulted {
-                // Keep faulted until explicitly reset via resetFault(pluginId:) or resetNonce / disable->enable.
+            if entry.state == .faulted || slotManager.faultedSlotPlugins.contains(plugin.id) {
+                // Keep faulted until explicitly reset via resetFaultAndRestart or resetNonce.
+                entry.state = .faulted
                 continue
             }
+
+            // Layer 3 slot providers only run when actively selected by SlotManager.
+            if plugin.manifest.parsedKind == .slotProvider, let slot = plugin.manifest.parsedSlot {
+                let activeId = slotManager.resolvedProviderId(for: slot, discovered: discovered, trustStore: store)
+                if activeId != plugin.id {
+                    slotManager.markHandshakeCompleted(for: plugin.id)
+                    stopManagedPlugin(entry, clearUI: true)
+                    entry.state = .stopped
+                    entry.faultReason = nil
+                    continue
+                }
+            }
+
             if entry.process?.isRunning != true {
                 spawnPlugin(entry)
             }
@@ -447,9 +609,13 @@ final class PluginSupervisor {
     func resetFaultAndRestart(pluginId: String) {
         guard let entry = managed[pluginId] else { return }
         entry.breaker.reset()
+        slotManager.clearFault(for: pluginId)
         entry.faultReason = nil
         entry.degradedNote = nil
         entry.state = .stopped
+        if entry.plugin.manifest.parsedKind == .slotProvider, let slot = entry.plugin.manifest.parsedSlot {
+            slotManager.select(pluginId, for: slot)
+        }
         reloadPlugins()
     }
 
@@ -477,12 +643,94 @@ final class PluginSupervisor {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: timer)
     }
 
+    var discoveredPlugins: [EldenDiscoveredPlugin] {
+        discoveredAll
+    }
+
+    func activeSlotProviderId(for slot: EldenPluginSlot) -> String {
+        let store = EldenPluginTrustStore.load(from: trustFileURL)
+        return slotManager.resolvedProviderId(for: slot, discovered: discoveredAll, trustStore: store)
+    }
+
+    @discardableResult
+    func dispatchSlotEvent(slot: EldenPluginSlot, event: String, params: [String: Any] = [:]) -> Bool {
+        let activeId = activeSlotProviderId(for: slot)
+        guard activeId != slot.defaultBuiltinId,
+              let entry = managed[activeId],
+              entry.state == .running,
+              entry.clientFD >= 0 else {
+            return false
+        }
+        sendJSON(["event": event, "params": params], to: entry.clientFD)
+        return true
+    }
+
     /// Broadcasts latest telemetry snapshot to connected plugins that declared `telemetry.read`.
     func broadcastTelemetry(_ snapshotDict: [String: Any]) {
         let payload: [String: Any] = ["event": "telemetry.update", "params": snapshotDict]
         for entry in managed.values where entry.state == .running && entry.clientFD >= 0 && entry.capabilities.contains(.telemetryRead) {
             sendJSON(payload, to: entry.clientFD)
         }
+    }
+
+    /// Broadcasts read-only focus observation (never text content) and enforces password-field fallback.
+    func broadcastFocus(_ obs: EldenFocusObservation) {
+        let trustStore = EldenPluginTrustStore.load(from: trustFileURL)
+        let activeKeyboardId = slotManager.store.activeSlots[EldenPluginSlot.slotKeyboard.rawValue]
+        let activeKeyboardPlugin = activeKeyboardId.flatMap { id in discoveredAll.first(where: { $0.id == id }) }
+        _ = slotManager.updateSecureFieldState(
+            isSecure: obs.secureInput,
+            activeKeyboardPlugin: activeKeyboardPlugin,
+            trustStore: trustStore
+        )
+        let payload: [String: Any] = ["event": "focus.changed", "params": obs.toDictionary()]
+        for entry in managed.values where entry.state == .running && entry.clientFD >= 0 && entry.capabilities.contains(.focusObserve) && entry.subscribedFocus {
+            sendJSON(payload, to: entry.clientFD)
+        }
+    }
+
+    /// Broadcasts display layout and orientation changes to subscribed `display.observe` plugins.
+    func broadcastDisplay(_ obs: EldenDisplayObservation) {
+        let payload: [String: Any] = ["event": "display.changed", "params": obs.toDictionary()]
+        for entry in managed.values where entry.state == .running && entry.clientFD >= 0 && entry.capabilities.contains(.displayObserve) && entry.subscribedDisplay {
+            sendJSON(payload, to: entry.clientFD)
+        }
+    }
+
+    static func collectCurrentFocusObservation() -> EldenFocusObservation {
+        let secure = IsSecureEventInputEnabled()
+        let bundleId = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        return EldenFocusObservation(
+            inTextField: secure,
+            secureInput: secure,
+            appBundleId: bundleId,
+            rectX: nil,
+            rectY: nil,
+            rectW: nil,
+            rectH: nil
+        )
+    }
+
+    static func collectCurrentDisplayObservation() -> EldenDisplayObservation {
+        let mainId = CGMainDisplayID()
+        let items: [EldenDisplayInfo] = NSScreen.screens.compactMap { screen in
+            guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+                return nil
+            }
+            let did = num.uint32Value
+            let bounds = CGDisplayBounds(did)
+            let rot = Int(CGDisplayRotation(did).rounded())
+            return EldenDisplayInfo(
+                displayId: did,
+                width: Int(bounds.width.rounded()),
+                height: Int(bounds.height.rounded()),
+                scale: Double(screen.backingScaleFactor),
+                rotationDeg: ((rot % 360) + 360) % 360,
+                isBuiltin: CGDisplayIsBuiltin(did) != 0,
+                isMain: did == mainId
+            )
+        }
+        return EldenDisplayObservation(displays: items)
     }
 
     // MARK: - Subprocess Management
@@ -498,14 +746,18 @@ final class PluginSupervisor {
     }
 
     private func spawnPlugin(_ entry: ManagedPlugin) {
+        guard let entryURL = entry.plugin.entrypointURL else { return }
         stopManagedPlugin(entry, clearUI: false)
         entry.intentionallyStopped = false
+        entry.handshakeCompleted = false
+        entry.subscribedFocus = false
+        entry.subscribedDisplay = false
         entry.token = randomTokenHex()
         entry.degradedNote = nil
         entry.faultReason = nil
 
         let proc = Process()
-        proc.executableURL = entry.plugin.entrypointURL
+        proc.executableURL = entryURL
         proc.arguments = entry.plugin.manifest.args ?? []
         proc.currentDirectoryURL = entry.plugin.directoryURL
 
@@ -515,6 +767,8 @@ final class PluginSupervisor {
         env["ELDEN_PLUGIN_TOKEN"] = entry.token
         env["ELDEN_PLUGIN_DIR"] = entry.plugin.directoryURL.path
         env["ELDEN_HOST_PID"] = String(getpid())
+        env["ELDEN_PLUGIN_API_VERSION"] = "2"
+        env["ELDEN_PLUGIN_SLOT"] = entry.plugin.manifest.slot ?? ""
         proc.environment = env
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
@@ -523,6 +777,8 @@ final class PluginSupervisor {
             Task { @MainActor in
                 guard let self, let entry, entry.process === terminated else { return }
                 entry.process = nil
+                entry.handshakeCompleted = false
+                self.slotManager.markHandshakeCompleted(for: entry.plugin.id)
                 self.closeClientFD(entry.clientFD)
                 entry.clientFD = -1
                 for (_, t) in entry.pendingActionTimers { t.cancel() }
@@ -536,6 +792,44 @@ final class PluginSupervisor {
                 }
 
                 let now = ProcessInfo.processInfo.systemUptime
+                if entry.plugin.manifest.parsedKind == .slotProvider,
+                   let slot = entry.plugin.manifest.parsedSlot {
+                    if let notice = self.slotManager.recordSlotCrash(
+                        pluginId: entry.plugin.id,
+                        pluginName: entry.plugin.manifest.name,
+                        slot: slot,
+                        exitCode: terminated.terminationStatus,
+                        at: now
+                    ) {
+                        entry.state = .faulted
+                        entry.statusBarSegment = nil
+                        entry.cardSpec = nil
+                        entry.panelSpec = nil
+                        entry.faultReason = notice.reason
+                        NSLog("[PluginSupervisor] slot plugin %@ faulted: %@", entry.plugin.id, notice.reason)
+                    } else {
+                        entry.state = .stopped
+                        entry.degradedNote = "插槽插件异常退出，正在重试…"
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak entry] in
+                            guard let self, let entry, self.started, !entry.intentionallyStopped,
+                                  !self.slotManager.faultedSlotPlugins.contains(entry.plugin.id),
+                                  !self.slotManager.isSafeModeActive else { return }
+                            if entry.process?.isRunning != true {
+                                let store = EldenPluginTrustStore.load(from: self.trustFileURL)
+                                let activeId = self.slotManager.resolvedProviderId(
+                                    for: slot, discovered: self.discoveredAll, trustStore: store
+                                )
+                                if activeId == entry.plugin.id {
+                                    self.spawnPlugin(entry)
+                                }
+                            }
+                        }
+                    }
+                    self.scheduleRuntimeSnapshot()
+                    self.scheduleUIUpdate()
+                    return
+                }
+
                 let tripped = entry.breaker.recordCrash(at: now)
                 if tripped {
                     entry.state = .faulted
@@ -564,6 +858,24 @@ final class PluginSupervisor {
             entry.process = proc
             entry.state = .running
             entry.lastHeartbeatAt = Date().timeIntervalSince1970
+            if entry.plugin.manifest.parsedKind == .slotProvider,
+               let slot = entry.plugin.manifest.parsedSlot {
+                let timeout = slotHandshakeTimeoutOverride ?? 3.0
+                slotManager.beginHandshakeTimer(
+                    for: entry.plugin.id,
+                    pluginName: entry.plugin.manifest.name,
+                    slot: slot,
+                    timeoutSeconds: timeout
+                ) { [weak self, weak entry] notice in
+                    guard let self, let entry else { return }
+                    self.stopManagedPlugin(entry, clearUI: true)
+                    entry.state = .faulted
+                    entry.faultReason = notice.reason
+                    NSLog("[PluginSupervisor] slot plugin %@ handshake timed out: %@", entry.plugin.id, notice.reason)
+                    self.scheduleRuntimeSnapshot(immediate: true)
+                    self.scheduleUIUpdate(immediate: true)
+                }
+            }
         } catch {
             entry.state = .faulted
             entry.faultReason = "启动失败：\(error.localizedDescription)"
@@ -573,6 +885,10 @@ final class PluginSupervisor {
 
     private func stopManagedPlugin(_ entry: ManagedPlugin, clearUI: Bool) {
         entry.intentionallyStopped = true
+        entry.handshakeCompleted = false
+        entry.subscribedFocus = false
+        entry.subscribedDisplay = false
+        slotManager.markHandshakeCompleted(for: entry.plugin.id)
         for (_, t) in entry.pendingActionTimers { t.cancel() }
         entry.pendingActionTimers.removeAll()
         if entry.clientFD >= 0 {
@@ -822,11 +1138,16 @@ final class PluginSupervisor {
             }
             clientAuthTimers.removeValue(forKey: fd)?.cancel()
             entry.clientFD = fd
+            entry.handshakeCompleted = true
             entry.lastHeartbeatAt = Date().timeIntervalSince1970
             clientPluginByFD[fd] = pluginId
+            slotManager.markHandshakeCompleted(for: pluginId)
             reply(id: reqId, ok: true, result: [
-                "host_version": "3.0.0",
+                "host_version": "3.1.0",
+                "api_version": 2,
                 "capabilities": entry.capabilities.map(\.rawValue).sorted(),
+                "slot": entry.plugin.manifest.slot ?? "",
+                "safe_mode": slotManager.isSafeModeActive,
             ], to: fd)
             scheduleRuntimeSnapshot()
             return
@@ -1030,9 +1351,218 @@ final class PluginSupervisor {
                 reply(id: reqId, ok: true, result: ["inserted_chars": cleaned.count], to: fd)
             }
 
+        case "input.key_event":
+            guard entry.capabilities.contains(.inputKeyEvent) else {
+                reply(id: reqId, ok: false, error: "capability_denied:input.key_event", to: fd)
+                return
+            }
+            let nowMono = ProcessInfo.processInfo.systemUptime
+            guard entry.keyBucket.consume(at: nowMono) else {
+                reply(id: reqId, ok: false, error: "rate_limited", to: fd)
+                return
+            }
+            let trustStore = EldenPluginTrustStore.load(from: trustFileURL)
+            let isActiveKeyboard: Bool
+            if entry.plugin.manifest.parsedKind == .slotProvider && entry.plugin.manifest.parsedSlot == .slotKeyboard {
+                let resolved = slotManager.resolvedProviderId(for: .slotKeyboard, discovered: discoveredAll, trustStore: trustStore)
+                isActiveKeyboard = (resolved == entry.plugin.id)
+            } else {
+                isActiveKeyboard = false
+            }
+            let sessionLocked = PluginOverlayHUD.isSessionLockedOrOffConsole()
+            let focusObs = focusProvider?() ?? Self.collectCurrentFocusObservation()
+            let secureInput = IsSecureEventInputEnabled()
+            let secureApproved = trustStore.isSecureFieldExplicitlyApproved(for: entry.plugin)
+            let keyCode = (params["key_code"] as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : $0.intValue }
+            switch EldenPluginKeyEventGate.validate(
+                keyCode: keyCode,
+                eventType: params["event_type"] as? String,
+                modifiers: params["modifiers"] as? [String],
+                unicode: params["unicode"] as? String,
+                sessionOnConsole: !sessionLocked,
+                screenLocked: sessionLocked,
+                isActiveKeyboardSlot: isActiveKeyboard,
+                secureEventInputEnabled: secureInput,
+                focusIsSecureField: focusObs.secureInput,
+                secureFieldExplicitlyApproved: secureApproved
+            ) {
+            case .failure(let err):
+                if err.code == "input_blocked_secure_input_fallback" {
+                    _ = slotManager.updateSecureFieldState(
+                        isSecure: true,
+                        activeKeyboardPlugin: entry.plugin,
+                        trustStore: trustStore
+                    )
+                }
+                reply(id: reqId, ok: false, error: err.code, to: fd)
+            case .success(let req):
+                if let custom = keyEventHandler {
+                    let ok = custom(req)
+                    reply(id: reqId, ok: ok, result: ["key_code": Int(req.keyCode), "event_type": req.eventType], error: ok ? nil : "key_event_failed", to: fd)
+                } else {
+                    guard AXIsProcessTrusted() || CGPreflightPostEventAccess() else {
+                        reply(id: reqId, ok: false, error: "host_missing_accessibility", to: fd)
+                        return
+                    }
+                    Self.postDefaultKeyEvent(req)
+                    reply(id: reqId, ok: true, result: ["key_code": Int(req.keyCode), "event_type": req.eventType], to: fd)
+                }
+            }
+
+        case "input.pointer_event":
+            guard entry.capabilities.contains(.inputPointerEvent) else {
+                reply(id: reqId, ok: false, error: "capability_denied:input.pointer_event", to: fd)
+                return
+            }
+            let nowMono = ProcessInfo.processInfo.systemUptime
+            guard entry.pointerBucket.consume(at: nowMono) else {
+                reply(id: reqId, ok: false, error: "rate_limited", to: fd)
+                return
+            }
+            let trustStore = EldenPluginTrustStore.load(from: trustFileURL)
+            let isActiveTrackpad: Bool
+            if entry.plugin.manifest.parsedKind == .slotProvider && entry.plugin.manifest.parsedSlot == .slotTrackpad {
+                let resolved = slotManager.resolvedProviderId(for: .slotTrackpad, discovered: discoveredAll, trustStore: trustStore)
+                isActiveTrackpad = (resolved == entry.plugin.id)
+            } else {
+                isActiveTrackpad = false
+            }
+            let sessionLocked = PluginOverlayHUD.isSessionLockedOrOffConsole()
+            func numOpt(_ key: String) -> Double? {
+                guard let n = params[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+                return n.doubleValue
+            }
+            let displayId = (params["display_id"] as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? nil : UInt32(clamping: $0.intValue) }
+            switch EldenPluginPointerEventGate.validate(
+                kind: params["kind"] as? String,
+                dx: numOpt("dx"),
+                dy: numOpt("dy"),
+                x: numOpt("x"),
+                y: numOpt("y"),
+                scrollDx: numOpt("scroll_dx"),
+                scrollDy: numOpt("scroll_dy"),
+                displayId: displayId,
+                gesture: params["gesture"] as? String,
+                sessionOnConsole: !sessionLocked,
+                screenLocked: sessionLocked,
+                isActiveTrackpadSlot: isActiveTrackpad
+            ) {
+            case .failure(let err):
+                reply(id: reqId, ok: false, error: err.code, to: fd)
+            case .success(let req):
+                if let custom = pointerEventHandler {
+                    let ok = custom(req)
+                    reply(id: reqId, ok: ok, result: ["kind": req.kind], error: ok ? nil : "pointer_event_failed", to: fd)
+                } else {
+                    guard AXIsProcessTrusted() || CGPreflightPostEventAccess() else {
+                        reply(id: reqId, ok: false, error: "host_missing_accessibility", to: fd)
+                        return
+                    }
+                    Self.postDefaultPointerEvent(req)
+                    reply(id: reqId, ok: true, result: ["kind": req.kind], to: fd)
+                }
+            }
+
+        case "focus.get":
+            guard entry.capabilities.contains(.focusObserve) else {
+                reply(id: reqId, ok: false, error: "capability_denied:focus.observe", to: fd)
+                return
+            }
+            let obs = focusProvider?() ?? Self.collectCurrentFocusObservation()
+            reply(id: reqId, ok: true, result: obs.toDictionary(), to: fd)
+
+        case "focus.subscribe":
+            guard entry.capabilities.contains(.focusObserve) else {
+                reply(id: reqId, ok: false, error: "capability_denied:focus.observe", to: fd)
+                return
+            }
+            entry.subscribedFocus = true
+            let obs = focusProvider?() ?? Self.collectCurrentFocusObservation()
+            reply(id: reqId, ok: true, result: obs.toDictionary(), to: fd)
+
+        case "focus.unsubscribe":
+            guard entry.capabilities.contains(.focusObserve) else {
+                reply(id: reqId, ok: false, error: "capability_denied:focus.observe", to: fd)
+                return
+            }
+            entry.subscribedFocus = false
+            reply(id: reqId, ok: true, to: fd)
+
+        case "display.get":
+            guard entry.capabilities.contains(.displayObserve) else {
+                reply(id: reqId, ok: false, error: "capability_denied:display.observe", to: fd)
+                return
+            }
+            let obs = displayProvider?() ?? Self.collectCurrentDisplayObservation()
+            reply(id: reqId, ok: true, result: obs.toDictionary(), to: fd)
+
+        case "display.subscribe":
+            guard entry.capabilities.contains(.displayObserve) else {
+                reply(id: reqId, ok: false, error: "capability_denied:display.observe", to: fd)
+                return
+            }
+            entry.subscribedDisplay = true
+            let obs = displayProvider?() ?? Self.collectCurrentDisplayObservation()
+            reply(id: reqId, ok: true, result: obs.toDictionary(), to: fd)
+
+        case "display.unsubscribe":
+            guard entry.capabilities.contains(.displayObserve) else {
+                reply(id: reqId, ok: false, error: "capability_denied:display.observe", to: fd)
+                return
+            }
+            entry.subscribedDisplay = false
+            reply(id: reqId, ok: true, to: fd)
+
+        case "slot.state":
+            reply(id: reqId, ok: true, result: [
+                "safe_mode": slotManager.isSafeModeActive,
+                "active_slots": slotManager.store.activeSlots,
+                "secure_field_fallback": slotManager.secureFieldFallbackActive,
+            ], to: fd)
+
         default:
             reply(id: reqId, ok: false, error: "unknown_method", to: fd)
         }
+    }
+
+    private static func sanitizeUIItem(_ item: EldenPluginUIItem) -> EldenPluginUIItem {
+        func clip(_ s: String?, _ limit: Int) -> String? {
+            guard let s else { return nil }
+            let clean = s.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
+            return clean.count <= limit ? clean : String(clean.prefix(limit))
+        }
+        let cleanSeries: [Double]? = item.series.map { raw in
+            Array(raw.filter(\.isFinite).prefix(32))
+        }
+        let cleanGrid: [EldenPluginGridButton]? = item.gridButtons.map { raw in
+            Array(raw.prefix(8).map { btn in
+                EldenPluginGridButton(
+                    id: clip(btn.id, 64) ?? "",
+                    title: clip(btn.title, 20) ?? "",
+                    symbol: clip(btn.symbol, 48),
+                    active: btn.active,
+                    tone: clip(btn.tone, 16)
+                )
+            })
+        }
+        return EldenPluginUIItem(
+            kind: item.kind,
+            id: clip(item.id, 64),
+            title: clip(item.title, 64),
+            subtitle: clip(item.subtitle, 120),
+            symbol: clip(item.symbol, 48),
+            value: clip(item.value, 64),
+            boolValue: item.boolValue,
+            intValue: item.intValue,
+            doubleValue: item.doubleValue.flatMap { $0.isFinite ? $0 : nil },
+            minValue: item.minValue.flatMap { $0.isFinite ? $0 : nil },
+            maxValue: item.maxValue.flatMap { $0.isFinite ? $0 : nil },
+            series: cleanSeries,
+            gridButtons: cleanGrid,
+            options: item.options.map { Array($0.prefix(5).compactMap { clip($0, 24) }) },
+            buttonTitle: clip(item.buttonTitle, 24),
+            tone: clip(item.tone, 16)
+        )
     }
 
     /// Clamps card item counts and field string lengths at the broker boundary to prevent UI DoS.
@@ -1042,25 +1572,12 @@ final class PluginSupervisor {
             let clean = s.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
             return clean.count <= limit ? clean : String(clean.prefix(limit))
         }
-        let items = spec.items.prefix(12).map { item in
-            EldenPluginUIItem(
-                kind: item.kind,
-                id: clip(item.id, 64),
-                title: clip(item.title, 64),
-                subtitle: clip(item.subtitle, 120),
-                symbol: clip(item.symbol, 48),
-                value: clip(item.value, 64),
-                boolValue: item.boolValue,
-                intValue: item.intValue,
-                options: item.options.map { Array($0.prefix(5).compactMap { clip($0, 24) }) },
-                buttonTitle: clip(item.buttonTitle, 24),
-                tone: clip(item.tone, 16)
-            )
-        }
+        let items = spec.items.prefix(12).map { sanitizeUIItem($0) }
         return EldenPluginCardSpec(
             title: clip(spec.title, 48) ?? "插件卡片",
             symbol: clip(spec.symbol, 48),
             placement: spec.placement,
+            tileSize: spec.resolvedTileSize.rawValue,
             items: items
         )
     }
@@ -1072,21 +1589,7 @@ final class PluginSupervisor {
             return clean.count <= limit ? clean : String(clean.prefix(limit))
         }
         let sanitizedItems: [EldenPluginUIItem]? = spec.items.map { rawItems in
-            rawItems.prefix(16).map { item in
-                EldenPluginUIItem(
-                    kind: item.kind,
-                    id: clip(item.id, 64),
-                    title: clip(item.title, 64),
-                    subtitle: clip(item.subtitle, 120),
-                    symbol: clip(item.symbol, 48),
-                    value: clip(item.value, 64),
-                    boolValue: item.boolValue,
-                    intValue: item.intValue,
-                    options: item.options.map { Array($0.prefix(5).compactMap { clip($0, 24) }) },
-                    buttonTitle: clip(item.buttonTitle, 24),
-                    tone: clip(item.tone, 16)
-                )
-            }
+            rawItems.prefix(16).map { sanitizeUIItem($0) }
         }
         return EldenPluginPanelSpec(
             title: clip(spec.title, 28) ?? "插件面板",
@@ -1096,6 +1599,89 @@ final class PluginSupervisor {
             buttonTitle: clip(spec.buttonTitle, 20),
             items: sanitizedItems
         )
+    }
+
+    private static func postDefaultKeyEvent(_ req: EldenPluginKeyEventRequest) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        var flags = CGEventFlags()
+        for m in req.modifiers {
+            switch m {
+            case "shift": flags.insert(.maskShift)
+            case "control": flags.insert(.maskControl)
+            case "option": flags.insert(.maskAlternate)
+            case "command": flags.insert(.maskCommand)
+            case "fn": flags.insert(.maskSecondaryFn)
+            case "caps": flags.insert(.maskAlphaShift)
+            default: break
+            }
+        }
+        func post(down: Bool) {
+            guard let ev = CGEvent(keyboardEventSource: src, virtualKey: req.keyCode, keyDown: down) else { return }
+            ev.flags = flags
+            if let uni = req.unicode, !uni.isEmpty {
+                var utf16 = Array(uni.utf16)
+                ev.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+            }
+            ev.post(tap: .cghidEventTap)
+        }
+        switch req.eventType {
+        case "down": post(down: true)
+        case "up": post(down: false)
+        default:
+            post(down: true)
+            post(down: false)
+        }
+    }
+
+    private static func postDefaultPointerEvent(_ req: EldenPluginPointerEventRequest) {
+        let src = CGEventSource(stateID: .hidSystemState)
+        let current = CGEvent(source: nil)?.location ?? .zero
+        var target = current
+        if req.kind == "move_abs", let x = req.x, let y = req.y {
+            var origin = CGPoint.zero
+            if let did = req.displayId {
+                origin = CGDisplayBounds(did).origin
+            }
+            target = CGPoint(x: origin.x + x, y: origin.y + y)
+        } else {
+            target = CGPoint(x: current.x + req.dx, y: current.y + req.dy)
+        }
+        switch req.kind {
+        case "move_rel", "move_abs":
+            CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: target, mouseButton: .left)?.post(tap: .cghidEventTap)
+        case "left_down":
+            CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: target, mouseButton: .left)?.post(tap: .cghidEventTap)
+        case "left_up":
+            CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: target, mouseButton: .left)?.post(tap: .cghidEventTap)
+        case "right_down":
+            CGEvent(mouseEventSource: src, mouseType: .rightMouseDown, mouseCursorPosition: target, mouseButton: .right)?.post(tap: .cghidEventTap)
+        case "right_up":
+            CGEvent(mouseEventSource: src, mouseType: .rightMouseUp, mouseCursorPosition: target, mouseButton: .right)?.post(tap: .cghidEventTap)
+        case "click":
+            CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: target, mouseButton: .left)?.post(tap: .cghidEventTap)
+            CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: target, mouseButton: .left)?.post(tap: .cghidEventTap)
+        case "double_click":
+            for clickState in Int64(1)...Int64(2) {
+                let d = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: target, mouseButton: .left)
+                d?.setIntegerValueField(.mouseEventClickState, value: clickState)
+                d?.post(tap: .cghidEventTap)
+                let u = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: target, mouseButton: .left)
+                u?.setIntegerValueField(.mouseEventClickState, value: clickState)
+                u?.post(tap: .cghidEventTap)
+            }
+        case "scroll":
+            let ev = CGEvent(
+                scrollWheelEvent2Source: src,
+                units: .pixel,
+                wheelCount: 2,
+                wheel1: Int32(req.scrollDy.rounded()),
+                wheel2: Int32(req.scrollDx.rounded()),
+                wheel3: 0
+            )
+            ev?.post(tap: .cghidEventTap)
+        default:
+            break
+        }
     }
 
     private static func triggerDefaultHaptic(_ req: EldenPluginHapticRequest) -> Bool {

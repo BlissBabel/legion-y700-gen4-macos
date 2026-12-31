@@ -359,6 +359,51 @@ assert(padResolveExternalDisplay(
     candidates: { [builtIn, virtExt, dellExt] }
 ) == 2)
 print("external display resolution checks passed")
+
+// Protocol v2 trackpad theme & gesture packs + custom taps/swipes + safe mode fallback
+let midGestures = TrackpadGesturesSpec(
+    id: "com.test.gestures", name: "Custom", description: nil,
+    tapToClick: false, twoFingerTap: "middle_click", threeFingerTap: "middle_click",
+    threeFingerSwipeLeft: "mission_control", threeFingerSwipeRight: "app_expose",
+    threeFingerSwipeUp: "key:49", threeFingerSwipeDown: "none",
+    fourFingerSwipeLeft: "space_right", fourFingerSwipeRight: "space_left",
+    fourFingerSwipeUp: "mission_control", fourFingerSwipeDown: "app_expose",
+    pointerSpeedScale: 1.5, scrollSpeedScale: 1.2
+)
+var gMid = PadGesture()
+assert(gMid.frame(CGPoint(x: 0, y: 0), ids: 1, now: 0, gestures: midGestures).isEmpty)
+assert(gMid.frame(.zero, ids: 0, now: 0.1, gestures: midGestures).isEmpty) // tap_to_click=false
+assert(gMid.frame(CGPoint(x: 0, y: 0), ids: 3, now: 1.0, gestures: midGestures).isEmpty)
+assert(gMid.frame(.zero, ids: 0, now: 1.1, gestures: midGestures) == [.middleClick])
+assert(gMid.frame(CGPoint(x: 0, y: 0), ids: 7, now: 2.0, gestures: midGestures).isEmpty)
+assert(gMid.frame(.zero, ids: 0, now: 2.1, gestures: midGestures) == [.middleClick])
+assert(gMid.frame(CGPoint(x: 0, y: 0), ids: 7, now: 3.0, gestures: midGestures).isEmpty)
+assert(gMid.frame(CGPoint(x: -120, y: 0), ids: 7, now: 3.1, gestures: midGestures) == [.swipe(126)])
+assert(gMid.frame(.zero, ids: 0, now: 3.2, gestures: midGestures).isEmpty)
+assert(gMid.frame(CGPoint(x: 0, y: 0), ids: 15, now: 4.0, gestures: midGestures).isEmpty)
+assert(gMid.frame(CGPoint(x: 120, y: 0), ids: 15, now: 4.1, gestures: midGestures) == [.swipe(123)])
+assert(gMid.frame(.zero, ids: 0, now: 4.2, gestures: midGestures).isEmpty)
+
+let padBase = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("elden-pad-pack-\(UUID().uuidString)", isDirectory: true)
+defer { try? FileManager.default.removeItem(at: padBase) }
+let padUser = padBase.appendingPathComponent("user", isDirectory: true)
+let padSlot = padBase.appendingPathComponent("slot_state.json")
+let padSafe = padBase.appendingPathComponent("safe_mode.flag")
+try! FileManager.default.createDirectory(at: padUser, withIntermediateDirectories: true)
+let builtinTrackpadPacks = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    .deletingLastPathComponent().deletingLastPathComponent()
+    .appendingPathComponent("plugins/builtin/trackpad-packs", isDirectory: true)
+try! #"{"version":2,"activeSlots":{"trackpad.theme":"org.elden.builtin.trackpad.theme.transparent","trackpad.gestures":"org.elden.builtin.trackpad.gestures.productivity"}}"#
+    .data(using: .utf8)!.write(to: padSlot)
+let loadedPad = PadPackLoader.load(builtinDir: builtinTrackpadPacks, adminDir: padUser, userDir: padUser, slotStateURL: padSlot, safeModeFlagURL: padSafe)
+assert(loadedPad.theme.id == "org.elden.builtin.trackpad.theme.transparent")
+assert(loadedPad.gestures.id == "org.elden.builtin.trackpad.gestures.productivity")
+assert(loadedPad.gestures.hasFourFingerSwipe)
+try! Data("1".utf8).write(to: padSafe)
+let safePad = PadPackLoader.load(builtinDir: builtinTrackpadPacks, adminDir: padUser, userDir: padUser, slotStateURL: padSlot, safeModeFlagURL: padSafe)
+assert(safePad.theme.id == TrackpadThemeSpec.defaultTheme.id)
+assert(safePad.gestures.id == TrackpadGesturesSpec.defaultGestures.id)
+print("trackpad theme/gesture packs and safe mode fallback passed")
 TESTS
 swiftc -warnings-as-errors "$tmp/main.swift" -o "$tmp/test"
 "$tmp/test"

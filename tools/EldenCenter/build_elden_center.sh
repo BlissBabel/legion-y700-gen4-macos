@@ -77,6 +77,28 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>NSScreenCaptureUsageDescription</key><string>仅在使用屏幕录制插件或旋转过渡视觉效果时采集屏幕画面。</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key><string>Elden 插件与主题包</string>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>CFBundleTypeExtensions</key><array><string>eldenpack</string></array>
+      <key>LSItemContentTypes</key><array><string>org.elden.pack</string></array>
+      <key>LSHandlerRank</key><string>Owner</string>
+    </dict>
+  </array>
+  <key>UTExportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key><string>org.elden.pack</string>
+      <key>UTTypeDescription</key><string>Elden 插件与主题包</string>
+      <key>UTTypeConformsTo</key><array><string>public.zip-archive</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key><array><string>eldenpack</string></array>
+      </dict>
+    </dict>
+  </array>
 </dict>
 </plist>
 PLIST
@@ -89,9 +111,9 @@ UNLOCK_DIR="$TOOLS_DIR/EldenUnlock"
 echo "==> [1/7] Compiling EldenCenter microkernel host..."
 swiftc -O -target arm64-apple-macos15.0 -sdk "$SDK" \
   -framework AppKit -framework SwiftUI -framework Foundation -framework IOKit -framework SystemConfiguration \
-  -framework Carbon -framework Security \
+  -framework Carbon -framework Security -framework CoreAudio -framework AudioToolbox \
   -import-objc-header "$TOOLS_DIR/EldenLockSwitch.h" \
-  "$TOOLS_DIR/EldenLockBackdrop.swift" "$TOOLS_DIR/EldenPluginContract.swift" "$STATUS_DIR/PluginSupervisor.swift" \
+  "$TOOLS_DIR/EldenLockBackdrop.swift" "$TOOLS_DIR/EldenPluginContract.swift" "$STATUS_DIR/CenterOverlayPacks.swift" "$STATUS_DIR/SlotManager.swift" "$STATUS_DIR/PluginSupervisor.swift" \
   "$STATUS_DIR/NPU.swift" "$STATUS_DIR/SleepPolicy.swift" "$STATUS_DIR/BootSwitch.swift" \
   "$TOOLS_DIR/SystemUpdate.swift" "$STATUS_DIR/LockWakeState.swift" "$STATUS_DIR/EldenStatus.swift" \
   -o "$APP/Contents/MacOS/EldenCenter"
@@ -108,7 +130,7 @@ swiftc -O -parse-as-library -target "$TARGET" -sdk "$SDK" \
   "$UNLOCK_DIR/Settings/SettingsSession.swift" "$UNLOCK_DIR/Settings/UnlockDigits.swift" \
   "$UNLOCK_DIR/Settings/AdminSettings.swift" "$UNLOCK_DIR/Settings/Authorization.swift" \
   "$UNLOCK_DIR/Settings/EldenUnlock.swift" "$UNLOCK_DIR/Settings/UnlockService.swift" \
-  "$UNLOCK_DIR/Plugin/EldenFaceIndicator.swift" "$UNLOCK_DIR/Plugin/EldenPatternGridView.swift" \
+  "$UNLOCK_DIR/Plugin/EldenLockscreenTheme.swift" "$UNLOCK_DIR/Plugin/EldenFaceIndicator.swift" "$UNLOCK_DIR/Plugin/EldenPatternGridView.swift" \
   -o "$APP/Contents/Helpers/EldenUnlock"
 
 echo "==> [4/7] Compiling hosted elden-pad-worker & elden-kbd-worker..."
@@ -120,6 +142,7 @@ if [ -f "$KB_DIR/EldenFullKeyboard.swift" ] && [ -f "$TOOLS_DIR/TinyASR/native.s
   cp "$tiny_src/LICENSE" "$APP/Contents/Resources/TinyASR-LICENSE.txt"
   cp "$KB_DIR/Pinyin.txt" "$KB_DIR/Lexicon-LICENSE.txt" "$APP/Contents/Resources/"
   swiftc "${tiny_flags[@]}" -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
+    "$TOOLS_DIR/EldenPluginContract.swift" "$KB_DIR/KeyboardPackEngine.swift" \
     "$KB_DIR/EldenFullKeyboard.swift" "$KB_DIR/KeyClickPlayer.swift" "$KB_DIR/FocusPolicy.swift" \
     "$KB_DIR/FocusProbe.swift" "$KB_DIR/Lexicon.swift" "$KB_DIR/Preferences.swift" \
     "$KB_DIR/DoubaoVoice.swift" "$KB_DIR/ShortcutPad.swift" "$KB_DIR/NumberPad.swift" \
@@ -132,6 +155,21 @@ fi
 echo "==> [5/7] Compiling official built-in sandboxed plugins into Contents/Resources/BuiltinPlugins..."
 BUILTIN_PLUGINS_DIR="$APP/Contents/Resources/BuiltinPlugins"
 mkdir -p "$BUILTIN_PLUGINS_DIR"
+
+for pack_group in keyboard-packs center-packs overlay-packs trackpad-packs lockscreen-packs; do
+  PACK_GROUP_SRC="$REPO_ROOT/plugins/builtin/$pack_group"
+  if [ -d "$PACK_GROUP_SRC" ]; then
+    for pack in "$PACK_GROUP_SRC"/*; do
+      [ -d "$pack" ] || continue
+      pack_dst="$BUILTIN_PLUGINS_DIR/${pack_group}-$(basename "$pack")"
+      if [ -e "$pack_dst" ]; then
+        echo "ERROR: Duplicate builtin pack destination: $pack_dst" >&2
+        exit 1
+      fi
+      cp -R "$pack" "$pack_dst"
+    done
+  fi
+done
 
 VOICE_PLUGIN_SRC="$REPO_ROOT/plugins/examples/elden-voice-input"
 if [ -f "$VOICE_PLUGIN_SRC/main.swift" ] && [ -f "$TOOLS_DIR/TinyASR/native.sh" ]; then

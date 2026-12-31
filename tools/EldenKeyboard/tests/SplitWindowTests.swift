@@ -220,6 +220,7 @@ private extension FullKeyboardCanvasView {
     func verifyLayout() {
         model.previewText = ""
         model.prefs = Preferences()
+        model.prefs.builtinPinyin = true
         model.prefs.board = .split
         model.sourceMode = .pinyin
         model.prefs.sounds = false

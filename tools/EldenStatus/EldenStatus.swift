@@ -5,6 +5,8 @@
 // - Safe Aqua-session EldenUnlock integration (never calls SACSwitchToLoginWindow mid-sleep fade).
 
 import AppKit
+import AudioToolbox
+import CoreAudio
 import SwiftUI
 import Darwin
 import Foundation
@@ -861,6 +863,7 @@ private enum Theme {
 private final class PanelSection: NSStackView {
     static var activeCornerRadius: CGFloat = 13
     static var activeCustomOpacity: Double? = nil
+    static var activeCenterTheme: CenterThemeSpec = CenterThemeSpec.builtinThemes[0]
 
     init(rows: [NSView], spacing: CGFloat = 10, paddingV: CGFloat = 9, paddingH: CGFloat = 13) {
         super.init(frame: .zero)
@@ -881,19 +884,93 @@ private final class PanelSection: NSStackView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let r = Self.activeCornerRadius
+        let theme = Self.activeCenterTheme
+        let r = theme.id == CenterThemeSpec.defaultGlassId ? Self.activeCornerRadius : theme.clampedCornerRadius
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: r, yRadius: r)
-        let alpha: CGFloat
-        if let custom = Self.activeCustomOpacity {
-            alpha = CGFloat(min(0.85, max(0.25, custom)))
+        if theme.id == CenterThemeSpec.defaultGlassId {
+            let alpha: CGFloat
+            if let custom = Self.activeCustomOpacity {
+                alpha = CGFloat(min(0.85, max(0.25, custom)))
+            } else {
+                alpha = Theme.isDark(self) ? 0.42 : 0.62
+            }
+            NSColor.controlBackgroundColor.withAlphaComponent(alpha).setFill()
+            path.fill()
+            NSColor.separatorColor.withAlphaComponent(0.16).setStroke()
+            path.lineWidth = 0.5
+            path.stroke()
         } else {
-            alpha = Theme.isDark(self) ? 0.42 : 0.62
+            let palette = theme.palette(isDark: Theme.isDark(self))
+            palette.cardFill.nsColor.setFill()
+            path.fill()
+            let bw = theme.clampedBorderWidth
+            if bw > 0 {
+                palette.cardBorder.nsColor.setStroke()
+                path.lineWidth = bw
+                path.stroke()
+            }
         }
-        NSColor.controlBackgroundColor.withAlphaComponent(alpha).setFill()
-        path.fill()
-        NSColor.separatorColor.withAlphaComponent(0.16).setStroke()
-        path.lineWidth = 0.5
-        path.stroke()
+    }
+}
+
+@MainActor
+private final class PluginRingGaugeView: NSView {
+    var progress: Double = 0 { didSet { needsDisplay = true } }
+    var tint: NSColor = .controlAccentColor { didSet { needsDisplay = true } }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 26, height: 26) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let clamped = max(0.0, min(1.0, progress.isFinite ? progress : 0.0))
+        let center = NSPoint(x: bounds.midX, y: bounds.midY)
+        let radius = max(4.0, min(bounds.width, bounds.height) * 0.5 - 3.0)
+        let track = NSBezierPath()
+        track.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360)
+        track.lineWidth = 3.0
+        NSColor.labelColor.withAlphaComponent(0.12).setStroke()
+        track.stroke()
+        guard clamped > 0.005 else { return }
+        let arc = NSBezierPath()
+        arc.appendArc(withCenter: center, radius: radius, startAngle: 90, endAngle: 90 - CGFloat(360.0 * clamped), clockwise: true)
+        arc.lineWidth = 3.0
+        arc.lineCapStyle = .round
+        tint.setStroke()
+        arc.stroke()
+    }
+}
+
+@MainActor
+private final class PluginSparklineView: NSView {
+    var values: [Double] = [] { didSet { needsDisplay = true } }
+    var tint: NSColor = .controlAccentColor { didSet { needsDisplay = true } }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 26) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let bg = NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4)
+        NSColor.labelColor.withAlphaComponent(0.06).setFill()
+        bg.fill()
+        let finite = values.filter(\.isFinite)
+        guard finite.count >= 2 else { return }
+        let minV = finite.min() ?? 0
+        let maxV = finite.max() ?? 1
+        let span = max(0.0001, maxV - minV)
+        let padX: CGFloat = 4
+        let padY: CGFloat = 4
+        let w = max(1, bounds.width - padX * 2)
+        let h = max(1, bounds.height - padY * 2)
+        let line = NSBezierPath()
+        for (i, v) in finite.enumerated() {
+            let x = padX + w * CGFloat(i) / CGFloat(finite.count - 1)
+            let y = padY + h * CGFloat((v - minV) / span)
+            if i == 0 { line.move(to: NSPoint(x: x, y: y)) }
+            else { line.line(to: NSPoint(x: x, y: y)) }
+        }
+        line.lineWidth = 1.6
+        line.lineJoinStyle = .round
+        line.lineCapStyle = .round
+        tint.setStroke()
+        line.stroke()
     }
 }
 
@@ -1048,11 +1125,35 @@ private final class ShortcutButton: NSButton {
         alphaValue = flag ? 0.65 : 1
     }
 
+    func refreshThemeStyle() {
+        updateStyle()
+    }
+
     private func updateStyle() {
-        let fill = NSColor.controlBackgroundColor.withAlphaComponent(0.56)
-        layer?.backgroundColor = isToggled ? NSColor.controlAccentColor.cgColor : fill.cgColor
-        icon.contentTintColor = isToggled ? .white : .labelColor
-        caption.textColor = isToggled ? .white : .labelColor
+        let theme = PanelSection.activeCenterTheme
+        let isDark = theme.wantsDarkAppearance || Theme.isDark(self)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if theme.id == CenterThemeSpec.defaultGlassId {
+                let fill = NSColor.controlBackgroundColor.withAlphaComponent(isDark ? 0.42 : 0.56)
+                layer?.backgroundColor = isToggled ? NSColor.controlAccentColor.cgColor : fill.cgColor
+                layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.14).cgColor
+                layer?.borderWidth = 0.5
+                layer?.cornerRadius = 12
+                icon.contentTintColor = isToggled ? .white : .labelColor
+                caption.textColor = isToggled ? .white : .labelColor
+            } else {
+                let pal = theme.palette(isDark: isDark)
+                let accLum = 0.2126 * pal.accentColor.r + 0.7152 * pal.accentColor.g + 0.0722 * pal.accentColor.b
+                let toggledFg = accLum > 0.65 ? NSColor(white: 0.08, alpha: 1.0) : NSColor.white
+                let normalFg = pal.primaryText.nsColor
+                layer?.backgroundColor = isToggled ? pal.accentColor.nsColor.cgColor : pal.cardFill.nsColor.cgColor
+                layer?.borderColor = pal.cardBorder.nsColor.cgColor
+                layer?.borderWidth = theme.clampedBorderWidth
+                layer?.cornerRadius = min(12, theme.clampedCornerRadius)
+                icon.contentTintColor = isToggled ? toggledFg : normalFg
+                caption.textColor = isToggled ? toggledFg : normalFg
+            }
+        }
     }
 }
 
@@ -1101,7 +1202,7 @@ private final class NavigationRow: NSButton {
         row.translatesAutoresizingMaskIntoConstraints = false
         addSubview(row)
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 42),
+            heightAnchor.constraint(equalToConstant: 46),
             row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
             row.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -1125,13 +1226,38 @@ private final class NavigationRow: NSButton {
         updateBackground(highlighted: flag)
     }
 
+    func refreshThemeStyle() {
+        updateBackground(highlighted: false)
+    }
+
     private func updateBackground(highlighted: Bool) {
-        let base = NSColor.controlBackgroundColor.withAlphaComponent(Theme.isDark(self) ? 0.42 : 0.62)
-        layer?.backgroundColor = highlighted
-            ? NSColor.labelColor.withAlphaComponent(0.10).cgColor
-            : base.cgColor
-        layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.16).cgColor
-        layer?.borderWidth = 0.5
+        let theme = PanelSection.activeCenterTheme
+        let isDark = theme.wantsDarkAppearance || Theme.isDark(self)
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if theme.id == CenterThemeSpec.defaultGlassId {
+                let base = NSColor.controlBackgroundColor.withAlphaComponent(isDark ? 0.42 : 0.62)
+                layer?.backgroundColor = highlighted
+                    ? NSColor.labelColor.withAlphaComponent(0.10).cgColor
+                    : base.cgColor
+                layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.16).cgColor
+                layer?.borderWidth = 0.5
+                layer?.cornerRadius = 11
+                titleLabel.textColor = .labelColor
+                iconView.contentTintColor = .labelColor
+                chevron.contentTintColor = .tertiaryLabelColor
+            } else {
+                let pal = theme.palette(isDark: isDark)
+                layer?.backgroundColor = highlighted
+                    ? pal.accentColor.nsColor.withAlphaComponent(0.16).cgColor
+                    : pal.cardFill.nsColor.cgColor
+                layer?.borderColor = pal.cardBorder.nsColor.cgColor
+                layer?.borderWidth = theme.clampedBorderWidth
+                layer?.cornerRadius = min(12, theme.clampedCornerRadius)
+                titleLabel.textColor = pal.primaryText.nsColor
+                iconView.contentTintColor = pal.primaryText.nsColor
+                chevron.contentTintColor = pal.secondaryText.nsColor
+            }
+        }
     }
 }
 
@@ -1254,6 +1380,7 @@ private final class HelperSupervisor: NSObject {
 
     private var padProc: Process?
     private var padOnExit: (() -> Void)?
+    private var thirdPartyPadActive = false
     private var kbdProc: Process?
     private var centerUIProc: Process?
     private var unlockUIProc: Process?
@@ -1367,6 +1494,7 @@ private final class HelperSupervisor: NSObject {
     }
 
     var isPadRunning: Bool {
+        if thirdPartyPadActive { return true }
         if let p = padProc, p.isRunning { return true }
         return !NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenPad").isEmpty
     }
@@ -1383,6 +1511,14 @@ private final class HelperSupervisor: NSObject {
     @discardableResult
     func startPad(arguments: [String] = [], onExit: (() -> Void)? = nil) -> Bool {
         stopPad()
+        if arguments.isEmpty && !SlotManager.shared.isSafeModeActive {
+            let activePadId = PluginSupervisor.shared.activeSlotProviderId(for: .slotTrackpad)
+            if activePadId != EldenPluginSlot.slotTrackpad.defaultBuiltinId,
+               PluginSupervisor.shared.dispatchSlotEvent(slot: .slotTrackpad, event: "slot.trackpad.show") {
+                thirdPartyPadActive = true
+                return true
+            }
+        }
         if let worker = padWorkerURL {
             let proc = Process()
             proc.executableURL = worker
@@ -1422,6 +1558,10 @@ private final class HelperSupervisor: NSObject {
 
     func stopPad() {
         padOnExit = nil
+        if thirdPartyPadActive {
+            thirdPartyPadActive = false
+            _ = PluginSupervisor.shared.dispatchSlotEvent(slot: .slotTrackpad, event: "slot.trackpad.hide")
+        }
         if let p = padProc {
             padProc = nil
             if p.isRunning { p.terminate() }
@@ -1431,7 +1571,18 @@ private final class HelperSupervisor: NSObject {
         }
     }
 
-    func startManagedKeyboardIfEligible(show: Bool = false) {
+    func startManagedKeyboardIfEligible(show: Bool = false, bypassSlotOverride: Bool = false) {
+        if !bypassSlotOverride && !SlotManager.shared.secureFieldFallbackActive {
+            let activeId = PluginSupervisor.shared.activeSlotProviderId(for: .slotKeyboard)
+            if activeId != EldenPluginSlot.slotKeyboard.defaultBuiltinId {
+                if show && PluginSupervisor.shared.dispatchSlotEvent(slot: .slotKeyboard, event: "slot.keyboard.show") {
+                    return
+                }
+                if !show {
+                    return
+                }
+            }
+        }
         guard let worker = kbdWorkerURL else { return }
         if isStandaloneKeyboardRunning { return }
         if let p = kbdProc, p.isRunning {
@@ -1447,6 +1598,15 @@ private final class HelperSupervisor: NSObject {
     }
 
     func toggleKeyboard() {
+        if !SlotManager.shared.secureFieldFallbackActive {
+            let activeId = PluginSupervisor.shared.activeSlotProviderId(for: .slotKeyboard)
+            if activeId != EldenPluginSlot.slotKeyboard.defaultBuiltinId {
+                if PluginSupervisor.shared.dispatchSlotEvent(slot: .slotKeyboard, event: "slot.keyboard.toggle") {
+                    return
+                }
+                // Fall back to official builtin keyboard if third-party slot plugin is not ready.
+            }
+        }
         if let worker = kbdWorkerURL {
             if isKeyboardRunning {
                 DistributedNotificationCenter.default().postNotificationName(
@@ -1545,7 +1705,12 @@ final class StatusPopoverController: NSViewController {
 
     var dismiss: (() -> Void)?
     var openPreferences: (() -> Void)?
+    var onRequestShowBootSwitch: (() -> Void)?
     fileprivate var preferencesProvider: (() -> StatusPreferences?)?
+
+    func openBootSwitchPageFromBroker() {
+        showPage(.bootSwitch)
+    }
 
     private final class PanelStack: NSStackView {
         override var isFlipped: Bool { true }
@@ -1713,7 +1878,17 @@ final class StatusPopoverController: NSViewController {
     private let checkUpdateBtn = NSButton(title: "检查系统更新…", target: nil, action: nil)
     private let layoutDensitySeg = NSSegmentedControl(labels: ["自动", "紧凑", "舒展"], trackingMode: .selectOne, target: nil, action: nil)
     private let navColumnsSeg = NSSegmentedControl(labels: ["双列磁贴", "单列列表"], trackingMode: .selectOne, target: nil, action: nil)
+    private let safeModeEscapeBtn = NSButton(title: "", target: nil, action: nil)
+    private let centerThemePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let overlayThemePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let safeModeSwitch = NSSwitch()
+    private let widgetRowsStack = NSStackView()
+    private var widgetToggles: [String: NSSwitch] = [:]
+    private var orderedWidgetIds: [String] = EldenSlotSelectionStore.defaultWidgets
 
+    private let backdropTintView = NSView()
+    private var lastAppliedCenterThemeId: String = ""
+    var onAppearanceChange: ((NSAppearance?) -> Void)?
     private var caffeinateProc: Process?
 
     @objc private func pointerChanged(_ sender:NSSegmentedControl) {
@@ -1734,6 +1909,11 @@ final class StatusPopoverController: NSViewController {
         root.material = .popover
         root.blendingMode = .behindWindow
         root.state = .active
+        backdropTintView.wantsLayer = true
+        backdropTintView.autoresizingMask = [.width, .height]
+        backdropTintView.frame = root.bounds
+        backdropTintView.isHidden = true
+        root.addSubview(backdropTintView)
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 0
@@ -1761,15 +1941,62 @@ final class StatusPopoverController: NSViewController {
 
     func reloadPopoverLayout() {
         applyPopoverLayout(EldenPopoverLayout.load(), forceRebuild: true)
+        refreshV2ThemeAndWidgetControls()
         refreshPluginUI()
         resizePanel()
     }
 
+    private func invalidateAllDisplays(in root: NSView) {
+        root.needsDisplay = true
+        for sub in root.subviews {
+            invalidateAllDisplays(in: sub)
+        }
+    }
+
     private func applyPopoverLayout(_ layout: EldenPopoverLayout, forceRebuild: Bool = false) {
-        let changed = forceRebuild || (layout != popoverLayout)
+        let activeCenter = CenterOverlayPackRegistry.activeCenterTheme().spec
+        let themeChanged = (activeCenter.id != lastAppliedCenterThemeId)
+        let changed = forceRebuild || themeChanged || (layout != popoverLayout)
+        lastAppliedCenterThemeId = activeCenter.id
         popoverLayout = layout
+        PanelSection.activeCenterTheme = activeCenter
         PanelSection.activeCornerRadius = layout.resolvedCornerRadius
         PanelSection.activeCustomOpacity = layout.cardOpacity
+        let forcedAppearance: NSAppearance? = activeCenter.wantsDarkAppearance ? NSAppearance(named: .darkAqua) : nil
+        view.appearance = forcedAppearance
+        view.window?.appearance = forcedAppearance
+        onAppearanceChange?(forcedAppearance)
+        if let rootVFX = view as? NSVisualEffectView {
+            rootVFX.wantsLayer = true
+            rootVFX.layer?.backgroundColor = nil
+            switch activeCenter.material {
+            case "solid":
+                rootVFX.material = .windowBackground
+                let isDark = Theme.isDark(rootVFX)
+                backdropTintView.isHidden = false
+                backdropTintView.layer?.backgroundColor = (
+                    activeCenter.palette(isDark: isDark).panelTint ?? (isDark ? .gray(0.06, 0.96) : .gray(0.95, 0.96))
+                ).nsColor.cgColor
+            case "frosted":
+                rootVFX.material = .hudWindow
+                let isDark = activeCenter.wantsDarkAppearance || Theme.isDark(rootVFX)
+                backdropTintView.isHidden = false
+                backdropTintView.layer?.backgroundColor = (
+                    activeCenter.palette(isDark: isDark).panelTint ?? CenterColorRGBA(r: 0.08, g: 0.09, b: 0.11, a: 0.44)
+                ).nsColor.cgColor
+            default:
+                rootVFX.material = .popover
+                backdropTintView.isHidden = true
+                backdropTintView.layer?.backgroundColor = nil
+            }
+        }
+        let enabledWidgets = Set(CenterOverlayPackRegistry.resolvedEnabledWidgets())
+        let safeOn = SlotManager.shared.isSafeModeActive
+        safeModeEscapeBtn.contentTintColor = safeOn ? .systemOrange : .secondaryLabelColor
+        safeModeEscapeBtn.toolTip = safeOn
+            ? "安全模式已开启（点击退出或重置默认）"
+            : "安全模式 / 一键重置全部样式与插槽为默认"
+
         stackWidthConstraint?.constant = layout.resolvedWidth
 
         let screenH = (anchorButton?.window?.screen ?? view.window?.screen ?? NSScreen.main)?.visibleFrame.height
@@ -1778,24 +2005,43 @@ final class StatusPopoverController: NSViewController {
             ? NSEdgeInsets(top: 8, left: 12, bottom: 10, right: 12)
             : NSEdgeInsets(top: 10, left: 14, bottom: 14, right: 14)
         homePage.spacing = compact ? 6 : 8
-        for btn in shortcutButtons { btn.applyCompact(compact) }
+        for btn in shortcutButtons {
+            btn.applyCompact(compact)
+            btn.refreshThemeStyle()
+        }
+        let isDarkCenter = activeCenter.wantsDarkAppearance || Theme.isDark(view)
+        let centerPal = activeCenter.palette(isDark: isDarkCenter)
+        for seg in segmentedControls + [refreshSelector] {
+            if activeCenter.id == CenterThemeSpec.defaultGlassId {
+                seg.selectedSegmentBezelColor = nil
+            } else {
+                seg.selectedSegmentBezelColor = centerPal.accentColor.nsColor
+            }
+        }
+        for nav in [advancedNavRow, displaySleepNavRow, bootSwitchNavRow, pluginsNavRow, appearanceNavRow] {
+            nav.refreshThemeStyle()
+        }
         for seg in segmentedControls { seg.controlSize = compact ? .regular : .large }
         refreshSelector.controlSize = compact ? .regular : .large
         percent.font = .monospacedDigitSystemFont(ofSize: compact ? 26 : 30, weight: .semibold)
         power.font = .monospacedDigitSystemFont(ofSize: compact ? 18 : 20, weight: .semibold)
 
         let hidden = layout.resolvedHiddenControls
-        pointerRow.isHidden = hidden.contains("pointer")
-        refreshBlock.isHidden = hidden.contains("refresh")
-        chargeRow.isHidden = hidden.contains("charge") || !lastSnapshot.chargeCtrlEnabled
-        torchRow.isHidden = hidden.contains("torch") || !lastSnapshot.torchAvailable
+        overview.isHidden = !enabledWidgets.contains("org.elden.builtin.widget.overview")
+        pointerRow.isHidden = hidden.contains("pointer") || !enabledWidgets.contains("org.elden.builtin.widget.input_launchers")
+        refreshBlock.isHidden = hidden.contains("refresh") || !enabledWidgets.contains("org.elden.builtin.widget.refresh")
+        chargeRow.isHidden = hidden.contains("charge") || !lastSnapshot.chargeCtrlEnabled || !enabledWidgets.contains("org.elden.builtin.widget.performance")
+        torchRow.isHidden = hidden.contains("torch") || !lastSnapshot.torchAvailable || !enabledWidgets.contains("org.elden.builtin.widget.brightness_torch")
+        shortcutsSection.isHidden = !enabledWidgets.contains("org.elden.builtin.widget.input_launchers") && !enabledWidgets.contains("org.elden.builtin.widget.sleep_save")
         controlsCard.isHidden = pointerRow.isHidden && refreshBlock.isHidden && chargeRow.isHidden && fwUnlockRow.isHidden && torchRow.isHidden
+        bootSwitchNavRow.isHidden = !enabledWidgets.contains("org.elden.builtin.widget.power_boot")
 
         if changed {
             rebuildHomeSectionOrder()
             navGridVisibilityKey = ""
             rebuildNavGrid()
-            view.needsDisplay = true
+            invalidateAllDisplays(in: view)
+            view.window?.invalidateShadow()
         }
     }
 
@@ -2068,6 +2314,15 @@ final class StatusPopoverController: NSViewController {
     private func makeHeader() -> NSStackView {
         let title = Theme.label("Legion Y700", size: 16, weight: .semibold)
         let time = Theme.row([Theme.label("已运行", size: 12, color: .secondaryLabelColor), uptime], spacing: 4)
+        safeModeEscapeBtn.image = Theme.symbol("shield.lefthalf.filled", size: 15)
+        safeModeEscapeBtn.isBordered = false
+        safeModeEscapeBtn.target = self
+        safeModeEscapeBtn.action = #selector(openSafeModeMenu(_:))
+        safeModeEscapeBtn.setAccessibilityLabel("安全模式与重置默认")
+        safeModeEscapeBtn.contentTintColor = SlotManager.shared.isSafeModeActive ? .systemOrange : .secondaryLabelColor
+        safeModeEscapeBtn.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        safeModeEscapeBtn.heightAnchor.constraint(equalToConstant: 28).isActive = true
+
         let gear = NSButton(title: "", target: self, action: #selector(openMainCenterSettings))
         gear.image = Theme.symbol("gearshape", size: 16)
         gear.isBordered = false
@@ -2077,9 +2332,46 @@ final class StatusPopoverController: NSViewController {
             : "菜单栏显示、快速回亮、系统更新与退出"
         gear.widthAnchor.constraint(equalToConstant: 30).isActive = true
         gear.heightAnchor.constraint(equalToConstant: 30).isActive = true
-        let row = Theme.row([Theme.icon("ipad.landscape", size: 18), title, Theme.spacer(), time, gear], spacing: 8)
+        let row = Theme.row([Theme.icon("ipad.landscape", size: 18), title, Theme.spacer(), time, safeModeEscapeBtn, gear], spacing: 6)
         row.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 0)
         return row
+    }
+
+    @objc private func openSafeModeMenu(_ sender: NSButton) {
+        let menu = NSMenu()
+        let active = SlotManager.shared.isSafeModeActive
+        let toggleItem = menu.addItem(
+            withTitle: active ? "退出安全模式（恢复已选插件与样式）" : "开启安全模式（仅运行官方默认）",
+            action: #selector(toggleSafeModeAction),
+            keyEquivalent: ""
+        )
+        toggleItem.target = self
+        toggleItem.state = active ? .on : .off
+        menu.addItem(.separator())
+        let resetItem = menu.addItem(
+            withTitle: "一键重置全部样式与插槽为默认",
+            action: #selector(resetAllSlotsAndThemesAction),
+            keyEquivalent: ""
+        )
+        resetItem.target = self
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
+    @objc private func toggleSafeModeAction() {
+        let next = !SlotManager.shared.isSafeModeActive
+        SlotManager.shared.setSafeMode(next)
+        DistributedNotificationCenter.default().postNotificationName(
+            EldenPluginPaths.safeModeNotificationName, object: nil, userInfo: nil, deliverImmediately: true
+        )
+        reloadPopoverLayout()
+    }
+
+    @objc private func resetAllSlotsAndThemesAction() {
+        SlotManager.shared.resetAllToDefaults()
+        DistributedNotificationCenter.default().postNotificationName(
+            EldenPluginPaths.reloadSlotsNotificationName, object: nil, userInfo: nil, deliverImmediately: true
+        )
+        reloadPopoverLayout()
     }
 
     @objc private func openMainCenterSettings() {
@@ -2793,6 +3085,29 @@ final class StatusPopoverController: NSViewController {
             Theme.row([editLayoutBtn, resetLayoutBtn, Theme.spacer()], spacing: 6),
         ], spacing: 7)
 
+        // Protocol v2 Themes, Overlay Styles, Widget Order & Safe Mode
+        centerThemePopup.target = self
+        centerThemePopup.action = #selector(centerThemePopupChanged(_:))
+        overlayThemePopup.target = self
+        overlayThemePopup.action = #selector(overlayThemePopupChanged(_:))
+        safeModeSwitch.target = self
+        safeModeSwitch.action = #selector(toggleSafeModeAction)
+        widgetRowsStack.orientation = .vertical
+        widgetRowsStack.alignment = .leading
+        widgetRowsStack.spacing = 4
+        let resetAllV2Btn = NSButton(title: "重置全部样式与插槽", target: self, action: #selector(resetAllSlotsAndThemesAction))
+        resetAllV2Btn.bezelStyle = .rounded; resetAllV2Btn.controlSize = .small
+        let v2Card = PanelSection(rows: [
+            Theme.row([Theme.icon("paintbrush", size: 13), Theme.label("控制中心主题", size: 12.5), Theme.spacer(), centerThemePopup], spacing: 6),
+            Theme.row([Theme.icon("capsule", size: 13), Theme.label("悬浮提示样式", size: 12.5), Theme.spacer(), overlayThemePopup], spacing: 6),
+            makeHairlineDivider(),
+            Theme.label("内置小组件（勾选显示，可上下排序）", size: 11.5, color: .secondaryLabelColor),
+            widgetRowsStack,
+            makeHairlineDivider(),
+            Theme.row([Theme.icon("shield.lefthalf.filled", size: 13), Theme.label("安全模式（仅官方默认）", size: 12.5), Theme.spacer(), safeModeSwitch], spacing: 6),
+            Theme.row([resetAllV2Btn, Theme.spacer()], spacing: 6),
+        ], spacing: 7)
+
         // Permissions & System Behavior
         axGrantBtn.target = self; axGrantBtn.action = #selector(openStatusAccessibilityGuide)
         axGrantBtn.bezelStyle = .rounded; axGrantBtn.controlSize = .small
@@ -2850,6 +3165,8 @@ final class StatusPopoverController: NSViewController {
             barCard,
             makeSectionSubheader("弹窗布局", trailing: Theme.label("支持社区自定义", size: 11, color: .tertiaryLabelColor)),
             layoutCard,
+            makeSectionSubheader("主题与小组件（Protocol v2）"),
+            v2Card,
             makeSectionSubheader("权限与系统行为", trailing: Theme.label("单权限微内核", size: 11, color: .tertiaryLabelColor)),
             permCard,
             makeSectionSubheader("更新与维护"),
@@ -2998,13 +3315,9 @@ final class StatusPopoverController: NSViewController {
         }
         pluginFaultStack.isHidden = faults.isEmpty
 
-        // 2. Home-placed declarative plugin cards
+        // 2. Home-placed declarative plugin cards (supports 1x1 side-by-side pairing & full width)
         for v in homePluginCardsStack.arrangedSubviews { homePluginCardsStack.removeArrangedSubview(v); v.removeFromSuperview() }
-        for c in homeCards {
-            let cardView = buildDeclarativePluginCard(c)
-            homePluginCardsStack.addArrangedSubview(cardView)
-            cardView.widthAnchor.constraint(equalTo: homePluginCardsStack.widthAnchor).isActive = true
-        }
+        addCardsWithTileGrid(homeCards, to: homePluginCardsStack)
         homePluginCardsStack.isHidden = homeCards.isEmpty
 
         // 2b. Dedicated plugin panels (independent window launchers or dedicated subpages)
@@ -3052,11 +3365,7 @@ final class StatusPopoverController: NSViewController {
             pagePluginCardsStack.addArrangedSubview(emptyCard)
             emptyCard.widthAnchor.constraint(equalTo: pagePluginCardsStack.widthAnchor).isActive = true
         } else {
-            for c in pageCards {
-                let cardView = buildDeclarativePluginCard(c)
-                pagePluginCardsStack.addArrangedSubview(cardView)
-                cardView.widthAnchor.constraint(equalTo: pagePluginCardsStack.widthAnchor).isActive = true
-            }
+            addCardsWithTileGrid(pageCards, to: pagePluginCardsStack)
         }
 
         if case .pluginDetail(let activeId) = currentPage {
@@ -3075,6 +3384,38 @@ final class StatusPopoverController: NSViewController {
         }
         rebuildNavGrid()
         resizePanel()
+    }
+
+    private func addCardsWithTileGrid(_ cards: [PluginSupervisor.RenderedPluginCard], to container: NSStackView) {
+        var idx = 0
+        while idx < cards.count {
+            let current = cards[idx]
+            if current.spec.resolvedTileSize == .small {
+                let leftView = buildDeclarativePluginCard(current)
+                if idx + 1 < cards.count && cards[idx + 1].spec.resolvedTileSize == .small {
+                    let rightView = buildDeclarativePluginCard(cards[idx + 1])
+                    let pair = Theme.row([leftView, rightView], spacing: 6)
+                    pair.distribution = .fillEqually
+                    pair.alignment = .top
+                    container.addArrangedSubview(pair)
+                    pair.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true
+                    idx += 2
+                } else {
+                    let spacer = NSView()
+                    let pair = Theme.row([leftView, spacer], spacing: 6)
+                    pair.distribution = .fillEqually
+                    pair.alignment = .top
+                    container.addArrangedSubview(pair)
+                    pair.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true
+                    idx += 1
+                }
+            } else {
+                let cardView = buildDeclarativePluginCard(current)
+                container.addArrangedSubview(cardView)
+                cardView.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true
+                idx += 1
+            }
+        }
     }
 
     private func toneColor(_ tone: String?) -> NSColor {
@@ -3159,6 +3500,82 @@ final class StatusPopoverController: NSViewController {
                 }
                 rows.append(Theme.row([icon, Theme.label(item.title ?? "", size: 13), Theme.spacer(), btn], spacing: 6))
 
+            case "slider":
+                let minV = item.minValue ?? 0.0
+                let maxV = max(minV + 0.01, item.maxValue ?? 1.0)
+                let curV = min(maxV, max(minV, item.doubleValue ?? minV))
+                let slider = NSSlider(value: curV, minValue: minV, maxValue: maxV, target: self, action: #selector(handlePluginSlider(_:)))
+                slider.isContinuous = false
+                if let aid = item.id {
+                    pluginActionBindings[ObjectIdentifier(slider)] = (card.pluginId, aid)
+                }
+                let valText = item.value ?? String(format: "%.0f%%", (curV - minV) / (maxV - minV) * 100.0)
+                let valLbl = Theme.label(valText, size: 11.5, weight: .medium, color: .secondaryLabelColor)
+                let top = Theme.row([Theme.icon(iconName, size: 13), Theme.label(item.title ?? "", size: 12.5), Theme.spacer(), valLbl], spacing: 6)
+                let wrap = NSStackView(views: [top, slider])
+                wrap.orientation = .vertical; wrap.alignment = .leading; wrap.spacing = 4
+                top.widthAnchor.constraint(equalTo: wrap.widthAnchor).isActive = true
+                slider.widthAnchor.constraint(equalTo: wrap.widthAnchor).isActive = true
+                rows.append(wrap)
+
+            case "ring":
+                let minV = item.minValue ?? 0.0
+                let maxV = max(minV + 0.0001, item.maxValue ?? 1.0)
+                let rawV = item.doubleValue ?? 0.0
+                let progress = min(1.0, max(0.0, (rawV - minV) / (maxV - minV)))
+                let ring = PluginRingGaugeView()
+                ring.progress = progress
+                ring.tint = toneColor(item.tone ?? "blue")
+                let valLbl = Theme.label(item.value ?? "\(Int(round(progress * 100)))%", size: 12.5, weight: .semibold, color: toneColor(item.tone))
+                valLbl.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+                rows.append(Theme.row([ring, Theme.label(item.title ?? "", size: 12.5), Theme.spacer(), valLbl], spacing: 8))
+
+            case "sparkline":
+                let spark = PluginSparklineView()
+                spark.values = Array((item.series ?? []).filter(\.isFinite).prefix(32))
+                spark.tint = toneColor(item.tone ?? "blue")
+                let valLbl = Theme.label(item.value ?? "", size: 11.5, weight: .medium, color: toneColor(item.tone ?? "secondary"))
+                let top = Theme.row([Theme.icon(iconName, size: 13), Theme.label(item.title ?? "", size: 12.5), Theme.spacer(), valLbl], spacing: 6)
+                let wrap = NSStackView(views: [top, spark])
+                wrap.orientation = .vertical; wrap.alignment = .leading; wrap.spacing = 4
+                top.widthAnchor.constraint(equalTo: wrap.widthAnchor).isActive = true
+                spark.widthAnchor.constraint(equalTo: wrap.widthAnchor).isActive = true
+                rows.append(wrap)
+
+            case "grid":
+                let btns = Array((item.gridButtons ?? []).prefix(8))
+                var idx = 0
+                let gridStack = NSStackView()
+                gridStack.orientation = .vertical; gridStack.alignment = .leading; gridStack.spacing = 4
+                while idx < btns.count {
+                    func makeGridBtn(_ spec: EldenPluginGridButton) -> NSButton {
+                        let b = NSButton(title: spec.title, target: self, action: #selector(handlePluginButton(_:)))
+                        b.bezelStyle = .rounded; b.controlSize = .small
+                        if let sym = spec.symbol, !sym.isEmpty {
+                            b.image = Theme.symbol(sym, size: 11)
+                            b.imagePosition = .imageLeading
+                        }
+                        if spec.active == true { b.contentTintColor = toneColor(spec.tone ?? "blue") }
+                        pluginActionBindings[ObjectIdentifier(b)] = (card.pluginId, spec.id)
+                        return b
+                    }
+                    let left = makeGridBtn(btns[idx])
+                    if idx + 1 < btns.count {
+                        let right = makeGridBtn(btns[idx + 1])
+                        let row = Theme.row([left, right], spacing: 6)
+                        row.distribution = .fillEqually
+                        gridStack.addArrangedSubview(row)
+                        row.widthAnchor.constraint(equalTo: gridStack.widthAnchor).isActive = true
+                        idx += 2
+                    } else {
+                        let row = Theme.row([left], spacing: 6)
+                        gridStack.addArrangedSubview(row)
+                        row.widthAnchor.constraint(equalTo: gridStack.widthAnchor).isActive = true
+                        idx += 1
+                    }
+                }
+                rows.append(gridStack)
+
             default: // "note"
                 let note = Theme.label(item.title ?? item.subtitle ?? "", size: 11.5, color: toneColor(item.tone ?? "secondary"))
                 note.maximumNumberOfLines = 2
@@ -3182,6 +3599,115 @@ final class StatusPopoverController: NSViewController {
     @objc private func handlePluginButton(_ sender: NSButton) {
         guard let b = pluginActionBindings[ObjectIdentifier(sender)] else { return }
         PluginSupervisor.shared.dispatchUIAction(pluginId: b.pluginId, actionId: b.actionId, value: true)
+    }
+
+    @objc private func handlePluginSlider(_ sender: NSSlider) {
+        guard let b = pluginActionBindings[ObjectIdentifier(sender)] else { return }
+        PluginSupervisor.shared.dispatchUIAction(pluginId: b.pluginId, actionId: b.actionId, value: sender.doubleValue)
+    }
+
+    @objc private func centerThemePopupChanged(_ sender: NSPopUpButton) {
+        guard let id = sender.selectedItem?.representedObject as? String else { return }
+        CenterOverlayPackRegistry.saveActiveCenterTheme(id)
+        reloadPopoverLayout()
+    }
+
+    @objc private func overlayThemePopupChanged(_ sender: NSPopUpButton) {
+        guard let id = sender.selectedItem?.representedObject as? String else { return }
+        CenterOverlayPackRegistry.saveActiveOverlayTheme(id)
+    }
+
+    @objc private func toggleBuiltinWidget(_ sender: NSSwitch) {
+        guard let id = sender.identifier?.rawValue else { return }
+        var enabled = CenterOverlayPackRegistry.resolvedEnabledWidgets()
+        if sender.state == .on {
+            if !enabled.contains(id) { enabled.append(id) }
+        } else {
+            guard enabled.count > 1 || !enabled.contains(id) else {
+                sender.state = .on
+                return
+            }
+            enabled.removeAll { $0 == id }
+        }
+        _ = CenterOverlayPackRegistry.saveEnabledWidgets(enabled)
+        reloadPopoverLayout()
+        refreshAppearancePage(with: lastSnapshot)
+    }
+
+    @objc private func moveBuiltinWidget(_ sender: NSButton) {
+        let raw = sender.tag
+        let idx = abs(raw) - 1
+        let delta = raw < 0 ? -1 : 1
+        let next = idx + delta
+        guard orderedWidgetIds.indices.contains(idx), orderedWidgetIds.indices.contains(next) else { return }
+        let enabledSet = Set(CenterOverlayPackRegistry.resolvedEnabledWidgets())
+        orderedWidgetIds.swapAt(idx, next)
+        let savedOrder = orderedWidgetIds.filter { enabledSet.contains($0) }
+        if !savedOrder.isEmpty {
+            _ = CenterOverlayPackRegistry.saveEnabledWidgets(savedOrder)
+        }
+        reloadPopoverLayout()
+        refreshAppearancePage(with: lastSnapshot)
+    }
+
+    private func refreshV2ThemeAndWidgetControls() {
+        let safeOn = SlotManager.shared.isSafeModeActive
+        safeModeSwitch.state = safeOn ? .on : .off
+
+        let cThemes = CenterOverlayPackRegistry.loadCenterThemes(safeMode: safeOn)
+        let activeCenterId = CenterOverlayPackRegistry.activeCenterTheme().id
+        centerThemePopup.removeAllItems()
+        for t in cThemes {
+            let label = t.source == .builtin ? t.spec.name : "\(t.spec.name)（扩展）"
+            centerThemePopup.addItem(withTitle: label)
+            centerThemePopup.lastItem?.representedObject = t.id
+            if t.id == activeCenterId { centerThemePopup.select(centerThemePopup.lastItem) }
+        }
+
+        let oThemes = CenterOverlayPackRegistry.loadOverlayThemes(safeMode: safeOn)
+        let activeOverlayId = CenterOverlayPackRegistry.activeOverlayTheme().id
+        overlayThemePopup.removeAllItems()
+        for t in oThemes {
+            let label = t.source == .builtin ? t.spec.name : "\(t.spec.name)（扩展）"
+            overlayThemePopup.addItem(withTitle: label)
+            overlayThemePopup.lastItem?.representedObject = t.id
+            if t.id == activeOverlayId { overlayThemePopup.select(overlayThemePopup.lastItem) }
+        }
+
+        let enabled = CenterOverlayPackRegistry.resolvedEnabledWidgets()
+        let enabledSet = Set(enabled)
+        let remaining = CenterWidgetCatalog.all.map(\.id).filter { !enabledSet.contains($0) }
+        orderedWidgetIds = enabled + remaining
+        let descMap = Dictionary(uniqueKeysWithValues: CenterWidgetCatalog.all.map { ($0.id, $0) })
+
+        for v in widgetRowsStack.arrangedSubviews {
+            widgetRowsStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        widgetToggles.removeAll()
+        for (i, wid) in orderedWidgetIds.enumerated() {
+            guard let desc = descMap[wid] else { continue }
+            let icon = Theme.icon(desc.symbol, size: 12)
+            icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
+            let lbl = Theme.label(desc.title, size: 12)
+            let sw = NSSwitch()
+            sw.controlSize = .mini
+            sw.identifier = NSUserInterfaceItemIdentifier(wid)
+            sw.state = enabledSet.contains(wid) ? .on : .off
+            sw.isEnabled = enabledSet.count > 1 || !enabledSet.contains(wid)
+            sw.target = self
+            sw.action = #selector(toggleBuiltinWidget(_:))
+            widgetToggles[wid] = sw
+            let up = NSButton(title: "", target: self, action: #selector(moveBuiltinWidget(_:)))
+            up.image = Theme.symbol("chevron.up", size: 9); up.bezelStyle = .inline; up.isBordered = false
+            up.tag = -(i + 1); up.isEnabled = (i > 0)
+            let down = NSButton(title: "", target: self, action: #selector(moveBuiltinWidget(_:)))
+            down.image = Theme.symbol("chevron.down", size: 9); down.bezelStyle = .inline; down.isBordered = false
+            down.tag = i + 1; down.isEnabled = (i + 1 < orderedWidgetIds.count)
+            let r = Theme.row([icon, lbl, Theme.spacer(), up, down, sw], spacing: 5)
+            widgetRowsStack.addArrangedSubview(r)
+            r.widthAnchor.constraint(equalTo: widgetRowsStack.widthAnchor).isActive = true
+        }
     }
 
     @objc private func handlePluginFaultRestart(_ sender: NSButton) {
@@ -3228,6 +3754,10 @@ final class StatusPopoverController: NSViewController {
         case .keyboardShow:
             HelperSupervisor.shared.startManagedKeyboardIfEligible(show: true)
         case .keyboardHide:
+            let activeId = PluginSupervisor.shared.activeSlotProviderId(for: .slotKeyboard)
+            if activeId != EldenPluginSlot.slotKeyboard.defaultBuiltinId {
+                _ = PluginSupervisor.shared.dispatchSlotEvent(slot: .slotKeyboard, event: "slot.keyboard.hide")
+            }
             DistributedNotificationCenter.default().postNotificationName(
                 NSNotification.Name("org.elden.EldenKeyboard.hide"), object: nil, userInfo: nil, deliverImmediately: true
             )
@@ -3247,11 +3777,106 @@ final class StatusPopoverController: NSViewController {
             p.executableURL = URL(fileURLWithPath: "/usr/bin/notifyutil")
             p.arguments = ["-p", "org.erhai.sm8750-rotated.prefs"]
             try? p.run()
+        case .brightnessSet(let level):
+            guard Self.setMainDisplayBrightness(Float(level)) else {
+                return .failure(.init(code: "brightness_unavailable"))
+            }
+        case .volumeSet(let level):
+            guard Self.setDefaultOutputVolume(Float(level)) else {
+                return .failure(.init(code: "audio_unavailable"))
+            }
+        case .volumeMute(let muted):
+            guard Self.setDefaultOutputMuted(muted) else {
+                return .failure(.init(code: "audio_unavailable"))
+            }
+        case .wifiLowLatencySet(let mode):
+            var dict = loadRefreshConfigDict()
+            dict["wifi_low_latency_mode"] = mode
+            dict["wifi_low_latency"] = (mode == "on")
+            guard saveRefreshConfigDict(dict) else {
+                return .failure(.init(code: "wifi_config_write_failed"))
+            }
+            savedWifiLowLatencyMode = mode
+            syncRefreshControlsFromDisk()
+        case .sleepSaveSet(let enabled):
+            guard SleepPreferences.shared.report != nil else {
+                return .failure(.init(code: "sleep_service_unavailable"))
+            }
+            SleepPreferences.shared.change { $0.darkLowPowerMode = enabled }
+        case .screenLock:
+            dismiss?()
+            EldenLockManager.shared.lockScreenNow()
+        case .systemSleep:
+            guard SleepPreferences.shared.report != nil else {
+                return .failure(.init(code: "sleep_service_unavailable"))
+            }
+            stopAlwaysOn()
+            dismiss?()
+            SleepPreferences.shared.change { $0.displayRequest = Date().timeIntervalSince1970 }
+        case .bootSwitchPrompt:
+            onRequestShowBootSwitch?()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             self?.update(with: EldenSnapshot.collect())
         }
         return .success(())
+    }
+
+    private static func setMainDisplayBrightness(_ level: Float) -> Bool {
+        let clamped = max(0.0, min(1.0, level))
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY) else {
+            return false
+        }
+        defer { dlclose(handle) }
+        guard let sym = dlsym(handle, "DisplayServicesSetBrightness") else {
+            return false
+        }
+        typealias Fn = @convention(c) (CGDirectDisplayID, Float) -> Int32
+        let fn = unsafeBitCast(sym, to: Fn.self)
+        return fn(CGMainDisplayID(), clamped) == 0
+    }
+
+    private static func defaultOutputAudioDevice() -> AudioDeviceID? {
+        var deviceId = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &deviceId
+        )
+        guard status == noErr, deviceId != kAudioObjectUnknown else { return nil }
+        return deviceId
+    }
+
+    private static func setDefaultOutputVolume(_ level: Float) -> Bool {
+        guard let dev = defaultOutputAudioDevice() else { return false }
+        var vol = max(0.0, min(1.0, level))
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectSetPropertyData(
+            dev, &addr, 0, nil, UInt32(MemoryLayout<Float>.size), &vol
+        )
+        return status == noErr
+    }
+
+    private static func setDefaultOutputMuted(_ muted: Bool) -> Bool {
+        guard let dev = defaultOutputAudioDevice() else { return false }
+        var val: UInt32 = muted ? 1 : 0
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioObjectPropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectSetPropertyData(
+            dev, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &val
+        )
+        return status == noErr
     }
 
     private func refreshAppearancePage(with s: EldenSnapshot) {
@@ -3285,6 +3910,7 @@ final class StatusPopoverController: NSViewController {
         }
         checkUpdateBtn.title = SystemUpdate.checking ? "正在检查更新…" : "检查系统更新…"
         checkUpdateBtn.isEnabled = !SystemUpdate.checking
+        refreshV2ThemeAndWidgetControls()
     }
 
     @objc private func openKeyboardAccessibilityGuide() {
@@ -5936,6 +6562,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         popover.contentViewController = panelVC
         panelVC.dismiss = { [weak self] in self?.closePanel() }
+        panelVC.onAppearanceChange = { [weak self] appearance in
+            self?.popover.appearance = appearance
+        }
         popover.delegate = self
         popover.behavior = .transient
         popover.animates = true
@@ -5964,6 +6593,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self, selector: #selector(handleReloadLayout(_:)),
             name: EldenPluginPaths.reloadLayoutNotificationName, object: nil
         )
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(handleReloadLayout(_:)),
+            name: EldenPluginPaths.reloadSlotsNotificationName, object: nil
+        )
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(handleReloadLayout(_:)),
+            name: EldenPluginPaths.safeModeNotificationName, object: nil
+        )
         HelperSupervisor.shared.startManagedKeyboardIfEligible(show: false)
         // If user interactively double-clicked EldenCenter.app (not LaunchAgent --background), open main UI window.
         if HelperSupervisor.shared.centerUIURL != nil && !CommandLine.arguments.contains("--background") {
@@ -5971,6 +6608,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 HelperSupervisor.shared.openCenterUI()
             }
         }
+        panelVC.onRequestShowBootSwitch = { [weak self] in
+            guard let self, let btn = self.statusItem.button else { return }
+            if !self.popover.isShown {
+                self.togglePopover(btn)
+            }
+            self.panelVC.openBootSwitchPageFromBroker()
+        }
+        SlotManager.shared.onFallbackTriggered = { notice in
+            PluginOverlayHUD.shared.show(EldenPluginOverlaySpec(
+                title: "已回退官方默认",
+                subtitle: "\(notice.failedPluginName)：\(notice.reason)",
+                symbol: "exclamationmark.shield",
+                durationMs: 3200
+            ))
+            if notice.slot == EldenPluginSlot.slotKeyboard.rawValue {
+                HelperSupervisor.shared.startManagedKeyboardIfEligible(show: true, bypassSlotOverride: true)
+            } else if notice.slot == EldenPluginSlot.slotTrackpad.rawValue {
+                HelperSupervisor.shared.stopPad()
+            }
+            PluginSupervisor.shared.onUIUpdated?()
+        }
+        SlotManager.shared.onSecureFieldFallbackChanged = { fallbackActive in
+            if fallbackActive {
+                _ = PluginSupervisor.shared.dispatchSlotEvent(slot: .slotKeyboard, event: "slot.keyboard.hide")
+                HelperSupervisor.shared.startManagedKeyboardIfEligible(show: true, bypassSlotOverride: true)
+            } else {
+                let activeId = PluginSupervisor.shared.activeSlotProviderId(for: .slotKeyboard)
+                if activeId != EldenPluginSlot.slotKeyboard.defaultBuiltinId {
+                    DistributedNotificationCenter.default().postNotificationName(
+                        NSNotification.Name("org.elden.EldenKeyboard.hide"), object: nil, userInfo: nil, deliverImmediately: true
+                    )
+                }
+            }
+        }
+        lifecycleObservers.append(
+            NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                Task { @MainActor in
+                    PluginSupervisor.shared.broadcastDisplay(PluginSupervisor.collectCurrentDisplayObservation())
+                }
+            }
+        )
         PluginSupervisor.shared.telemetryProvider = { [weak self] in
             self?.lastTelemetrySnapshot.toPluginDictionary() ?? EldenSnapshot.collect().toPluginDictionary()
         }
@@ -6359,6 +7041,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let btn = statusItem.button, !closing, sessionActive, !displaySleeping else { return }
         // A transient popover may have closed already while routing this same press.
         if sender is NSStatusBarButton, NSApp.currentEvent?.timestamp == closingEventTime { return }
+        // Option-click is always an emergency bypass to open the official control center popover.
+        let optionBypass = NSApp.currentEvent?.modifierFlags.contains(.option) == true
+        if !popover.isShown && !optionBypass && !SlotManager.shared.isSafeModeActive {
+            let activeCC = PluginSupervisor.shared.activeSlotProviderId(for: .slotControlCenter)
+            if activeCC != EldenPluginSlot.slotControlCenter.defaultBuiltinId,
+               PluginSupervisor.shared.dispatchSlotEvent(slot: .slotControlCenter, event: "slot.control_center.toggle") {
+                return
+            }
+        }
         if popover.isShown { closePanel(); return }
         panelVC.prepareToShow(from: btn)
         // Explicit ignoringOtherApps activation ensures LSUIElement popover becomes key window so
@@ -6369,6 +7060,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         panelVC.view.window?.makeKeyAndOrderFront(nil)
         monitorPanel()
         rescheduleTimer()
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls where url.pathExtension.lowercased() == "eldenpack" {
+            switch EldenPackInstaller.install(packURL: url) {
+            case .success(let res):
+                PluginSupervisor.shared.reloadPlugins()
+                PluginOverlayHUD.shared.show(EldenPluginOverlaySpec(
+                    title: "已安装插件包",
+                    subtitle: "\(res.pluginId)（\(res.kind.displayName)）",
+                    symbol: "shippingbox.fill",
+                    durationMs: 2600
+                ))
+            case .failure(let err):
+                PluginOverlayHUD.shared.show(EldenPluginOverlaySpec(
+                    title: "安装 .eldenpack 失败",
+                    subtitle: String(describing: err),
+                    symbol: "exclamationmark.triangle.fill",
+                    durationMs: 3200
+                ))
+            }
+        }
+        HelperSupervisor.shared.openCenterUI(section: "plugins")
     }
 }
 

@@ -4,6 +4,11 @@ import Foundation
 protocol KeyClickOutput: AnyObject {
     func playClick()
     func stop()
+    func setCustomSoundURL(_ url: URL?)
+}
+
+extension KeyClickOutput {
+    func setCustomSoundURL(_ url: URL?) {}
 }
 
 final class KeyClickPlayer: @unchecked Sendable {
@@ -22,6 +27,14 @@ final class KeyClickPlayer: @unchecked Sendable {
 
     init(output: KeyClickOutput) {
         self.output = output
+    }
+
+    @MainActor func setCustomSoundURL(_ url: URL?) {
+        queue.async {
+            self.idleStop?.cancel()
+            self.idleStop = nil
+            self.output.setCustomSoundURL(url)
+        }
     }
 
     @MainActor func playClick() {

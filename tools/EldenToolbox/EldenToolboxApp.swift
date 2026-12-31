@@ -2,6 +2,7 @@
 // EldenToolbox.app — Standalone management hub & permission center for Lenovo Legion Y700 Gen 4 (TB322FC / elden) macOS.
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 private final class CenterUIAppDelegate: NSObject, NSApplicationDelegate {
     static let hostedByCenter = CommandLine.arguments.contains("--hosted-by-center")
@@ -70,6 +71,19 @@ private final class CenterUIAppDelegate: NSObject, NSApplicationDelegate {
         // When hosted as EldenCenter.app/Contents/Helpers/elden-center-ui, exit cleanly on close (0 MB idle RAM).
         Self.hostedByCenter
     }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let packs = urls.filter { $0.pathExtension.lowercased() == "eldenpack" }
+        guard !packs.isEmpty else { return }
+        for url in packs {
+            let result = EldenPackInstaller.install(packURL: url)
+            NotificationCenter.default.post(
+                name: Notification.Name("org.elden.Toolbox.packImported"),
+                object: nil,
+                userInfo: ["result": result, "url": url]
+            )
+        }
+    }
 }
 
 @main
@@ -125,6 +139,12 @@ final class ToolboxViewModel: ObservableObject {
     @Published var installingToSystem = false
     @Published var checkedSystem: SystemRelease?
     @Published var plugins: [PluginDisplayItem] = []
+    @Published var slotStore: EldenSlotSelectionStore = EldenSlotSelectionStore.load()
+    @Published var feedStore: EldenPluginFeedStore = EldenPluginFeedStore.load()
+    @Published var storeCatalogItems: [(feedName: String, item: EldenStoreCatalogItem)] = []
+    @Published var storeLoading = false
+    @Published var storeStatusMessage = ""
+    @Published var installingStoreItemId: String? = nil
     @Published var cleaningLegacy = false
     @Published var manualTccGuideContext: ManualTccGuideContext? = nil
 
@@ -136,6 +156,9 @@ final class ToolboxViewModel: ObservableObject {
     }
 
     private var activateObserver: NSObjectProtocol?
+    private var packImportObserver: NSObjectProtocol?
+    private var slotReloadObserver: NSObjectProtocol?
+    private var safeModeObserver: NSObjectProtocol?
 
     init() {
         if let idx = CommandLine.arguments.firstIndex(of: "--section"),
@@ -153,6 +176,42 @@ final class ToolboxViewModel: ObservableObject {
                 NSApp.activate(ignoringOtherApps: true)
                 for w in NSApp.windows { w.makeKeyAndOrderFront(nil) }
             }
+        }
+        packImportObserver = NotificationCenter.default.addObserver(
+            forName: Notification.Name("org.elden.Toolbox.packImported"),
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let res = note.userInfo?["result"] as? Result<EldenPackInstaller.InstallResult, EldenPackInstaller.InstallError>
+            Task { @MainActor in
+                guard let self, let res else { return }
+                self.selectedSection = .plugins
+                switch res {
+                case .success(let info):
+                    DistributedNotificationCenter.default().postNotificationName(
+                        EldenPluginPaths.reloadNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
+                    DistributedNotificationCenter.default().postNotificationName(
+                        EldenPluginPaths.reloadSlotsNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
+                    self.showBanner("已安装「\(info.pluginId)」（\(info.kind.displayName)）。")
+                case .failure(let err):
+                    self.showBanner("安装 .eldenpack 失败：\(Self.describePackError(err))", isError: true)
+                }
+                self.refreshPluginsOnly()
+            }
+        }
+        slotReloadObserver = DistributedNotificationCenter.default().addObserver(
+            forName: EldenPluginPaths.reloadSlotsNotificationName,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.refreshPluginsOnly() }
+        }
+        safeModeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: EldenPluginPaths.safeModeNotificationName,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.refreshPluginsOnly() }
         }
     }
 
@@ -185,6 +244,7 @@ final class ToolboxViewModel: ObservableObject {
         let panelSubtitle: String?
         let panelSymbol: String?
         let panelMode: String?
+        let allowSecureField: Bool
 
         var id: String { plugin.id }
     }
@@ -446,7 +506,8 @@ final class ToolboxViewModel: ObservableObject {
                 panelTitle: rt?.panelTitle,
                 panelSubtitle: rt?.panelSubtitle,
                 panelSymbol: rt?.panelSymbol,
-                panelMode: rt?.panelMode
+                panelMode: rt?.panelMode,
+                allowSecureField: store.isSecureFieldExplicitlyApproved(for: p)
             )
         }
     }
@@ -455,6 +516,274 @@ final class ToolboxViewModel: ObservableObject {
         Task {
             let items = await Task.detached(priority: .userInitiated) { Self.loadPlugins() }.value
             self.plugins = items
+            self.slotStore = EldenSlotSelectionStore.load()
+            self.feedStore = EldenPluginFeedStore.load()
+        }
+    }
+
+    nonisolated static func describePackError(_ err: EldenPackInstaller.InstallError) -> String {
+        switch err {
+        case .fileNotFound: return "文件不存在或无法读取"
+        case .sha256Mismatch: return "SHA-256 校验失败，已阻止安装"
+        case .invalidArchive(let d): return "压缩包格式无效（\(d)）"
+        case .zipSlipDetected(let p): return "检测到危险越界路径（\(p)），已拦截"
+        case .archiveTooLarge: return "解压体积超过 32 MB 上限"
+        case .tooManyEntries: return "包内文件数量超过 256 个上限"
+        case .symlinkForbidden(let p): return "包内禁止包含符号链接（\(p)）"
+        case .invalidManifest(let r): return "清单 manifest.json 校验失败（\(r)）"
+        case .builtinNamespaceForbidden: return "禁止冒充官方内置命名空间 org.elden.builtin.*"
+        case .unsafeResourcePath(let p): return "资源路径不安全或缺失（\(p)）"
+        case .installFailed(let d): return "写入插件目录失败（\(d)）"
+        }
+    }
+
+    func importPackFile(at url: URL) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        Task {
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            let res = await Task.detached(priority: .userInitiated) {
+                EldenPackInstaller.install(packURL: url)
+            }.value
+            switch res {
+            case .success(let info):
+                DistributedNotificationCenter.default().postNotificationName(
+                    EldenPluginPaths.reloadNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
+                DistributedNotificationCenter.default().postNotificationName(
+                    EldenPluginPaths.reloadSlotsNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
+                showBanner("已安装「\(info.pluginId)」（\(info.kind.displayName)）。")
+            case .failure(let err):
+                showBanner("安装 .eldenpack 失败：\(Self.describePackError(err))", isError: true)
+            }
+            refreshPluginsOnly()
+        }
+    }
+
+    func pickAndImportPack() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if let packType = UTType(filenameExtension: "eldenpack") {
+            panel.allowedContentTypes = [packType, .zip]
+        } else {
+            panel.allowedContentTypes = [.zip]
+        }
+        panel.message = "选择要安装的 .eldenpack 插件或主题包"
+        if panel.runModal() == .OK, let url = panel.url {
+            importPackFile(at: url)
+        }
+    }
+
+    func selectSlotItem(_ pluginId: String, for slot: EldenPluginSlot) {
+        var st = EldenSlotSelectionStore.load()
+        st.activeSlots[slot.rawValue] = pluginId
+        try? st.save()
+        slotStore = st
+        if slot == .lockscreenTheme {
+            let chosen = plugins.first(where: { $0.id == pluginId })?.plugin
+            EldenPluginDiscovery.syncSharedLockscreenTheme(plugin: chosen, safeMode: st.safeMode)
+        }
+        DistributedNotificationCenter.default().postNotificationName(
+            EldenPluginPaths.reloadSlotsNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
+        showBanner("已切换「\(slot.displayName)」。")
+    }
+
+    func setSafeMode(_ enabled: Bool) {
+        var st = EldenSlotSelectionStore.load()
+        st.safeMode = enabled
+        if !enabled {
+            try? FileManager.default.removeItem(at: EldenPluginPaths.safeModeFlagFile)
+        }
+        try? st.save()
+        slotStore = st
+        let lockPlugin = st.activeSlots[EldenPluginSlot.lockscreenTheme.rawValue]
+            .flatMap { id in plugins.first(where: { $0.id == id })?.plugin }
+        EldenPluginDiscovery.syncSharedLockscreenTheme(plugin: lockPlugin, safeMode: enabled)
+        DistributedNotificationCenter.default().postNotificationName(
+            EldenPluginPaths.safeModeNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
+        showBanner(enabled ? "已开启安全模式（仅运行官方默认）。" : "已退出安全模式。")
+        refreshPluginsOnly()
+    }
+
+    func resetAllSlotsToDefaults() {
+        var st = EldenSlotSelectionStore.load()
+        st.resetAllToDefaults()
+        try? FileManager.default.removeItem(at: EldenPluginPaths.safeModeFlagFile)
+        try? st.save()
+        slotStore = st
+        EldenPluginDiscovery.syncSharedLockscreenTheme(plugin: nil, safeMode: false)
+        DistributedNotificationCenter.default().postNotificationName(
+            EldenPluginPaths.reloadSlotsNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
+        showBanner("已重置全部样式与插槽为官方默认。")
+        refreshPluginsOnly()
+    }
+
+    func setSecureFieldAllowed(_ item: PluginDisplayItem, allowed: Bool) {
+        let plugin = item.plugin
+        Task {
+            let ok: Bool = await Task.detached {
+                var store = EldenPluginTrustStore.load()
+                let changed = store.setSecureFieldAllowed(plugin, allowed: allowed)
+                if changed { try? store.save() }
+                return changed
+            }.value
+            if ok {
+                DistributedNotificationCenter.default().postNotificationName(
+                    EldenPluginPaths.reloadNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
+                showBanner(allowed ? "已授权「\(plugin.manifest.name)」在密码框输入（高风险）。" : "已收回「\(plugin.manifest.name)」密码框输入权限。")
+            } else {
+                showBanner("请先信任并启用该键盘插件。", isError: true)
+            }
+            refreshPluginsOnly()
+        }
+    }
+
+    func uninstallPlugin(_ item: PluginDisplayItem) {
+        guard item.plugin.source == .user else { return }
+        let dir = item.plugin.directoryURL
+        let id = item.id
+        Task {
+            await Task.detached {
+                try? FileManager.default.removeItem(at: dir)
+                var ts = EldenPluginTrustStore.load()
+                ts.records.removeValue(forKey: id)
+                try? ts.save()
+                var ss = EldenSlotSelectionStore.load()
+                for (k, v) in ss.activeSlots where v == id {
+                    ss.activeSlots.removeValue(forKey: k)
+                }
+                ss.enabledLayouts.removeAll { $0 == id }
+                ss.enabledWidgets.removeAll { $0 == id }
+                try? ss.save()
+            }.value
+            DistributedNotificationCenter.default().postNotificationName(
+                EldenPluginPaths.reloadNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
+            DistributedNotificationCenter.default().postNotificationName(
+                EldenPluginPaths.reloadSlotsNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
+            showBanner("已卸载「\(item.plugin.manifest.name)」。")
+            refreshPluginsOnly()
+        }
+    }
+
+    func addCustomFeed(name: String, url: String) {
+        var store = feedStore
+        switch store.addCustomFeed(name: name, url: url) {
+        case .success(let feed):
+            try? store.save()
+            feedStore = store
+            showBanner("已添加自定义源「\(feed.name)」。")
+            refreshStoreFeeds()
+        case .failure(.httpsRequired):
+            showBanner("安全限制：仅允许订阅 HTTPS 插件源。", isError: true)
+        case .failure(.duplicateURL):
+            showBanner("该插件源已存在。", isError: true)
+        case .failure(.invalidURL):
+            showBanner("插件源 URL 格式无效。", isError: true)
+        }
+    }
+
+    func removeCustomFeed(id: String) {
+        var store = feedStore
+        store.removeCustomFeed(id: id)
+        try? store.save()
+        feedStore = store
+        refreshStoreFeeds()
+    }
+
+    func refreshStoreFeeds() {
+        let activeFeeds = feedStore.feeds.filter(\.enabled)
+        storeLoading = true
+        storeStatusMessage = "正在同步 \(activeFeeds.count) 个插件源…"
+        Task {
+            let (items, errors) = await Task.detached(priority: .utility) { () -> ([(String, EldenStoreCatalogItem)], [String]) in
+                var collected: [(String, EldenStoreCatalogItem)] = []
+                var errs: [String] = []
+                let cfg = URLSessionConfiguration.ephemeral
+                cfg.timeoutIntervalForRequest = 8
+                cfg.timeoutIntervalForResource = 12
+                let session = URLSession(configuration: cfg)
+                let decoder = JSONDecoder()
+                for feed in activeFeeds {
+                    let candidates = EldenPluginFeedURLResolver.candidateURLs(for: feed.url)
+                    var fetched = false
+                    for cand in candidates {
+                        if let (data, resp) = try? await session.data(from: cand),
+                           let http = resp as? HTTPURLResponse,
+                           (200...299).contains(http.statusCode),
+                           let catalog = try? decoder.decode(EldenStoreCatalog.self, from: data) {
+                            for item in catalog.items {
+                                collected.append((catalog.feedName, item))
+                            }
+                            fetched = true
+                            break
+                        }
+                    }
+                    if !fetched {
+                        errs.append(feed.name)
+                    }
+                }
+                return (collected, errs)
+            }.value
+            self.storeCatalogItems = items
+            self.storeLoading = false
+            if !errors.isEmpty {
+                self.storeStatusMessage = items.isEmpty
+                    ? "暂时无法连接插件源（\(errors.joined(separator: "、"))），可稍后重试或拖入本地 .eldenpack。"
+                    : "已加载 \(items.count) 项（以下源同步失败：\(errors.joined(separator: "、"))）。"
+            } else {
+                self.storeStatusMessage = "已同步 \(items.count) 个社区样式与插件。"
+            }
+        }
+    }
+
+    func installStoreItem(_ item: EldenStoreCatalogItem) {
+        installingStoreItemId = item.id
+        Task {
+            let (installed, errMsg) = await Task.detached(priority: .userInitiated) { () -> (EldenPackInstaller.InstallResult?, String?) in
+                let candidates = EldenPluginFeedURLResolver.candidateURLs(
+                    for: item.downloadURL, mirrors: item.mirrorURLs ?? []
+                )
+                guard !candidates.isEmpty else {
+                    return (nil, "下载地址必须为有效的 HTTPS 链接")
+                }
+                let cfg = URLSessionConfiguration.ephemeral
+                cfg.timeoutIntervalForRequest = 15
+                cfg.timeoutIntervalForResource = 60
+                let session = URLSession(configuration: cfg)
+                for cand in candidates {
+                    if let (tmpURL, resp) = try? await session.download(from: cand),
+                       let http = resp as? HTTPURLResponse,
+                       (200...299).contains(http.statusCode) {
+                        let localPack = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("elden-store-\(UUID().uuidString).eldenpack")
+                        defer { try? FileManager.default.removeItem(at: localPack) }
+                        do {
+                            try FileManager.default.moveItem(at: tmpURL, to: localPack)
+                        } catch {
+                            continue
+                        }
+                        let expected = (item.sha256 ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        switch EldenPackInstaller.install(packURL: localPack, expectedSHA256: expected.isEmpty ? nil : expected) {
+                        case .success(let res):
+                            return (res, nil)
+                        case .failure(let err):
+                            return (nil, Self.describePackError(err))
+                        }
+                    }
+                }
+                return (nil, "全部镜像均下载失败，请检查网络或手动拖入 .eldenpack")
+            }.value
+            self.installingStoreItemId = nil
+            if let res = installed {
+                DistributedNotificationCenter.default().postNotificationName(
+                    EldenPluginPaths.reloadNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
+                DistributedNotificationCenter.default().postNotificationName(
+                    EldenPluginPaths.reloadSlotsNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
+                self.showBanner("已从广场安装「\(item.name)」（\(res.kind.displayName)）。")
+                self.refreshPluginsOnly()
+            } else {
+                self.showBanner("安装失败：\(errMsg ?? "未知错误")", isError: true)
+            }
         }
     }
 
@@ -543,6 +872,14 @@ final class ToolboxViewModel: ObservableObject {
     func showBanner(_ message: String, isError: Bool = false) {
         bannerMessage = message
         bannerIsError = isError
+        if !isError && !message.isEmpty {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                if self?.bannerMessage == message && self?.bannerIsError == false {
+                    self?.bannerMessage = ""
+                }
+            }
+        }
     }
 
     func toggleAutostart(tool: ToolCode, enable: Bool) {
@@ -1753,35 +2090,83 @@ private struct DiagnosticsPage: View {
     }
 }
 
-// MARK: - 6. Plugins Management Page (Stage 3 Out-of-Process Sandbox)
+// MARK: - 6. Plugins, Themes & Store Page (Protocol v2)
 
 private struct PluginsPage: View {
     @ObservedObject var vm: ToolboxViewModel
+    @State private var selectedTab = 0 // 0=外观与插槽, 1=已安装与权限, 2=插件广场
+    @State private var slotFilter: String = "all"
+    @State private var dropTargeted = false
+    @State private var newFeedName = ""
+    @State private var newFeedURL = ""
+
+    private let filterOptions: [(String, String)] = [
+        ("all", "全部"),
+        ("keyboard", "软键盘"),
+        ("trackpad", "触控板"),
+        ("center", "控制中心"),
+        ("overlay", "悬浮窗"),
+        ("lockscreen", "锁屏主题"),
+        ("provider", "整套替换"),
+    ]
+
+    private func matchesFilter(_ slot: EldenPluginSlot?, kind: EldenPluginKind) -> Bool {
+        if slotFilter == "all" { return true }
+        if slotFilter == "provider" { return kind == .slotProvider }
+        guard let slot else { return false }
+        switch slotFilter {
+        case "keyboard": return slot == .keyboardTheme || slot == .keyboardLayout || slot == .slotKeyboard
+        case "trackpad": return slot == .trackpadTheme || slot == .trackpadGestures || slot == .slotTrackpad
+        case "center": return slot == .centerTheme || slot == .centerWidget || slot == .slotControlCenter
+        case "overlay": return slot == .overlayTheme || slot == .slotOverlayHud || slot == .slotOverlayRotation
+        case "lockscreen": return slot == .lockscreenTheme
+        default: return true
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Text("插件管理").font(.title3.bold())
-                Spacer()
-                Button {
-                    let url = EldenPopoverLayout.ensureTemplateFile()
-                    NSWorkspace.shared.open(url)
-                } label: {
-                    Label("自定义弹窗布局", systemImage: "rectangle.3.group")
+            HStack(spacing: 10) {
+                Text("插件与外观")
+                    .font(.title3.bold())
+                    .lineLimit(1)
+                    .fixedSize()
+                Picker("", selection: $selectedTab) {
+                    Text("外观与插槽").tag(0)
+                    Text("已安装与权限").tag(1)
+                    Text("插件广场").tag(2)
                 }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
+                Spacer(minLength: 6)
+                Button {
+                    vm.pickAndImportPack()
+                } label: {
+                    Label("导入包", systemImage: "square.and.arrow.down")
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                .help("导入 .eldenpack 插件或主题包")
                 .controlSize(.small)
                 Button {
                     vm.openPluginsDirectory()
                 } label: {
-                    Label("打开插件目录", systemImage: "folder")
+                    Label("目录", systemImage: "folder")
+                        .lineLimit(1)
+                        .fixedSize()
                 }
+                .help("打开插件目录")
                 .controlSize(.small)
                 Button {
                     DistributedNotificationCenter.default().postNotificationName(
                         EldenPluginPaths.reloadNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
                     vm.refreshPluginsOnly()
+                    if selectedTab == 2 { vm.refreshStoreFeeds() }
                 } label: {
-                    Label("重新扫描", systemImage: "arrow.clockwise")
+                    Label("刷新", systemImage: "arrow.clockwise")
+                        .lineLimit(1)
+                        .fixedSize()
                 }
                 .controlSize(.small)
             }
@@ -1790,53 +2175,268 @@ private struct PluginsPage: View {
             Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    // Architecture & safety overview
-                    HStack(alignment: .top, spacing: 12) {
-                        Image(systemName: "shield.lefthalf.filled")
-                            .font(.title2)
-                            .foregroundStyle(.blue)
-                        VStack(alignment: .leading, spacing: 4) {
-                            let hostName = (vm.snapshot?.legacyResidue.unifiedCenterInstalled == true || EldenAppBundle.isHostedByCenter) ? "EldenCenter" : "EldenStatus"
-                            Text("单权限微内核 + 进程外沙箱插件").font(.headline)
-                            Text("社区插件在独立子进程中运行，自身无需任何系统权限；只能按 manifest.json 声明的能力通过本地 Broker Socket 与 \(hostName) 通信。新放入的社区插件默认处于「待信任」状态，不会静默覆盖官方组件。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                    if vm.plugins.isEmpty {
-                        VStack(spacing: 10) {
-                            Image(systemName: "puzzlepiece.extension")
-                                .font(.system(size: 38))
-                                .foregroundStyle(.secondary)
-                            Text("尚未安装社区插件").font(.headline)
-                            Text("将包含 manifest.json 的插件文件夹放入 ~/Library/Application Support/Elden/Plugins/ 后，点击右上角「重新扫描」即可在此审批启用。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                                .frame(maxWidth: 440)
-                            Button("打开插件目录") { vm.openPluginsDirectory() }
-                                .buttonStyle(.borderedProminent)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 36)
-                    } else {
-                        VStack(spacing: 10) {
-                            ForEach(vm.plugins) { item in
-                                PluginItemCard(item: item, vm: vm)
+                VStack(alignment: .leading, spacing: 14) {
+                    // Category filter pills
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(filterOptions, id: \.0) { opt in
+                                Button(opt.1) { slotFilter = opt.0 }
+                                    .buttonStyle(.bordered)
+                                    .tint(slotFilter == opt.0 ? .accentColor : .secondary)
+                                    .controlSize(.small)
                             }
                         }
                     }
 
-                    Text("支持声明能力：telemetry.read（遥测只读）、ui.statusbar（状态栏文本）、ui.card（控制中心卡片）、ui.overlay（无焦点浮层）、ui.panel（专属二级页/独立窗口入口）、input.insert_text（安全文本插入）、hardware.haptic（双马达震动反馈）、system.control（白名单硬件联动）。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    if selectedTab == 0 {
+                        slotsAndThemesContent
+                    } else if selectedTab == 1 {
+                        installedPluginsContent
+                    } else {
+                        storeContent
+                    }
                 }
                 .padding(20)
+            }
+        }
+        .overlay {
+            if dropTargeted {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, dash: [8, 6]))
+                    .background(Color.accentColor.opacity(0.08))
+                    .overlay(
+                        Label("松开以安装 .eldenpack 插件或主题包", systemImage: "shippingbox.fill")
+                            .font(.headline)
+                            .foregroundStyle(Color.accentColor)
+                    )
+                    .padding(10)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
+            guard let provider = providers.first else { return false }
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                guard let data = item as? Data,
+                      let url = URL(dataRepresentation: data, relativeTo: nil),
+                      url.pathExtension.lowercased() == "eldenpack" else { return }
+                Task { @MainActor in vm.importPackFile(at: url) }
+            }
+            return true
+        }
+        .onChange(of: selectedTab) { _, tab in
+            if tab == 2 && vm.storeCatalogItems.isEmpty && !vm.storeLoading {
+                vm.refreshStoreFeeds()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var slotsAndThemesContent: some View {
+        HStack(spacing: 12) {
+            Toggle("安全模式（仅运行官方默认）", isOn: Binding(
+                get: { vm.slotStore.safeMode },
+                set: { vm.setSafeMode($0) }
+            ))
+            .toggleStyle(.switch)
+            Spacer()
+            Button("一键重置全部样式与插槽为默认") {
+                vm.resetAllSlotsToDefaults()
+            }
+            .controlSize(.small)
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+        if let notice = vm.slotStore.lastFallbackNotice {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange)
+                Text("最近自动回退：\(notice.failedPluginName)（\(notice.slot)）→ 已切回官方默认。原因：\(notice.reason)")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+
+        let visibleSlots: [EldenPluginSlot] = EldenPluginSlot.allCases.filter { slot in
+            if slot == .centerWidget { return false }
+            let k = slot.expectedKinds.first ?? .extensionPlugin
+            return matchesFilter(slot, kind: k)
+        }
+        ForEach(visibleSlots, id: \.self) { slot in
+            let options = vm.plugins.filter { $0.plugin.manifest.parsedSlot == slot }
+            let activeId = vm.slotStore.activeSlots[slot.rawValue] ?? slot.defaultBuiltinId
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(slot.displayName).font(.headline)
+                    Text(slot.rawValue).font(.caption2).foregroundStyle(.secondary)
+                    Spacer()
+                    if slot == .lockscreenTheme {
+                        Text("仅声明式主题 · 官方签名安全渲染")
+                            .font(.caption2).foregroundStyle(.green)
+                    } else if slot.isExecutableProviderSlot {
+                        Text("支持整套替换 · 3s/3次自动熔断兜底")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                if options.isEmpty {
+                    Text("当前使用官方内置默认：\(slot.defaultBuiltinId)（可在插件广场或拖入 .eldenpack 添加更多）")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 8)], spacing: 8) {
+                        ForEach(options) { opt in
+                            let isActive = (opt.id == activeId) || (activeId == slot.defaultBuiltinId && opt.id == slot.defaultBuiltinId)
+                            Button {
+                                vm.selectSlotItem(opt.id, for: slot)
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(opt.plugin.manifest.name).font(.callout.weight(.medium))
+                                        Text(opt.plugin.source.displayName).font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if isActive {
+                                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    (isActive ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08)),
+                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+    }
+
+    @ViewBuilder
+    private var installedPluginsContent: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "shield.lefthalf.filled").font(.title2).foregroundStyle(.blue)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("单权限微内核 + Protocol v2 插件沙箱").font(.headline)
+                Text("零代码主题/布局包免权限即装即用；可执行插件在独立子进程运行，经 Broker v2 代理访问受控能力，零额外 TCC 弹窗。可将 .eldenpack 直接拖入此窗口安装。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+        let filtered = vm.plugins.filter { matchesFilter($0.plugin.manifest.parsedSlot, kind: $0.plugin.manifest.parsedKind) }
+        if filtered.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: "puzzlepiece.extension").font(.system(size: 38)).foregroundStyle(.secondary)
+                Text("当前分类暂无已安装项").font(.headline)
+                Text("点击右上角「导入 .eldenpack」或直接将 .eldenpack 文件拖进窗口即可安装。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 36)
+        } else {
+            VStack(spacing: 10) {
+                ForEach(filtered) { item in
+                    PluginItemCard(item: item, vm: vm)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var storeContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("订阅源管理（仅限 HTTPS）").font(.headline)
+                Spacer()
+                if vm.storeLoading { ProgressView().controlSize(.small) }
+                Button("同步广场") { vm.refreshStoreFeeds() }.controlSize(.small)
+            }
+            ForEach(vm.feedStore.feeds) { feed in
+                HStack {
+                    Image(systemName: feed.isOfficial ? "checkmark.seal.fill" : "globe")
+                        .foregroundStyle(feed.isOfficial ? .blue : .secondary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(feed.name).font(.callout.weight(.medium))
+                        Text(feed.url).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer()
+                    if !feed.isOfficial {
+                        Button("移除") { vm.removeCustomFeed(id: feed.id) }
+                            .controlSize(.small)
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                TextField("源名称（可选）", text: $newFeedName).frame(maxWidth: 160)
+                TextField("https://example.com/plugins-v2.json", text: $newFeedURL)
+                Button("添加源") {
+                    vm.addCustomFeed(name: newFeedName, url: newFeedURL)
+                    newFeedName = ""
+                    newFeedURL = ""
+                }
+                .disabled(newFeedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if !vm.storeStatusMessage.isEmpty {
+                Text(vm.storeStatusMessage).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+        let visibleItems = vm.storeCatalogItems.filter { matchesFilter($0.item.parsedSlot, kind: $0.item.parsedKind) }
+        if visibleItems.isEmpty && !vm.storeLoading {
+            Text("当前筛选下暂无远端条目。你也可以直接拖入本地 .eldenpack 包离线安装。")
+                .font(.caption).foregroundStyle(.secondary)
+                .padding(.vertical, 24)
+        } else {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 10)], spacing: 10) {
+                ForEach(visibleItems, id: \.item.id) { entry in
+                    let it = entry.item
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(it.name).font(.headline).lineLimit(1)
+                            Spacer()
+                            Text("v\(it.version)").font(.caption2).foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 6) {
+                            Text(it.parsedKind.displayName).font(.caption2)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                            if let s = it.parsedSlot {
+                                Text(s.displayName).font(.caption2)
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                    .background(.quaternary, in: Capsule())
+                            }
+                            Spacer()
+                            Text(entry.feedName).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        if let desc = it.description, !desc.isEmpty {
+                            Text(desc).font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                        }
+                        HStack {
+                            if let sha = it.sha256, !sha.isEmpty {
+                                Label("SHA-256 校验", systemImage: "checkmark.shield").font(.caption2).foregroundStyle(.green)
+                            }
+                            Spacer()
+                            Button(vm.installingStoreItemId == it.id ? "安装中…" : "安装") {
+                                vm.installStoreItem(it)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(vm.installingStoreItemId != nil)
+                        }
+                    }
+                    .padding(12)
+                    .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
             }
         }
     }
@@ -1855,6 +2455,12 @@ private struct PluginItemCard: View {
         }
     }
 
+    private var supportsSecureOptIn: Bool {
+        item.plugin.manifest.parsedKind == .slotProvider
+            && item.plugin.manifest.parsedSlot == .slotKeyboard
+            && item.plugin.manifest.parsedCapabilities.contains(.inputSecureField)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 10) {
@@ -1864,6 +2470,18 @@ private struct PluginItemCard: View {
                         Text("v\(item.plugin.manifest.version)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        Text(item.plugin.manifest.parsedKind.displayName)
+                            .font(.caption2)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        if let slot = item.plugin.manifest.parsedSlot {
+                            Text(slot.displayName)
+                                .font(.caption2)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.quaternary, in: Capsule())
+                        }
                         Text(item.plugin.source.displayName)
                             .font(.caption2.weight(.medium))
                             .padding(.horizontal, 6)
@@ -1900,6 +2518,12 @@ private struct PluginItemCard: View {
                         }
                         .controlSize(.small)
                     }
+                    if item.plugin.source == .user {
+                        Button("卸载") {
+                            vm.uninstallPlugin(item)
+                        }
+                        .controlSize(.small)
+                    }
                     Toggle("", isOn: Binding(
                         get: { item.enabled },
                         set: { vm.setPluginEnabled(item, enabled: $0) }
@@ -1913,25 +2537,40 @@ private struct PluginItemCard: View {
                 Text(desc).font(.callout).foregroundStyle(.secondary)
             }
 
-            // Capability pills
-            HStack(spacing: 6) {
-                ForEach(item.plugin.manifest.parsedCapabilities, id: \.self) { cap in
-                    HStack(spacing: 4) {
-                        if cap.isHighRisk {
-                            Image(systemName: "exclamationmark.triangle.fill").font(.caption2)
+            if !item.plugin.manifest.parsedCapabilities.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(item.plugin.manifest.parsedCapabilities, id: \.self) { cap in
+                        HStack(spacing: 4) {
+                            if cap.isHighRisk {
+                                Image(systemName: "exclamationmark.triangle.fill").font(.caption2)
+                            }
+                            Text(cap.displayName).font(.caption2.weight(.medium))
                         }
-                        Text(cap.displayName).font(.caption2.weight(.medium))
+                        .foregroundStyle(cap.isHighRisk ? .orange : .primary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background((cap.isHighRisk ? Color.orange : Color.accentColor).opacity(0.12), in: Capsule())
+                        .help(cap.summary)
                     }
-                    .foregroundStyle(cap.isHighRisk ? .orange : .primary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background((cap.isHighRisk ? Color.orange : Color.accentColor).opacity(0.12), in: Capsule())
-                    .help(cap.summary)
+                    Spacer()
+                    if let bar = item.statusBarText, !bar.isEmpty {
+                        Text("状态栏：\(bar)").font(.caption2).foregroundStyle(.secondary)
+                    }
                 }
-                Spacer()
-                if let bar = item.statusBarText, !bar.isEmpty {
-                    Text("状态栏：\(bar)").font(.caption2).foregroundStyle(.secondary)
+            }
+
+            if supportsSecureOptIn && item.trust == .approved {
+                HStack(spacing: 8) {
+                    Image(systemName: "key.fill").foregroundStyle(.red)
+                    Toggle("允许在密码框与提权弹窗输入（高风险）", isOn: Binding(
+                        get: { item.allowSecureField },
+                        set: { vm.setSecureFieldAllowed(item, allowed: $0) }
+                    ))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.red)
                 }
+                .padding(8)
+                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             if let reason = item.faultReason ?? item.trustReason, !reason.isEmpty {

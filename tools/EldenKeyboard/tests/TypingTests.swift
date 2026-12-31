@@ -236,11 +236,27 @@ struct TypingTests {
         checkCandidateInsertion()
         checkPanelSizes()
         try checkSplit()
+        try PackTests.run()
         checkNumberPad()
         let panel = KeyboardState()
         panel.previewText = ""
         panel.prefs = Preferences()
         precondition(panel.showsLayoutSwitch)
+        // Native macOS IME is the default for full/touch/split; Nine-Key keeps built-in Pinyin.
+        let imeState = KeyboardState()
+        imeState.prefs = Preferences()
+        imeState.sourceMode = .pinyin
+        for b in [Board.full, .touch, .split] {
+            imeState.prefs.board = b
+            precondition(!imeState.prefs.usesBuiltinPinyin && imeState.mode == .system && imeState.badge == "中")
+        }
+        imeState.prefs.board = .nine
+        precondition(imeState.mode == .pinyin)
+        imeState.prefs.builtinPinyin = true
+        for b in [Board.full, .touch, .split] {
+            imeState.prefs.board = b
+            precondition(imeState.mode == .pinyin)
+        }
         panel.prefs.board = .nine
         precondition(panel.board == .nine && panel.mode == .pinyin && panel.showsLayoutSwitch)
         precondition(panel.usesNineSize)

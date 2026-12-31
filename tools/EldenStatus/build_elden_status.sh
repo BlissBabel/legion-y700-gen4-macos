@@ -66,9 +66,9 @@ PLIST
 
 swiftc -O -target arm64-apple-macos15.0 \
   -framework AppKit -framework SwiftUI -framework Foundation -framework IOKit -framework SystemConfiguration \
-  -framework Carbon -framework Security \
+  -framework Carbon -framework Security -framework CoreAudio -framework AudioToolbox \
   -import-objc-header "$DIR/../EldenLockSwitch.h" \
-  "$DIR/../EldenLockBackdrop.swift" "$DIR/../EldenPluginContract.swift" "$DIR/PluginSupervisor.swift" \
+  "$DIR/../EldenLockBackdrop.swift" "$DIR/../EldenPluginContract.swift" "$DIR/CenterOverlayPacks.swift" "$DIR/SlotManager.swift" "$DIR/PluginSupervisor.swift" \
   "$DIR/NPU.swift" "$DIR/SleepPolicy.swift" "$DIR/BootSwitch.swift" \
   "$DIR/../SystemUpdate.swift" "$DIR/LockWakeState.swift" "$DIR/EldenStatus.swift" -o "$APP/Contents/MacOS/EldenStatus"
 
@@ -92,6 +92,7 @@ if [ -f "$KB_DIR/EldenFullKeyboard.swift" ] && [ -f "$DIR/../TinyASR/native.sh" 
   cp "$tiny_src/LICENSE" "$APP/Contents/Resources/TinyASR-LICENSE.txt"
   cp "$KB_DIR/Pinyin.txt" "$KB_DIR/Lexicon-LICENSE.txt" "$APP/Contents/Resources/"
   swiftc "${tiny_flags[@]}" -parse-as-library -target "$KBD_TARGET" -sdk "$KBD_SDK" -O \
+    "$DIR/../EldenPluginContract.swift" "$KB_DIR/KeyboardPackEngine.swift" \
     "$KB_DIR/EldenFullKeyboard.swift" "$KB_DIR/KeyClickPlayer.swift" "$KB_DIR/FocusPolicy.swift" \
     "$KB_DIR/FocusProbe.swift" "$KB_DIR/Lexicon.swift" "$KB_DIR/Preferences.swift" \
     "$KB_DIR/DoubaoVoice.swift" "$KB_DIR/ShortcutPad.swift" "$KB_DIR/NumberPad.swift" \

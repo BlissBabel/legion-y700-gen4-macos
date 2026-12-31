@@ -37,7 +37,7 @@ enum Board: String, Codable, CaseIterable {
 }
 enum KeyboardTransparency {
     static let key = "Transparency"
-    static let range = 5.0...85.0
+    static let range = 0.0...85.0
 
     static func clamp(_ percent: Double) -> Double {
         min(range.upperBound, max(range.lowerBound, percent))
@@ -168,6 +168,8 @@ struct Preferences: Codable, Equatable {
         }
     }
     var traditional = false, punctuation = true, glide = true, autoSpace = true
+    var builtinPinyin: Bool?
+    var usesBuiltinPinyin: Bool { builtinPinyin == true }
     var numberRow = false, spaceCursor = true, alternate = true
     var delay = 0.38
     var fuzzy = Set<String>()
@@ -203,13 +205,32 @@ struct Preferences: Codable, Equatable {
     // A preview has its own output and does not persist layout changes.
     @Published var previewText: String?
     @Published var shortcutNotice: String?
+    @Published var packSnapshot: KeyboardPackSnapshot = KeyboardPackRegistry.loadSnapshot()
+    private var lastAppliedLayoutSlotId: String? = nil
+    @Published var activeCustomLayoutId: String? = nil {
+        didSet {
+            if oldValue != activeCustomLayoutId {
+                customLayoutChanged?()
+            }
+        }
+    }
+    var themeChanged: ((LoadedTheme) -> Void)?
+    var customLayoutChanged: (() -> Void)?
+    var activeTheme: LoadedTheme { packSnapshot.activeTheme }
+    var activeCustomLayout: KeyboardLayoutSpec? {
+        guard !secure, let cid = activeCustomLayoutId else { return nil }
+        return packSnapshot.customGridLayouts().first(where: { $0.id == cid })?.spec
+    }
     // A single value follows the keyboard across layouts, including panel rebuilds.
     @Published var transparency = KeyboardTransparency.clamp(
-        UserDefaults.standard.object(forKey: KeyboardTransparency.key) as? Double ?? 42
+        UserDefaults.standard.object(forKey: KeyboardTransparency.key) as? Double
+            ?? kEldenKeyboardDefaults.object(forKey: KeyboardTransparency.key) as? Double
+            ?? 0
     ) {
         didSet {
             if previewText == nil {
                 UserDefaults.standard.set(transparency, forKey: KeyboardTransparency.key)
+                kEldenKeyboardDefaults.set(transparency, forKey: KeyboardTransparency.key)
             }
             refreshOpacity?(transparency)
         }
@@ -266,6 +287,7 @@ struct Preferences: Codable, Equatable {
     var mode: TypingMode {
         if secure { return .system }
         if board == .nine || (previewText != nil && board == .full) { return .pinyin }
+        if sourceMode == .pinyin && !prefs.usesBuiltinPinyin { return .system }
         return sourceMode
     }
     var usesNineSize: Bool { !secure && prefs.usesNineSize }
@@ -285,7 +307,95 @@ struct Preferences: Codable, Equatable {
     var board: Board { secure ? .full : prefs.activeBoard }
     // The single-window T9 preview needs its own output area and exit button.
     var layouts: [Board] {
-        previewText == nil ? Board.allCases : Board.allCases.filter { $0 != .split }
+        packSnapshot.enabledBoards(includeSplit: previewText == nil)
+    }
+
+    func reloadPacks() {
+        let snap = KeyboardPackRegistry.loadSnapshot()
+        packSnapshot = snap
+        if let cid = activeCustomLayoutId,
+           !snap.customGridLayouts().contains(where: { $0.id == cid }) {
+            activeCustomLayoutId = nil
+        }
+        let allowedBoards = snap.enabledBoards(includeSplit: previewText == nil)
+        if !allowedBoards.contains(prefs.board), let fallback = allowedBoards.first {
+            prefs.board = fallback
+        }
+        if let layoutSlotId = snap.activeLayoutId, layoutSlotId != lastAppliedLayoutSlotId {
+            lastAppliedLayoutSlotId = layoutSlotId
+            if let layout = snap.layouts.first(where: { $0.id == layoutSlotId }) {
+                if layout.spec.isCustomGrid {
+                    activeCustomLayoutId = layout.id
+                    if prefs.board != .full { prefs.selectLayout(.full) }
+                } else if let firstRaw = layout.spec.mappedBoards?.first,
+                          let targetBoard = Board(rawValue: firstRaw) {
+                    activeCustomLayoutId = nil
+                    prefs.board = targetBoard
+                }
+            }
+        } else if snap.activeLayoutId == nil {
+            lastAppliedLayoutSlotId = nil
+        }
+        themeChanged?(snap.activeTheme)
+    }
+
+    func selectTheme(_ themeId: String) {
+        if previewText == nil {
+            KeyboardPackRegistry.saveActiveTheme(themeId, postNotification: true)
+        }
+        let snap = KeyboardPackRegistry.loadSnapshot()
+        let updated = KeyboardPackSnapshot(
+            themes: snap.themes,
+            layouts: snap.layouts,
+            activeThemeId: snap.themes.contains(where: { $0.id == themeId }) ? themeId : KeyboardThemeSpec.defaultGlassId,
+            enabledLayoutIds: snap.enabledLayoutIds,
+            safeMode: snap.safeMode,
+            activeLayoutId: snap.activeLayoutId
+        )
+        packSnapshot = updated
+        themeChanged?(updated.activeTheme)
+    }
+
+    @discardableResult
+    func setLayoutPackEnabled(_ layoutId: String, enabled: Bool) -> Bool {
+        var ids = packSnapshot.enabledLayoutIds
+        if enabled {
+            if !ids.contains(layoutId) { ids.append(layoutId) }
+        } else {
+            guard ids.count > 1 || !ids.contains(layoutId) else { return false }
+            ids.removeAll { $0 == layoutId }
+        }
+        let finalIds: [String]
+        if previewText == nil {
+            finalIds = KeyboardPackRegistry.saveEnabledLayouts(ids, postNotification: false)
+        } else {
+            finalIds = ids.isEmpty ? [KeyboardLayoutSpec.defaultFullId] : ids
+        }
+        let updated = KeyboardPackSnapshot(
+            themes: packSnapshot.themes,
+            layouts: packSnapshot.layouts,
+            activeThemeId: packSnapshot.activeThemeId,
+            enabledLayoutIds: finalIds,
+            safeMode: packSnapshot.safeMode
+        )
+        packSnapshot = updated
+        if let cid = activeCustomLayoutId,
+           !updated.customGridLayouts().contains(where: { $0.id == cid }) {
+            activeCustomLayoutId = nil
+        }
+        let allowedBoards = updated.enabledBoards(includeSplit: previewText == nil)
+        if !allowedBoards.contains(prefs.board), let fallback = allowedBoards.first {
+            prefs.board = fallback
+        }
+        return true
+    }
+
+    func resetPacksToDefault() {
+        if previewText == nil {
+            KeyboardPackRegistry.resetKeyboardPacksToDefault(postNotification: false)
+        }
+        activeCustomLayoutId = nil
+        reloadPacks()
     }
     @Published private(set) var pageSize = 5
     func updatePageSize(for width: CGFloat) {
@@ -339,10 +449,11 @@ struct LayoutMenu: View {
     @ObservedObject var model: KeyboardState
 
     private func option(_ title: String, _ board: Board, input: Board? = nil) -> some View {
-        let selected = board == .split
+        let selected = model.activeCustomLayoutId == nil && (board == .split
             ? model.prefs.split && input == model.prefs.activeBoard
-            : model.prefs.activeBoard == board && (!model.prefs.split || board == .digits || board == .symbols)
+            : model.prefs.activeBoard == board && (!model.prefs.split || board == .digits || board == .symbols))
         return Button {
+            model.activeCustomLayoutId = nil
             model.prefs.selectLayout(board, splitInput: input)
         } label: {
             if selected { Label(title, systemImage: "checkmark") }
@@ -358,6 +469,22 @@ struct LayoutMenu: View {
                     option("分体九键", .split, input: .nine)
                 } else {
                     option(board.rawValue, board)
+                }
+            }
+            let customLayouts = model.packSnapshot.customGridLayouts()
+            if !customLayouts.isEmpty {
+                Divider()
+                ForEach(customLayouts) { layout in
+                    Button {
+                        model.activeCustomLayoutId = layout.id
+                        model.prefs.selectLayout(.full)
+                    } label: {
+                        if model.activeCustomLayoutId == layout.id {
+                            Label(layout.spec.name, systemImage: "checkmark")
+                        } else {
+                            Text(layout.spec.name)
+                        }
+                    }
                 }
             }
         }
@@ -602,8 +729,16 @@ struct KeyboardSettings: View {
                         Picker("默认布局", selection: $model.prefs.board) {
                             ForEach(model.layouts, id: \.self) { Text($0.rawValue) }
                         }
+                        Toggle("关闭键盘透明度（实体不透明）", isOn: Binding(
+                            get: { model.transparency == 0 },
+                            set: { model.transparency = $0 ? 0 : 25 }
+                        ))
                         Slider(value: $model.transparency, in: KeyboardTransparency.range, step: 1) {
-                            Text("键盘透明度 \(Int(model.transparency.rounded()))%").monospacedDigit()
+                            if model.transparency == 0 {
+                                Text("键盘透明度 已关闭（0%）").monospacedDigit()
+                            } else {
+                                Text("键盘透明度 \(Int(model.transparency.rounded()))%").monospacedDigit()
+                            }
                         }
                         .accessibilityValue("\(Int(model.transparency.rounded()))%")
                         Toggle("触屏全拼显示数字行", isOn: $model.prefs.numberRow).disabled(model.board != .touch)
@@ -618,6 +753,40 @@ struct KeyboardSettings: View {
                             .help("重新启动触控键盘并检查系统与App保护覆盖权限，保留当前设置")
                         }
                         Text("拖动键盘四角调节宽高，拖动键盘外侧的横条移动。内置文字和表情上屏需系统与App保护覆盖权限，外接键盘始终使用系统输入源。").foregroundStyle(.secondary)
+                    }
+                    Section("外观皮肤与布局包") {
+                        Picker("键盘皮肤", selection: Binding(
+                            get: { model.packSnapshot.activeThemeId },
+                            set: { model.selectTheme($0) }
+                        )) {
+                            ForEach(model.packSnapshot.themes) { theme in
+                                Text(theme.source == .builtin ? theme.spec.name : "\(theme.spec.name)（扩展）")
+                                    .tag(theme.id)
+                            }
+                        }
+                        if let desc = model.activeTheme.spec.description, !desc.isEmpty {
+                            Text(desc).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if model.packSnapshot.safeMode {
+                            Text("安全模式已开启，已临时仅显示官方默认皮肤与布局。").font(.caption).foregroundStyle(.orange)
+                        }
+                        Text("启用的布局（至少保留 1 项）").font(.caption).foregroundStyle(.secondary)
+                        ForEach(model.packSnapshot.layouts) { layout in
+                            let isOn = model.packSnapshot.enabledLayoutIds.contains(layout.id)
+                            let isLast = isOn && model.packSnapshot.enabledLayoutIds.count <= 1
+                            Toggle(
+                                layout.source == .builtin ? layout.spec.name : "\(layout.spec.name)（扩展）",
+                                isOn: Binding(
+                                    get: { isOn },
+                                    set: { model.setLayoutPackEnabled(layout.id, enabled: $0) }
+                                )
+                            )
+                            .toggleStyle(.checkbox)
+                            .disabled(isLast)
+                        }
+                        Button("重置默认皮肤与布局") {
+                            model.resetPacksToDefault()
+                        }
                     }
                     Section("按键反馈") {
                         Toggle("按键音", isOn: $model.prefs.sounds)
@@ -640,6 +809,13 @@ struct KeyboardSettings: View {
                     }
                 case 2:
                     Section("内置拼音") {
+                        Toggle("启用内置离线拼音（替代系统原生拼音）", isOn: Binding(
+                            get: { model.prefs.usesBuiltinPinyin },
+                            set: { model.prefs.builtinPinyin = $0 }
+                        ))
+                        Text("默认关闭：全拼与分体键盘直接走 macOS 原生拼音或第三方系统输入法（支持整句、简拼与云联想）。九宫格始终使用内置拼音词库。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         Toggle("输出繁体中文", isOn: $model.prefs.traditional)
                         Toggle("使用中文标点", isOn: $model.prefs.punctuation)
                         Text("全拼用数字选词。九宫格用 2–9 输入拼音，点左侧读音筛选，回车输入数字原文。空格选当前页首词。").foregroundStyle(.secondary)

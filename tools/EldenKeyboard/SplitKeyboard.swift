@@ -54,9 +54,22 @@ struct SplitStrip: View {
     @State private var toolbar = false
     @Environment(\.colorScheme) private var scheme
     private var fill: Color {
-        (scheme == .dark ? Color(white:0.12) : Color.white)
+        switch model.activeTheme.spec.material {
+        case .transparent:
+            return Color(white: scheme == .dark ? 0.08 : 1.0).opacity(0.22)
+        case .frosted:
+            return Color(white: 0.16).opacity(0.92)
+        case .solid:
+            return Color(white: 0.96).opacity(0.96)
+        case .glass:
+            return scheme == .dark ? Color(white: 0.18).opacity(0.86) : Color.white.opacity(0.88)
+        }
     }
-    @ViewBuilder func side(_ right:Bool, width:CGFloat) -> some View {
+    private var barBorder: Color {
+        let isDark = model.activeTheme.spec.material == .frosted || scheme == .dark
+        return isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.10)
+    }
+    @ViewBuilder func side(_ right:Bool, width:CGFloat, dismiss: Bool = false) -> some View {
         let strip=TopStrip(model:model)
         HStack(spacing:3) {
             if !model.raw.isEmpty {
@@ -102,9 +115,10 @@ struct SplitStrip: View {
             } else if right {
                 Spacer(minLength: 0)
                 if model.needsAccess { strip.tool("授权") }
-                if width >= 170 { strip.tool("复制") }
-                if width >= 130 { strip.tool("粘贴") }
+                if width >= 190 { strip.tool("复制") }
+                if width >= 150 { strip.tool("粘贴") }
                 strip.tool("设置")
+                if dismiss { strip.tool("收起") }
             } else {
                 Button {toolbar = true} label:{Image(systemName:"ellipsis").frame(width:38,height:36).contentShape(Rectangle())}
                 LayoutMenu(model: model)
@@ -114,19 +128,26 @@ struct SplitStrip: View {
                 Spacer(minLength:0)
 
             }
-        }.padding(.horizontal,5).frame(width:width,height:44).background(fill,in:RoundedRectangle(cornerRadius:13))
+        }
+        .padding(.horizontal, 6)
+        .frame(width: width, height: 42)
+        .background(fill, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(barBorder, lineWidth: 0.5))
     }
     var body:some View {
         GeometryReader { proxy in
             let dismiss = right && (model.manuallyShown || model.secure || !model.prefs.auto || model.needsAccess)
-            let width = max(0, proxy.size.width - 10 - (dismiss ? 40 : 0))
+            let width = max(0, proxy.size.width - 12)
             let strip = TopStrip(model:model)
+            let wrapsOuter = model.secure || !model.panel.isEmpty || (!right && toolbar && model.raw.isEmpty)
             HStack(spacing: 4) {
                 Group {
                     if model.secure {
                         HStack {
                             Label("安全输入", systemImage:"lock.fill")
+                            if dismiss { Spacer(minLength: 0); strip.tool("收起") }
                         }
+                        .padding(.horizontal, 8)
                     } else if !model.panel.isEmpty {
                         HStack {
                             if !right {
@@ -138,8 +159,10 @@ struct SplitStrip: View {
                                     Button("配置"){model.action?("配置快捷键")}
                                 }
                                 strip.tool("设置")
+                                if dismiss { strip.tool("收起") }
                             }
                         }
+                        .padding(.horizontal, 6)
                     } else if !right && toolbar && model.raw.isEmpty {
                         HStack {
                             Button {toolbar=false} label:{Image(systemName:"chevron.backward").frame(width:36,height:40).contentShape(Rectangle())}
@@ -157,14 +180,22 @@ struct SplitStrip: View {
                                 }
                             }
                         }
+                        .padding(.horizontal, 6)
                     } else {
-                        side(right,width:width)
+                        side(right, width: width, dismiss: dismiss)
                     }
-                }.frame(width:width,height:44)
-                 .background(model.secure || !model.panel.isEmpty || (!right && toolbar && model.raw.isEmpty) ? fill : .clear,in:RoundedRectangle(cornerRadius:13))
-                if dismiss { strip.tool("收起") }
+                }
+                .frame(width: width, height: 42)
+                .background(wrapsOuter ? fill : .clear, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .strokeBorder(wrapsOuter ? barBorder : .clear, lineWidth: 0.5)
+                )
             }
-             .padding(.horizontal,5).buttonStyle(.plain).font(.system(size:17,weight:.medium))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.horizontal, 6)
+            .buttonStyle(.plain)
+            .font(.system(size: 16, weight: .medium))
         }
     }
 }

@@ -649,6 +649,50 @@ struct TestEldenToolbox {
         let seedDiag = OtaErrorDiagnosis.diagnose(exitCode: 1, rawMessage: "DATA-SEED MISMATCH: expected 128 GiB", currentSource: .direct, stagedReady: false)
         precondition(seedDiag.title.contains("指纹"))
 
-        print("PASS: EldenToolbox probe parsing, unauthorized filtering, sorting, device identity, native GUI OTA diagnostics, and Settings targets")
+        // 6. Protocol v2 Plugin Feed Store, URL Mirror Resolver, official registry JSON & all 22 bundled packs
+        var feedStore = EldenPluginFeedStore()
+        precondition(feedStore.feeds.count == 1 && feedStore.feeds[0].isOfficial)
+        if case .failure(.httpsRequired) = feedStore.addCustomFeed(name: "BadHTTP", url: "http://example.com/feed.json") {
+        } else { assertionFailure("must reject http:// feed") }
+        if case .failure = feedStore.addCustomFeed(name: "BadFile", url: "file:///tmp/feed.json") {
+        } else { assertionFailure("must reject file:// feed") }
+        guard case .success(let customFeed) = feedStore.addCustomFeed(name: "MyFeed", url: "https://example.com/plugins-v2.json") else {
+            fatalError("expected valid https feed")
+        }
+        precondition(feedStore.feeds.count == 2)
+        feedStore.removeCustomFeed(id: feedStore.feeds[0].id)
+        precondition(feedStore.feeds.contains(where: { $0.isOfficial }), "official feed cannot be removed")
+        feedStore.removeCustomFeed(id: customFeed.id)
+        precondition(feedStore.feeds.count == 1)
+
+        let ghUrls = EldenPluginFeedURLResolver.candidateURLs(
+            for: "https://raw.githubusercontent.com/org/repo/main/registry/plugins-v2.json",
+            mirrors: ["http://insecure.example/x.json"]
+        )
+        precondition(ghUrls.count == 3, "expected official + 2 HTTPS mirrors, got \(ghUrls)")
+        precondition(ghUrls.allSatisfy { $0.scheme == "https" })
+
+        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let repoCandidates = [cwd, cwd.appendingPathComponent("legion-y700-gen4-macos")]
+        if let repoRoot = repoCandidates.first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("registry/plugins-v2.json").path) }) {
+            let regData = try Data(contentsOf: repoRoot.appendingPathComponent("registry/plugins-v2.json"))
+            let catalog = try JSONDecoder().decode(EldenStoreCatalog.self, from: regData)
+            precondition(catalog.schemaVersion == 2 && catalog.items.count >= 3)
+
+            let emptyDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("elden-tb-empty-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: emptyDir) }
+            var totalBuiltinPacks = 0
+            for group in ["keyboard-packs", "center-packs", "overlay-packs", "trackpad-packs", "lockscreen-packs"] {
+                let gDir = repoRoot.appendingPathComponent("plugins/builtin/\(group)", isDirectory: true)
+                let found = EldenPluginDiscovery.discoverAll(builtinDir: gDir, adminDir: emptyDir, userDir: emptyDir)
+                totalBuiltinPacks += found.count
+            }
+            precondition(totalBuiltinPacks == 22, "expected 22 bundled v2 packs (8+3+3+5+3), got \(totalBuiltinPacks)")
+        } else {
+            assertionFailure("could not locate registry/plugins-v2.json from \(cwd.path)")
+        }
+
+        print("PASS: EldenToolbox probe parsing, unauthorized filtering, sorting, device identity, native GUI OTA diagnostics, Settings targets, and Protocol v2 store/packs")
     }
 }

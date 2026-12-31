@@ -55,10 +55,220 @@ struct PadSurface {
     }
 }
 
+// MARK: - Protocol v2 Trackpad Theme & Gestures Specs (self-contained for standalone worker)
+
+struct TrackpadThemeSpec: Codable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let description: String?
+    let opacity: Double
+    let borderColor: String
+    let rippleColor: String
+    let rippleRadius: Double
+    let showTouchFeedback: Bool
+    let floatingButtonStyle: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, description, opacity
+        case borderColor = "border_color"
+        case rippleColor = "ripple_color"
+        case rippleRadius = "ripple_radius"
+        case showTouchFeedback = "show_touch_feedback"
+        case floatingButtonStyle = "floating_button_style"
+    }
+
+    var clampedOpacity: CGFloat {
+        CGFloat(min(1.0, max(0.15, opacity.isFinite ? opacity : 0.78)))
+    }
+
+    var clampedRippleRadius: CGFloat {
+        CGFloat(min(64.0, max(12.0, rippleRadius.isFinite ? rippleRadius : 28.0)))
+    }
+
+    static let defaultTheme = TrackpadThemeSpec(
+        id: "org.elden.builtin.trackpad.theme.default",
+        name: "默认触控波纹",
+        description: "官方标准轻透触控板外观与柔和反馈波纹。",
+        opacity: 0.78,
+        borderColor: "#FFFFFF24",
+        rippleColor: "#0A84FF99",
+        rippleRadius: 28,
+        showTouchFeedback: true,
+        floatingButtonStyle: "pill"
+    )
+}
+
+struct TrackpadGesturesSpec: Codable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let description: String?
+    let tapToClick: Bool
+    let twoFingerTap: String
+    let threeFingerTap: String
+    let threeFingerSwipeLeft: String
+    let threeFingerSwipeRight: String
+    let threeFingerSwipeUp: String
+    let threeFingerSwipeDown: String
+    let fourFingerSwipeLeft: String
+    let fourFingerSwipeRight: String
+    let fourFingerSwipeUp: String
+    let fourFingerSwipeDown: String
+    let pointerSpeedScale: Double
+    let scrollSpeedScale: Double
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, description
+        case tapToClick = "tap_to_click"
+        case twoFingerTap = "two_finger_tap"
+        case threeFingerTap = "three_finger_tap"
+        case threeFingerSwipeLeft = "three_finger_swipe_left"
+        case threeFingerSwipeRight = "three_finger_swipe_right"
+        case threeFingerSwipeUp = "three_finger_swipe_up"
+        case threeFingerSwipeDown = "three_finger_swipe_down"
+        case fourFingerSwipeLeft = "four_finger_swipe_left"
+        case fourFingerSwipeRight = "four_finger_swipe_right"
+        case fourFingerSwipeUp = "four_finger_swipe_up"
+        case fourFingerSwipeDown = "four_finger_swipe_down"
+        case pointerSpeedScale = "pointer_speed_scale"
+        case scrollSpeedScale = "scroll_speed_scale"
+    }
+
+    var clampedPointerScale: CGFloat {
+        CGFloat(min(3.0, max(0.25, pointerSpeedScale.isFinite ? pointerSpeedScale : 1.0)))
+    }
+
+    var clampedScrollScale: CGFloat {
+        CGFloat(min(3.0, max(0.25, scrollSpeedScale.isFinite ? scrollSpeedScale : 1.0)))
+    }
+
+    var hasFourFingerSwipe: Bool {
+        [fourFingerSwipeLeft, fourFingerSwipeRight, fourFingerSwipeUp, fourFingerSwipeDown]
+            .contains { $0.lowercased() != "none" && !$0.isEmpty }
+    }
+
+    static func swipeKeyCode(for action: String) -> UInt16? {
+        switch action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "space_left": return 123
+        case "space_right": return 124
+        case "app_expose": return 125
+        case "mission_control": return 126
+        case "none", "": return nil
+        default:
+            if action.hasPrefix("key:"), let code = Int(action.dropFirst(4)), (0...127).contains(code) {
+                return UInt16(code)
+            }
+            return nil
+        }
+    }
+
+    static let defaultGestures = TrackpadGesturesSpec(
+        id: "org.elden.builtin.trackpad.gestures.default",
+        name: "标准 macOS 手势",
+        description: "单指点击、双指右键、三指切桌面与调度中心。",
+        tapToClick: true,
+        twoFingerTap: "secondary_click",
+        threeFingerTap: "none",
+        threeFingerSwipeLeft: "space_right",
+        threeFingerSwipeRight: "space_left",
+        threeFingerSwipeUp: "mission_control",
+        threeFingerSwipeDown: "app_expose",
+        fourFingerSwipeLeft: "none",
+        fourFingerSwipeRight: "none",
+        fourFingerSwipeUp: "none",
+        fourFingerSwipeDown: "none",
+        pointerSpeedScale: 1.0,
+        scrollSpeedScale: 1.0
+    )
+}
+
+enum PadPackLoader {
+    private struct MinimalSlotState: Decodable {
+        let activeSlots: [String: String]?
+        let safeMode: Bool?
+    }
+
+    private struct MinimalManifest: Decodable {
+        let id: String
+        let kind: String?
+        let slot: String?
+        let payload: String?
+    }
+
+    private static func safePayloadURL(in dir: URL, relative: String) -> URL? {
+        let trimmed = relative.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("/"), !trimmed.contains("\\"), !trimmed.contains("\0") else {
+            return nil
+        }
+        let segs = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard !segs.contains(".."), !segs.contains("") else { return nil }
+        let base = dir.standardizedFileURL.resolvingSymlinksInPath()
+        let cand = base.appendingPathComponent(trimmed).standardizedFileURL.resolvingSymlinksInPath()
+        let prefix = base.path.hasSuffix("/") ? base.path : base.path + "/"
+        return cand.path.hasPrefix(prefix) ? cand : nil
+    }
+
+    static func load(
+        builtinDir: URL? = nil,
+        adminDir: URL = URL(fileURLWithPath: "/Library/Application Support/Elden/Plugins", isDirectory: true),
+        userDir: URL? = nil,
+        slotStateURL: URL? = nil,
+        safeModeFlagURL: URL? = nil
+    ) -> (theme: TrackpadThemeSpec, gestures: TrackpadGesturesSpec) {
+        let fm = FileManager.default
+        let appSupport = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Elden", isDirectory: true)
+        let resolvedSlotURL = slotStateURL ?? appSupport.appendingPathComponent("slot_state.json")
+        let resolvedSafeFlag = safeModeFlagURL ?? appSupport.appendingPathComponent("safe_mode.flag")
+        let resolvedUser = userDir ?? appSupport.appendingPathComponent("Plugins", isDirectory: true)
+        let resolvedBuiltin: URL
+        if let builtinDir {
+            resolvedBuiltin = builtinDir
+        } else {
+            let centerB = URL(fileURLWithPath: "/Applications/EldenCenter.app/Contents/Resources/BuiltinPlugins", isDirectory: true)
+            resolvedBuiltin = fm.fileExists(atPath: centerB.path)
+                ? centerB
+                : Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/BuiltinPlugins", isDirectory: true)
+        }
+
+        let slotState = (try? Data(contentsOf: resolvedSlotURL)).flatMap { try? JSONDecoder().decode(MinimalSlotState.self, from: $0) }
+        let safeMode = (slotState?.safeMode == true) || fm.fileExists(atPath: resolvedSafeFlag.path)
+        if safeMode {
+            return (.defaultTheme, .defaultGestures)
+        }
+        let targetThemeId = slotState?.activeSlots?["trackpad.theme"] ?? TrackpadThemeSpec.defaultTheme.id
+        let targetGestureId = slotState?.activeSlots?["trackpad.gestures"] ?? TrackpadGesturesSpec.defaultGestures.id
+
+        var resolvedTheme = TrackpadThemeSpec.defaultTheme
+        var resolvedGestures = TrackpadGesturesSpec.defaultGestures
+        let decoder = JSONDecoder()
+
+        for (root, isBuiltin) in [(resolvedBuiltin, true), (adminDir, false), (resolvedUser, false)] {
+            guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
+            for dir in items {
+                guard let mData = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")),
+                      let m = try? decoder.decode(MinimalManifest.self, from: mData),
+                      let payload = m.payload,
+                      let pURL = safePayloadURL(in: dir, relative: payload),
+                      let pData = try? Data(contentsOf: pURL) else { continue }
+                if !isBuiltin && m.id.hasPrefix("org.elden.builtin.") { continue }
+                if m.kind == "theme_pack" && m.slot == "trackpad.theme" && m.id == targetThemeId {
+                    if let decoded = try? decoder.decode(TrackpadThemeSpec.self, from: pData) {
+                        resolvedTheme = decoded
+                    }
+                } else if m.kind == "layout_pack" && m.slot == "trackpad.gestures" && m.id == targetGestureId {
+                    if let decoded = try? decoder.decode(TrackpadGesturesSpec.self, from: pData) {
+                        resolvedGestures = decoded
+                    }
+                }
+            }
+        }
+        return (resolvedTheme, resolvedGestures)
+    }
+}
+
 struct PadGesture {
     enum Output: Equatable {
         case move(CGPoint), scroll(vertical: Int32, horizontal: Int32)
-        case button(Bool, Int), secondary, swipe(UInt16)
+        case button(Bool, Int), secondary, middleClick, swipe(UInt16)
     }
 
     static let tapInterval = 0.32
@@ -110,7 +320,8 @@ struct PadGesture {
 
     mutating func frame(_ p: CGPoint, ids mask: Int, now: Double, cancel: Bool = false,
                         span: CGPoint = .zero, natural: Bool = true,
-                        pointerScale: CGFloat = 1, scrollScale: CGFloat = 1) -> [Output] {
+                        pointerScale: CGFloat = 1, scrollScale: CGFloat = 1,
+                        gestures: TrackpadGesturesSpec = .defaultGestures) -> [Output] {
         let count = mask.nonzeroBitCount
         if cancel || canceled {
             let release = cancelActive()
@@ -123,17 +334,27 @@ struct PadGesture {
             defer { self = Self(); lastTap = nextTap }
             if dragging { return [.button(false, clicks)] }
             guard canTap, now - start < Self.tapInterval else { return [] }
-            if peak == 2 { return [.secondary] }
-            guard peak == 1 else { return [] }
+            if peak == 3 {
+                return gestures.threeFingerTap.lowercased() == "middle_click" ? [.middleClick] : []
+            }
+            if peak == 2 {
+                switch gestures.twoFingerTap.lowercased() {
+                case "secondary_click": return [.secondary]
+                case "middle_click": return [.middleClick]
+                default: return []
+                }
+            }
+            guard peak == 1, gestures.tapToClick else { return [] }
             if clicks == 1 { nextTap = now }
             return [.button(true, clicks), .button(false, clicks)]
         }
 
         if mask != ids {
-            // A new centroid is not motion. A replacement finger, a fourth
-            // contact or another finger during a drag invalidates this chord.
+            // A new centroid is not motion. A replacement finger, extra contact
+            // beyond enabled gestures, or another finger during a drag cancels the chord.
             let common = mask & ids
-            if dragging || count > 3 || ids.nonzeroBitCount < peak || (common != ids && common != mask) {
+            let maxFingers = gestures.hasFourFingerSwipe ? 4 : 3
+            if dragging || count > maxFingers || ids.nonzeroBitCount < peak || (common != ids && common != mask) {
                 ids = mask
                 return cancelActive()
             }
@@ -175,14 +396,16 @@ struct PadGesture {
                 out.append(.button(true, clicks))
             }
             let speed = hypot(dx, dy) / max(0.004, CGFloat(now - lastFrame))
-            let gain = (0.85 + min(1.85, speed / 470)) * max(0.25, min(3, pointerScale))
+            let effScale = max(0.25, min(3, pointerScale)) * gestures.clampedPointerScale
+            let gain = (0.85 + min(1.85, speed / 470)) * max(0.25, min(3, effScale))
             out.append(.move(CGPoint(x: dx * gain, y: dy * gain)))
             return out
         }
         if count == 2 {
             // Positive wheel values move content down/right. Keep fractional
             // pixels between reports so slow scrolling still reaches Quartz.
-            let gain = (natural ? 1.6 : -1.6) * max(0.25, min(3, scrollScale))
+            let effScroll = max(0.25, min(3, scrollScale)) * gestures.clampedScrollScale
+            let gain = (natural ? 1.6 : -1.6) * max(0.25, min(3, effScroll))
             scrollRemainder.x += dx * gain
             scrollRemainder.y += dy * gain
             let x = scrollRemainder.x.rounded(), y = scrollRemainder.y.rounded()
@@ -193,7 +416,18 @@ struct PadGesture {
         }
         if !swiped && travel > 95 {
             swiped = true
-            return [.swipe(abs(ax) > abs(ay) ? (ax < 0 ? 124 : 123) : (ay < 0 ? 126 : 125))]
+            let action: String
+            if count == 4 {
+                action = abs(ax) > abs(ay)
+                    ? (ax < 0 ? gestures.fourFingerSwipeLeft : gestures.fourFingerSwipeRight)
+                    : (ay < 0 ? gestures.fourFingerSwipeUp : gestures.fourFingerSwipeDown)
+            } else {
+                action = abs(ax) > abs(ay)
+                    ? (ax < 0 ? gestures.threeFingerSwipeLeft : gestures.threeFingerSwipeRight)
+                    : (ay < 0 ? gestures.threeFingerSwipeUp : gestures.threeFingerSwipeDown)
+            }
+            guard let code = TrackpadGesturesSpec.swipeKeyCode(for: action) else { return [] }
+            return [.swipe(code)]
         }
         return []
     }
@@ -471,6 +705,8 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     private var natural = true
     private var pointerScale: CGFloat = 1.0
     private var scrollScale: CGFloat = 1.0
+    private var activeTheme = TrackpadThemeSpec.defaultTheme
+    private var activeGestures = TrackpadGesturesSpec.defaultGestures
     private var lastSpeedRefreshAt: TimeInterval = -.infinity
     private static let speedRefreshIntervalSec: TimeInterval = 15.0
     private let source=CGEventSource(stateID:.hidSystemState)
@@ -532,6 +768,9 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         for name in [NSWorkspace.screensDidSleepNotification,NSWorkspace.willSleepNotification,NSWorkspace.sessionDidResignActiveNotification] {
             w.addObserver(self,selector:#selector(stop),name:name,object:nil)
         }
+        reloadPacks()
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(reloadPacks), name: .init("org.elden.SlotManager.reload"), object: nil)
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(reloadPacks), name: .init("org.elden.SlotManager.safeModeChanged"), object: nil)
         DistributedNotificationCenter.default().addObserver(self,selector:#selector(stop),name:.init("com.apple.screenIsLocked"),object:nil)
         NotificationCenter.default.addObserver(self,selector:#selector(rotate),name:NSApplication.didChangeScreenParametersNotification,object:nil)
         timer = Timer.scheduledTimer(timeInterval: 1, target: self, selector: #selector(checkSession(_:)),
@@ -598,6 +837,11 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         }
     }
     @objc func stop() { releaseDevice(); NSApp.terminate(nil) }
+    @objc private func reloadPacks() {
+        let loaded = PadPackLoader.load()
+        activeTheme = loaded.theme
+        activeGestures = loaded.gestures
+    }
     private func refreshSpeedScales(force: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard force || (now - lastSpeedRefreshAt >= Self.speedRefreshIntervalSec) else { return }
         lastSpeedRefreshAt = now
@@ -679,7 +923,8 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         if sample.ids != 0 { hasContact = true }
         post(gesture.frame(sample.center, ids: sample.ids, now: ProcessInfo.processInfo.systemUptime,
                            cancel: sample.cancel, span: sample.span, natural: natural,
-                           pointerScale: pointerScale, scrollScale: scrollScale))
+                           pointerScale: pointerScale, scrollScale: scrollScale,
+                           gestures: activeGestures))
         updateHoldTimer()
     }
 
@@ -691,6 +936,9 @@ final class PadDriver: NSObject, NSApplicationDelegate {
             case .secondary:
                 click(.rightMouseDown, .right, 1)
                 click(.rightMouseUp, .right, 1)
+            case .middleClick:
+                click(.otherMouseDown, .center, 1)
+                click(.otherMouseUp, .center, 1)
             case .move(let delta):
                 let old = pos
                 move(CGPoint(x: old.x + delta.x, y: old.y + delta.y), from: old)

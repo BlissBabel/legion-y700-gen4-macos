@@ -168,37 +168,70 @@ private final class KeyClickAudio: KeyClickOutput {
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private var click: AVAudioPCMBuffer?
+    private var clickFormat: AVAudioFormat?
+    private var customSoundURL: URL?
+
+    func setCustomSoundURL(_ url: URL?) {
+        guard url != customSoundURL else { return }
+        customSoundURL = url
+        stop()
+    }
+
+    private func loadCustomBuffer(from url: URL) -> (AVAudioPCMBuffer, AVAudioFormat)? {
+        guard let file = try? AVAudioFile(forReading: url) else { return nil }
+        let format = file.processingFormat
+        let maxFrames = AVAudioFrameCount(max(1, format.sampleRate * 0.5))
+        let count = AVAudioFrameCount(min(Int64(maxFrames), max(0, file.length)))
+        guard count > 0, let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count) else { return nil }
+        do {
+            try file.read(into: buf, frameCount: count)
+            return buf.frameLength > 0 ? (buf, format) : nil
+        } catch {
+            return nil
+        }
+    }
 
     private func start() -> Bool {
         if engine?.isRunning == true { return true }
         let eng = AVAudioEngine()
         let node = AVAudioPlayerNode()
-        let rate = 48000.0
-        let frames = AVAudioFrameCount(rate * 0.039)
-        guard let format = AVAudioFormat(standardFormatWithSampleRate:rate,channels:2),
-              let buffer = AVAudioPCMBuffer(pcmFormat:format,frameCapacity:frames),
-              let channels = buffer.floatChannelData else { return false }
-        buffer.frameLength = frames
-        for i in 0..<Int(frames) {
-            let t = Double(i) / rate
-            // Short impact followed by the more muted return of the key.
-            let strike = sin(2 * .pi * 1430 * t) + 0.38 * sin(2 * .pi * 2370 * t)
-            let u = max(0, t - 0.011)
-            let tap = strike * exp(-166 * t) + 0.54 * sin(2 * .pi * 920 * u) * exp(-138 * u)
-            let x = Float(0.62 * tap * min(1, t * 3600) * min(1, (0.039 - t) * 1000))
-            channels[0][i] = x
-            channels[1][i] = x
+        let loadedCustom = customSoundURL.flatMap { loadCustomBuffer(from: $0) }
+        let buffer: AVAudioPCMBuffer
+        let format: AVAudioFormat
+        if let loadedCustom {
+            buffer = loadedCustom.0
+            format = loadedCustom.1
+        } else {
+            let rate = 48000.0
+            let frames = AVAudioFrameCount(rate * 0.039)
+            guard let synthFormat = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2),
+                  let synthBuf = AVAudioPCMBuffer(pcmFormat: synthFormat, frameCapacity: frames),
+                  let channels = synthBuf.floatChannelData else { return false }
+            synthBuf.frameLength = frames
+            for i in 0..<Int(frames) {
+                let t = Double(i) / rate
+                // Short impact followed by the more muted return of the key.
+                let strike = sin(2 * .pi * 1430 * t) + 0.38 * sin(2 * .pi * 2370 * t)
+                let u = max(0, t - 0.011)
+                let tap = strike * exp(-166 * t) + 0.54 * sin(2 * .pi * 920 * u) * exp(-138 * u)
+                let x = Float(0.62 * tap * min(1, t * 3600) * min(1, (0.039 - t) * 1000))
+                channels[0][i] = x
+                channels[1][i] = x
+            }
+            buffer = synthBuf
+            format = synthFormat
         }
         eng.attach(node)
-        eng.connect(node,to:eng.mainMixerNode,format:format)
+        eng.connect(node, to: eng.mainMixerNode, format: format)
         eng.prepare()
         do { try eng.start() } catch {
-            NSLog("[EldenKeyboard] Audio start failed (%ld)",(error as NSError).code)
+            NSLog("[EldenKeyboard] Audio start failed (%ld)", (error as NSError).code)
             return false
         }
         engine = eng
         player = node
         click = buffer
+        clickFormat = format
         return true
     }
 
@@ -208,6 +241,7 @@ private final class KeyClickAudio: KeyClickOutput {
         player = nil
         engine = nil
         click = nil
+        clickFormat = nil
     }
 
     func playClick() {
@@ -1002,11 +1036,14 @@ private final class FullKeyboardCanvasView: NSView {
     }
     var model: KeyboardState! {
         didSet {
+            activeTheme = model.activeTheme.spec
+            sound.setCustomSoundURL(model.activeTheme.soundURL)
             model.action = { [weak self] in self?.performTool($0) }
             model.pick = { [weak self] in self?.choose($0) }
             model.filterSpelling = { [weak self] in self?.refreshChoices(spelling: $0) }
         }
     }
+    var activeTheme: KeyboardThemeSpec = KeyboardThemeSpec.builtinThemes[0]
     var lexicon:Lexicon?
     var external:((String)->Void)?
     private var group = 0, selecting = false
@@ -1170,7 +1207,7 @@ private final class FullKeyboardCanvasView: NSView {
 
     }
 
-    private func recomputeRects() {
+    func recomputeRects() {
         keyRects.removeAll(keepingCapacity: true)
         guard model != nil else { return }
         guard let other = rightView?.bounds else {
@@ -1223,27 +1260,62 @@ private final class FullKeyboardCanvasView: NSView {
         let rows = layoutRows
         let padX: CGFloat = 10
         let padY: CGFloat = 8
-        let gapX: CGFloat = 5
-        let gapY: CGFloat = 5
+        let gapX: CGFloat = activeTheme.resolvedGapX
+        let gapY: CGFloat = activeTheme.resolvedGapY
         let availW = max(100, bounds.width - padX * 2)
         let availH = max(80, bounds.height - padY * 2)
 
-        let rowWeights: [CGFloat] = rows.count == 6 ? [0.76, 1.0, 1.0, 1.0, 1.0, 1.05] : Array(repeating:1,count:rows.count)
+        let rowWeights: [CGFloat]
+        if let customRW = model.activeCustomLayout?.rowWeights,
+           customRW.count == rows.count,
+           customRW.allSatisfy({ $0.isFinite && $0 > 0 }) {
+            rowWeights = customRW.map { CGFloat($0) }
+        } else {
+            rowWeights = rows.count == 6 ? [0.76, 1.0, 1.0, 1.0, 1.0, 1.05] : Array(repeating: 1, count: rows.count)
+        }
         let totalRowW = rowWeights.reduce(0, +)
         let usableH = availH - gapY * CGFloat(rows.count - 1)
+
+        let isTouchGrid = model.board == .touch && !model.prefs.split && model.panel.isEmpty && model.activeCustomLayout == nil
+        let touchUnitW = floor((availW - gapX * 9) / 10)
 
         var y = padY
         for (rIdx, row) in rows.enumerated() {
             let rh = floor(usableH * (rowWeights[rIdx] / totalRowW))
-            let totalKeyW = row.reduce(0) { $0 + $1.weight }
-            let usableW = availW - gapX * CGFloat(row.count - 1)
-            var x = padX
-            for (kIdx, key) in row.enumerated() {
-                let kw = (kIdx == row.count - 1)
-                    ? max(12, padX + availW - x)
-                    : floor(usableW * (key.weight / totalKeyW))
-                keyRects.append((key, CGRect(x: x, y: y, width: kw, height: rh)))
-                x += kw + gapX
+            if isTouchGrid && row.count == 9 && row.allSatisfy({ $0.weight == 1.0 }) {
+                let rowTotalW = touchUnitW * 9 + gapX * 8
+                var x = padX + floor((availW - rowTotalW) / 2)
+                for key in row {
+                    keyRects.append((key, CGRect(x: x, y: y, width: touchUnitW, height: rh)))
+                    x += touchUnitW + gapX
+                }
+            } else if isTouchGrid && row.count == 9 && row.first?.id == "lshift" && row.last?.id == "bs" {
+                let lettersW = touchUnitW * 7 + gapX * 6
+                let sideW = floor((availW - lettersW - gapX * 2) / 2)
+                var x = padX
+                for (kIdx, key) in row.enumerated() {
+                    let kw: CGFloat
+                    if kIdx == 0 {
+                        kw = sideW
+                    } else if kIdx == row.count - 1 {
+                        kw = max(12, padX + availW - x)
+                    } else {
+                        kw = touchUnitW
+                    }
+                    keyRects.append((key, CGRect(x: x, y: y, width: kw, height: rh)))
+                    x += kw + gapX
+                }
+            } else {
+                let totalKeyW = row.reduce(0) { $0 + $1.weight }
+                let usableW = availW - gapX * CGFloat(row.count - 1)
+                var x = padX
+                for (kIdx, key) in row.enumerated() {
+                    let kw = (kIdx == row.count - 1)
+                        ? max(12, padX + availW - x)
+                        : floor(usableW * (key.weight / totalKeyW))
+                    keyRects.append((key, CGRect(x: x, y: y, width: kw, height: rh)))
+                    x += kw + gapX
+                }
             }
             y += rh + gapY
         }
@@ -1621,49 +1693,47 @@ private final class FullKeyboardCanvasView: NSView {
             if case .capsLock = key.action { sticky = capsTracker.effectiveOn ? .locked : .off }
 
             if case .tool = key.action,key.style == .accent { sticky = .locked }
+            let palette = activeTheme.palette(isDark: isDark)
             let drawRect = pressed ? rect.insetBy(dx: 1.0, dy: 1.0) : rect
-            let radius: CGFloat = min(model.prefs.split ? 14.0 : 8.0, drawRect.height * 0.22)
+            let baseRadius = model.prefs.split ? max(activeTheme.clampedKeyCornerRadius, 12.0) : activeTheme.clampedKeyCornerRadius
+            let radius: CGFloat = min(baseRadius, drawRect.height * 0.24)
             let path = NSBezierPath(roundedRect: drawRect, xRadius: radius, yRadius: radius)
 
-            // Restrained native macOS keycap fills
+            // Theme-driven keycap fills (defaults to native macOS Liquid Glass palette)
             let bg: NSColor
             if pressed || modHeld {
-                bg = NSColor.controlAccentColor.withAlphaComponent(0.92)
+                bg = palette.pressedFill.nsColor
             } else if sticky == .locked {
-                bg = NSColor.controlAccentColor.withAlphaComponent(0.84)
+                bg = palette.stickyLockedFill.nsColor
             } else if sticky == .oneShot {
-                bg = NSColor.controlAccentColor.withAlphaComponent(0.42)
+                bg = palette.stickyOneShotFill.nsColor
             } else {
                 switch key.style {
                 case .accent:
-                    bg = isDark
-                        ? NSColor(white: 0.34, alpha: 0.80)
-                        : NSColor(white: 0.90, alpha: 0.88)
+                    bg = palette.accentKeyFill.nsColor
                 case .function:
-                    bg = isDark
-                        ? NSColor(white: 0.19, alpha: 0.68)
-                        : NSColor(white: 0.85, alpha: 0.72)
+                    bg = palette.functionKeyFill.nsColor
                 case .normal, .space:
-                    bg = isDark
-                        ? NSColor(white: 0.28, alpha: 0.74)
-                        : NSColor(white: 0.99, alpha: 0.86)
+                    bg = palette.keyFill.nsColor
                 }
             }
-            let base = model.prefs.split ? bg.withAlphaComponent(1) : bg
+            let base = (model.prefs.split && activeTheme.material == .glass) ? bg.withAlphaComponent(1) : bg
             (pressed || modHeld || sticky != .off ? bg : base).setFill()
             path.fill()
 
             let border = (pressed || modHeld)
-                ? NSColor.white.withAlphaComponent(0.55)
-                : (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.black.withAlphaComponent(0.12))
-            border.setStroke()
-            path.lineWidth = (pressed || modHeld) ? 1.0 : 0.65
-            path.stroke()
+                ? palette.pressedBorderColor.nsColor
+                : palette.borderColor.nsColor
+            let borderW = (pressed || modHeld) ? max(1.0, activeTheme.clampedBorderWidth) : activeTheme.clampedBorderWidth
+            if borderW > 0 {
+                border.setStroke()
+                path.lineWidth = borderW
+                path.stroke()
+            }
 
             let active = pressed || modHeld || sticky != .off
-            let fg: NSColor = active
-                ? .white
-                : (isDark ? NSColor(white: 0.95, alpha: 1.0) : NSColor(white: 0.10, alpha: 1.0))
+            let fg: NSColor = active ? palette.activeLabelColor.nsColor : palette.labelColor.nsColor
+            let secondaryFg: NSColor = active ? palette.activeLabelColor.nsColor.withAlphaComponent(0.86) : palette.secondaryLabelColor.nsColor
 
             if case .globe = key.action {
                 // Monochrome SF Symbol globe + compact EN/中 indicator
@@ -1731,7 +1801,7 @@ private final class FullKeyboardCanvasView: NSView {
                     } else {
                         fontSize = min(alternate ? 22 : 17, max(10, drawRect.height * scale))
                     }
-                    let font = NSFont.systemFont(ofSize: fontSize, weight: active ? .medium : .regular)
+                    let font = NSFont.systemFont(ofSize: fontSize, weight: activeTheme.resolvedFontWeight(active: active))
                     let attrs: [NSAttributedString.Key: Any] = [
                         .font: font,
                         .foregroundColor: fg,
@@ -1746,7 +1816,7 @@ private final class FullKeyboardCanvasView: NSView {
                 if let top {
                     let topAttrs: [NSAttributedString.Key: Any] = [
                         .font: NSFont.systemFont(ofSize: min(12, max(8, drawRect.height * 0.255)), weight: .medium),
-                        .foregroundColor: fg.withAlphaComponent(active ? 0.86 : 0.61),
+                        .foregroundColor: secondaryFg,
                     ]
                     let size = (top as NSString).size(withAttributes: topAttrs)
                     (top as NSString).draw(
@@ -1796,6 +1866,59 @@ private extension FullKeyboardCanvasView {
         "←": (kVK_LeftArrow, []), "→": (kVK_RightArrow, []), "↑": (kVK_UpArrow, []), "↓": (kVK_DownArrow, []),
     ]
 
+    private static func convertDeclarativeRows(_ customRows: [[KeyboardDeclarativeKey]]) -> [[KeyDef]] {
+        customRows.compactMap { row in
+            let converted: [KeyDef] = row.compactMap { item in
+                let style: KeyStyle
+                switch (item.style ?? "normal").lowercased() {
+                case "function": style = .function
+                case "accent": style = .accent
+                case "space": style = .space
+                default: style = .normal
+                }
+                let action: KeyAction
+                switch item.actionType.lowercased() {
+                case "vk":
+                    guard let code = item.keyCode, (0...127).contains(code) else { return nil }
+                    action = .vk(CGKeyCode(code))
+                case "text":
+                    guard let t = item.text, !t.isEmpty else { return nil }
+                    action = .text(t)
+                case "tool":
+                    let name = item.text ?? item.label
+                    guard !name.isEmpty else { return nil }
+                    action = .tool(name)
+                case "modifier":
+                    switch (item.modifier ?? "").lowercased() {
+                    case "shift": action = .modifier(.shift)
+                    case "ctrl": action = .modifier(.ctrl)
+                    case "opt": action = .modifier(.opt)
+                    case "cmd": action = .modifier(.cmd)
+                    default: return nil
+                    }
+                case "globe":
+                    action = .globe
+                case "caps":
+                    action = .capsLock
+                default:
+                    return nil
+                }
+                return KeyDef(
+                    item.id,
+                    item.label,
+                    shift: item.shiftLabel,
+                    sub: item.subLabel,
+                    symbol: item.symbol,
+                    w: item.clampedWeight,
+                    action: action,
+                    style: style,
+                    repeat: item.repeatable ?? false
+                )
+            }
+            return converted.isEmpty ? nil : converted
+        }
+    }
+
     func rows() -> [[KeyDef]] {
         let base = FullMacLayout.rows
         let all = base.flatMap { $0 }
@@ -1823,6 +1946,10 @@ private extension FullKeyboardCanvasView {
             ].map { row in row.map { button($0, active: $0 == "扩选中") } }
         default: break
         }
+        if !model.secure, let customSpec = model.activeCustomLayout, let customRows = customSpec.rows, !customRows.isEmpty {
+            let converted = Self.convertDeclarativeRows(customRows)
+            if !converted.isEmpty { return converted }
+        }
         let back = model.prefs.activeLetters == .nine ? button(Board.nine.rawValue) : button("ABC")
         switch model.board {
         case .full:
@@ -1837,60 +1964,91 @@ private extension FullKeyboardCanvasView {
             return full
         case .touch, .split:
             if !model.prefs.split {
+                let shiftKey = KeyDef("lshift", symbol: "shift", activeSymbol: "shift.fill", w: 1.5, action: .modifier(.shift), style: .function)
+                let bsKey = KeyDef("bs", symbol: "delete.left", w: 1.5, action: .vk(CGKeyCode(kVK_Delete)), style: .function, repeat: true)
+                let bottomRow: [KeyDef] = [
+                    KeyDef("123", "123", w: 1.2, action: .tool("123"), style: .function),
+                    KeyDef("符号", "符号", w: 1.1, action: .tool("符号"), style: .function),
+                    KeyDef("comma", ",", w: 0.9, action: .vk(CGKeyCode(kVK_ANSI_Comma))),
+                    KeyDef("space", "空格", w: 3.5, action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true),
+                    KeyDef("dot", ".", w: 0.9, action: .vk(CGKeyCode(kVK_ANSI_Period))),
+                    KeyDef("表情", "表情", w: 0.9, action: .tool("表情"), style: .function),
+                    KeyDef("ret", symbol: "return", w: 1.5, action: .vk(CGKeyCode(kVK_Return)), style: .accent),
+                ]
                 return (model.prefs.numberRow ? [Array(base[1][1...10])] : []) + [
-                    Array(base[2][1...10]), Array(base[3][1...9]),
-                    [key("lshift")] + Array(base[4][1...7]) + [key("bs")],
-                    [button("符号"), button("123"), button("表情"), key("comma"), key("space"), key("dot"), key("ret")],
+                    Array(base[2][1...10]),
+                    Array(base[3][1...9]),
+                    [shiftKey] + Array(base[4][1...7]) + [bsKey],
+                    bottomRow,
                 ]
             }
-            let space = KeyDef("space","空格",w:1.8,action:.vk(CGKeyCode(kVK_Space)),style:.space,repeat:true)
-            let shift = KeyDef("lshift",symbol:"shift",activeSymbol:"shift.fill",action:.modifier(.shift),style:.function)
-            let backspace = KeyDef("bs",symbol:"delete.left",w:1.25,action:.vk(CGKeyCode(kVK_Delete)),style:.function,repeat:true)
-            let enter = KeyDef("ret",symbol:"return",w:1.1,action:.vk(CGKeyCode(kVK_Return)),style:.accent)
-            let middle = Array(base[3][1...9]) + [key("dot")]
-            let bottom = [shift] + Array(base[4][1...7]) + [key("comma"),backspace]
-            let letters = [Array(base[2][1...10]),middle,bottom,
-                [button("符号"),button("123"),space,space,key("globe"),enter]]
+            let space = KeyDef("space", "空格", w: 2.0, action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true)
+            let shift = KeyDef("lshift", symbol: "shift", activeSymbol: "shift.fill", w: 1.0, action: .modifier(.shift), style: .function)
+            let backspace = KeyDef("bs", symbol: "delete.left", w: 1.0, action: .vk(CGKeyCode(kVK_Delete)), style: .function, repeat: true)
+            let enter = KeyDef("ret", symbol: "return", w: 1.0, action: .vk(CGKeyCode(kVK_Return)), style: .accent)
+            let cleanDot = KeyDef("dot", ".", action: .vk(CGKeyCode(kVK_ANSI_Period)))
+            let cleanComma = KeyDef("comma", ",", action: .vk(CGKeyCode(kVK_ANSI_Comma)))
+            let middle = Array(base[3][1...9]) + [cleanDot]
+            let bottom = [shift] + Array(base[4][1...7]) + [cleanComma, backspace]
+            let letters = [
+                Array(base[2][1...10]),
+                middle,
+                bottom,
+                [button("符号"), button("123"), space, space, key("globe"), enter],
+            ]
             return (model.prefs.numberRow ? [Array(base[1][1...10])] : []) + letters
         case .nine:
             func pad(_ digit: Int) -> KeyDef {
                 KeyDef("t9-\(digit)", NineKey.groups[digit], sub: String(digit), action: .nineKey(digit))
             }
-            let erase = KeyDef("bs", symbol: "delete.left", w: 0.92, action: .vk(CGKeyCode(kVK_Delete)),
+            let erase = KeyDef("bs", symbol: "delete.left", w: 0.85, action: .vk(CGKeyCode(kVK_Delete)),
                                style: .function, repeat: true)
             func side(_ title: String) -> KeyDef {
-                KeyDef(title, title, w: 0.78, action: .tool(title), style: .function)
+                KeyDef(title, title, w: 0.85, action: .tool(title), style: .function)
             }
+            let cleanComma = KeyDef("comma", ",", action: .vk(CGKeyCode(kVK_ANSI_Comma)))
+            let cleanDot = KeyDef("dot", ".", action: .vk(CGKeyCode(kVK_ANSI_Period)))
             return [
                 [KeyDef("符号", "符号", sub: "1", action: .tool("符号")), pad(2), pad(3), erase],
                 [pad(4), pad(5), pad(6), side("取消")],
                 [pad(7), pad(8), pad(9), side("123")],
-                [key("comma"), KeyDef("space", "空格", action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true),
-                 key("dot"), KeyDef("ret", symbol: "return", w: 0.78, action: .vk(CGKeyCode(kVK_Return)), style: .accent)],
+                [cleanComma, KeyDef("space", "空格", action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true),
+                 cleanDot, KeyDef("ret", symbol: "return", w: 0.85, action: .vk(CGKeyCode(kVK_Return)), style: .accent)],
             ]
         case .digits:
             if model.showsNumberPad { return [] } // Independent columns are laid out in recomputeRects().
+            let numKey: (String, String, Int) -> KeyDef = { id, label, vk in
+                KeyDef(id, label, w: 1.0, action: .vk(CGKeyCode(vk)))
+            }
             return [
-                [key("n7"), key("n8"), key("n9"), key("bs")],
-                [key("n4"), key("n5"), key("n6"), key("minus")],
-                [key("n1"), key("n2"), key("n3"), key("ret")],
-                [back, key("n0"), key("dot"), button("符号")],
+                [numKey("n7", "7", kVK_ANSI_7), numKey("n8", "8", kVK_ANSI_8), numKey("n9", "9", kVK_ANSI_9),
+                 KeyDef("bs", symbol: "delete.left", w: 1.0, action: .vk(CGKeyCode(kVK_Delete)), style: .function, repeat: true)],
+                [numKey("n4", "4", kVK_ANSI_4), numKey("n5", "5", kVK_ANSI_5), numKey("n6", "6", kVK_ANSI_6),
+                 KeyDef("minus", "−", w: 1.0, action: .text("-"), style: .function)],
+                [numKey("n1", "1", kVK_ANSI_1), numKey("n2", "2", kVK_ANSI_2), numKey("n3", "3", kVK_ANSI_3),
+                 KeyDef("ret", symbol: "return", w: 1.0, action: .vk(CGKeyCode(kVK_Return)), style: .accent)],
+                [KeyDef("back", back.label, w: 1.0, action: back.action, style: .function),
+                 numKey("n0", "0", kVK_ANSI_0),
+                 KeyDef("dot", ".", w: 1.0, action: .text(".")),
+                 KeyDef("符号", "符号", w: 1.0, action: .tool("符号"), style: .function)],
             ]
         case .symbols:
             let marks = SymbolPager.page(symbolPage)
             var result = stride(from: 0, to: marks.count, by: 10).map { start in
-                marks[start..<min(start + 10, marks.count)].map { KeyDef($0, $0, action:.text($0)) }
+                marks[start..<min(start + 10, marks.count)].map { KeyDef($0, $0, action: .text($0)) }
             }
-            result[2].append(KeyDef("bs",symbol:"delete.left",w:1.25,
-                action:.vk(CGKeyCode(kVK_Delete)),style:.function,repeat:true))
             let page = KeyDef("标点页码", "\(symbolPage + 1) / \(SymbolPager.pageCount)",
-                              action:.tool("标点页码"),style:.function)
-            let hint = KeyDef("标点滑动", "← 左右滑动 →", w:1.4,action:.tool("标点滑动"),style:.function)
-            let backToSource = KeyDef("返回", "返回", action: .tool(model.symbolsFromDigits ? "123" : "ABC"), style: .function)
-            let blank = KeyDef("space","空格",w:1.25,action:.vk(CGKeyCode(kVK_Space)),style:.space,repeat:true)
-            let enter = KeyDef("ret",symbol:"return",action:.vk(CGKeyCode(kVK_Return)),style:.accent)
-            var footer = [page, hint, backToSource, blank, enter]
-            if !model.prefs.split && !model.symbolsFromDigits { footer.insert(button("123"), at: 2) }
+                              w: 0.9, action: .tool("标点页码"), style: .function)
+            let hint = KeyDef("标点滑动", "← 左右滑动 →", w: 1.6, action: .tool("标点滑动"), style: .function)
+            let backToSource = KeyDef("返回", "返回", w: 1.0, action: .tool(model.symbolsFromDigits ? "123" : "ABC"), style: .function)
+            let blank = KeyDef("space", "空格", w: 2.0, action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true)
+            let bs = KeyDef("bs", symbol: "delete.left", w: 1.2,
+                            action: .vk(CGKeyCode(kVK_Delete)), style: .function, repeat: true)
+            let enter = KeyDef("ret", symbol: "return", w: 1.2, action: .vk(CGKeyCode(kVK_Return)), style: .accent)
+            var footer = [page, hint, backToSource, blank, bs, enter]
+            if !model.prefs.split && !model.symbolsFromDigits {
+                footer.insert(KeyDef("123", "123", w: 0.9, action: .tool("123"), style: .function), at: 2)
+            }
             result.append(footer)
             return result
         }
@@ -2219,10 +2377,30 @@ private final class KeyboardContentView: NSView {
     var nine = false {
         didSet { if oldValue != nine { needsDisplay = true } }
     }
+    var themeSpec: KeyboardThemeSpec = KeyboardThemeSpec.builtinThemes[0] {
+        didSet { needsDisplay = true }
+    }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard nine else { return }
-        NSColor.controlBackgroundColor.withAlphaComponent(split ? 0.08 : 0.96).setFill()
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let radius = themeSpec.clampedPanelCornerRadius
+        if split {
+            guard themeSpec.material != .glass else { return }
+            let palette = themeSpec.palette(isDark: isDark)
+            let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+            let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+            let bg = (palette.panelBackground ?? .gray(0.10, themeSpec.material == .transparent ? 0.10 : 0.90)).nsColor
+            bg.setFill()
+            path.fill()
+            if let br = palette.panelBorder {
+                br.nsColor.setStroke()
+                path.lineWidth = themeSpec.material == .transparent ? 0.9 : 0.75
+                path.stroke()
+            }
+            return
+        }
+        guard nine, themeSpec.material == .glass else { return }
+        NSColor.controlBackgroundColor.withAlphaComponent(0.96).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 18, yRadius: 18).fill()
     }
 }
@@ -2507,6 +2685,7 @@ private func loadLexicon(for cv: FullKeyboardCanvasView) {
 @MainActor
 final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panel: FloatingKeyboardPanel!
+    private var activeThemeMaterial: KeyboardSurfaceMaterial?
     private var rightPanel: FloatingKeyboardPanel?
     private var handles = [(wing: FloatingKeyboardPanel, bar: FloatingKeyboardPanel)]()
     private var gripPanel: FloatingKeyboardPanel!
@@ -3095,6 +3274,22 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             name: NSNotification.Name("org.elden.EldenKeyboard.toggle"), object: nil
         )
         dnc.addObserver(
+            self, selector: #selector(handleExternalHide),
+            name: NSNotification.Name("org.elden.EldenKeyboard.hide"), object: nil
+        )
+        dnc.addObserver(
+            self, selector: #selector(handleReloadPacks),
+            name: EldenPluginPaths.reloadSlotsNotificationName, object: nil
+        )
+        dnc.addObserver(
+            self, selector: #selector(handleReloadPacks),
+            name: EldenPluginPaths.reloadNotificationName, object: nil
+        )
+        dnc.addObserver(
+            self, selector: #selector(handleReloadPacks),
+            name: EldenPluginPaths.safeModeNotificationName, object: nil
+        )
+        dnc.addObserver(
             self, selector: #selector(handleExternalAutoShow(_:)),
             name: NSNotification.Name("org.elden.EldenKeyboard.setAutoShow"), object: nil
         )
@@ -3235,6 +3430,113 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         if visible { showPanel() }
     }
 
+    private func makeThemeContainer(for theme: KeyboardThemeSpec, size sz: NSSize, split: Bool) -> NSView {
+        if split { return NSView(frame: NSRect(origin: .zero, size: sz)) }
+        let forcedApp = theme.forcedAppearanceName.flatMap(NSAppearance.init(named:))
+        let effectiveApp = forcedApp ?? panel?.effectiveAppearance ?? NSApp.effectiveAppearance
+        let isDark = effectiveApp.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let palette = theme.palette(isDark: isDark)
+        let corner = theme.clampedPanelCornerRadius
+        switch theme.material {
+        case .glass:
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: sz))
+                glass.cornerRadius = corner
+                glass.autoresizingMask = [.width, .height]
+                return glass
+            }
+            #endif
+            let vfx = NSVisualEffectView(frame: NSRect(origin: .zero, size: sz))
+            vfx.material = .hudWindow
+            vfx.blendingMode = .behindWindow
+            vfx.state = .active
+            vfx.wantsLayer = true
+            vfx.layer?.cornerRadius = corner
+            vfx.layer?.masksToBounds = true
+            vfx.autoresizingMask = [.width, .height]
+            return vfx
+        case .frosted:
+            let vfx = NSVisualEffectView(frame: NSRect(origin: .zero, size: sz))
+            vfx.material = .hudWindow
+            vfx.blendingMode = .behindWindow
+            vfx.state = .active
+            vfx.appearance = forcedApp
+            vfx.wantsLayer = true
+            vfx.layer?.cornerRadius = corner
+            vfx.layer?.masksToBounds = true
+            if let br = palette.panelBorder {
+                vfx.layer?.borderColor = br.nsColor.cgColor
+                vfx.layer?.borderWidth = 0.8
+            }
+            vfx.autoresizingMask = [.width, .height]
+            if let bg = palette.panelBackground {
+                let tintView = NSView(frame: NSRect(origin: .zero, size: sz))
+                tintView.identifier = NSUserInterfaceItemIdentifier("elden-theme-tint")
+                tintView.wantsLayer = true
+                tintView.layer?.backgroundColor = bg.nsColor.cgColor
+                tintView.autoresizingMask = [.width, .height]
+                vfx.addSubview(tintView)
+            }
+            return vfx
+        case .transparent, .solid:
+            let view = NSView(frame: NSRect(origin: .zero, size: sz))
+            view.appearance = forcedApp
+            view.wantsLayer = true
+            view.layer?.cornerRadius = corner
+            view.layer?.masksToBounds = true
+            view.layer?.backgroundColor = (palette.panelBackground ?? .gray(0.0, theme.material == .transparent ? 0.08 : 0.94)).nsColor.cgColor
+            if let br = palette.panelBorder {
+                view.layer?.borderColor = br.nsColor.cgColor
+                view.layer?.borderWidth = theme.material == .transparent ? 0.9 : 0.65
+            }
+            view.autoresizingMask = [.width, .height]
+            return view
+        }
+    }
+
+    private func applyTheme(_ loaded: LoadedTheme) {
+        activeThemeMaterial = loaded.spec.material
+        canvas?.activeTheme = loaded.spec
+        canvas?.sound.setCustomSoundURL(loaded.soundURL)
+        let forcedApp = loaded.spec.forcedAppearanceName.flatMap(NSAppearance.init(named:))
+        panel?.appearance = forcedApp
+        rightPanel?.appearance = forcedApp
+        (canvas?.superview as? KeyboardContentView)?.themeSpec = loaded.spec
+        (rightPanel?.contentView as? KeyboardContentView)?.themeSpec = loaded.spec
+        model.refreshOpacity?(model.transparency)
+        if !model.prefs.split, let p = panel, let content = canvas?.superview {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *), let oldGlass = p.contentView as? NSGlassEffectView {
+                oldGlass.contentView = nil
+            }
+            #endif
+            content.removeFromSuperview()
+            content.removeConstraints(content.constraints.filter { $0.firstItem === content && $0.secondItem == nil })
+            content.translatesAutoresizingMaskIntoConstraints = true
+            content.autoresizingMask = [.width, .height]
+            let newContainer = makeThemeContainer(for: loaded.spec, size: p.frame.size, split: false)
+            content.frame = NSRect(origin: .zero, size: newContainer.bounds.size)
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *), let glass = newContainer as? NSGlassEffectView {
+                glass.contentView = content
+            } else {
+                newContainer.addSubview(content)
+            }
+            #else
+            newContainer.addSubview(content)
+            #endif
+            p.contentView = newContainer
+            p.appearance = forcedApp
+            newContainer.layoutSubtreeIfNeeded()
+            p.invalidateShadow()
+        }
+        canvas?.recomputeRects()
+        canvas?.redraw()
+        headerBar?.needsDisplay = true
+        rightPanel?.contentView?.needsDisplay = true
+    }
+
     private func buildPanel(on display: NSScreen? = nil) {
         let screen = display ?? NSScreen.main ?? NSScreen.screens.first!
         let split = model.prefs.split
@@ -3265,24 +3567,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         let p = makePanel()
         let other = split ? makePanel() : nil
         rightPanel = other
-        let container: NSView
-        if split { container = NSView() }
-        else if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: sz))
-            glass.cornerRadius = 18
-            glass.autoresizingMask = [.width, .height]
-            container = glass
-        } else {
-            let vfx = NSVisualEffectView(frame: NSRect(origin: .zero, size: sz))
-            vfx.material = .hudWindow
-            vfx.blendingMode = .behindWindow
-            vfx.state = .active
-            vfx.wantsLayer = true
-            vfx.layer?.cornerRadius = 18
-            vfx.layer?.masksToBounds = true
-            vfx.autoresizingMask = [.width, .height]
-            container = vfx
-        }
+        let loadedTheme = model.activeTheme
+        activeThemeMaterial = loadedTheme.spec.material
+        let forcedApp = loadedTheme.spec.forcedAppearanceName.flatMap(NSAppearance.init(named:))
+        p.appearance = forcedApp
+        other?.appearance = forcedApp
+        let container = makeThemeContainer(for: loadedTheme.spec, size: sz, split: split)
 
         let preview = model.previewText != nil
         let resultH = previewHeight
@@ -3312,15 +3602,29 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             rh.autoresizingMask = hb.autoresizingMask
             let right = KeyboardContentView(frame: NSRect(origin: .zero, size: sz))
             right.split = true
+            right.themeSpec = loadedTheme.spec
             right.addSubview(rh)
             right.addSubview(rv)
             other.contentView = right
         }
         // Apply only to the typing surfaces. Drag handles have independent windows.
-        model.refreshOpacity = { [weak p, weak other] percent in
-            let alpha = KeyboardTransparency.opacity(percent)
+        model.refreshOpacity = { [weak self, weak p, weak other] percent in
+            let active = self?.model.activeTheme.spec
+            let themeMul = active?.clampedPanelOpacity ?? 1.0
+            let alpha: CGFloat
+            if active?.material == .transparent {
+                alpha = max(0.92, themeMul)
+            } else {
+                alpha = max(0.18, KeyboardTransparency.opacity(percent) * themeMul)
+            }
             p?.alphaValue = alpha
             other?.alphaValue = alpha
+        }
+        model.themeChanged = { [weak self] loaded in
+            self?.applyTheme(loaded)
+        }
+        model.customLayoutChanged = { [weak self] in
+            self?.canvas?.switchPage()
         }
         model.refreshOpacity?(model.transparency)
         if preview { cv.switchPage() } else { cv.inputSourceChanged() }
@@ -3396,6 +3700,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         let content = KeyboardContentView(frame: NSRect(origin: .zero, size: sz))
         content.split = split
         content.nine = model.usesNineSize
+        content.themeSpec = loadedTheme.spec
         content.autoresizingMask = [.width, .height]
         content.addSubview(hb)
         content.addSubview(cv)
@@ -3463,11 +3768,15 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             corners.append(view)
             content.addSubview(view)
         }
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *), let glass = container as? NSGlassEffectView {
             glass.contentView = content
         } else {
             container.addSubview(content)
         }
+        #else
+        container.addSubview(content)
+        #endif
         p.contentView = container
 
         let handle = FloatingKeyboardPanel(contentRect: grip.bounds, styleMask: [.borderless, .nonactivatingPanel],
@@ -3716,6 +4025,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     @objc private func menuToggle() { togglePanel() }
+    @objc private func handleExternalHide() { hidePanel() }
+    @objc private func handleReloadPacks() { model.reloadPacks() }
     @objc private func menuSize()   { cycleSize(); if !panel.isVisible { showPanel() } }
     @objc private func menuAX()     { openAccessibilitySettings() }
     @objc private func menuQuit()   { NSApp.terminate(nil) }

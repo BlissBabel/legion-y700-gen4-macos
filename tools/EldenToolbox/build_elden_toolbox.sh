@@ -86,6 +86,28 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>在确认安装系统更新时请求管理员授权写入启动区，以及弹出重启确认。</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>Elden 插件与主题包</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>CFBundleTypeExtensions</key><array><string>eldenpack</string></array>
+            <key>LSItemContentTypes</key><array><string>org.elden.pack</string></array>
+            <key>LSHandlerRank</key><string>Alternate</string>
+        </dict>
+    </array>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>org.elden.pack</string>
+            <key>UTTypeDescription</key><string>Elden 插件与主题包</string>
+            <key>UTTypeConformsTo</key><array><string>public.zip-archive</string></array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key><array><string>eldenpack</string></array>
+            </dict>
+        </dict>
+    </array>
 </dict>
 </plist>
 PLIST
