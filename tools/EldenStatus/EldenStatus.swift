@@ -177,8 +177,18 @@ struct EldenSnapshot {
     var powerProfile = ""
     var powerNote = ""
     var wifiLowLatency: Bool? = nil
+    var wifiLowLatencyMode: String = ""
+    var wifiLowLatencyReason: String = ""
     var wifiLowLatencyDispatched: Bool? = nil
     var wifiLowLatencyOk: Bool? = nil
+    var experimental: [String: ExperimentalState] = [:]
+
+    struct ExperimentalState {
+        var available: Bool = false
+        var enabled: Bool = false
+        var busy: Bool = false
+        var ok: Bool = true
+    }
 
     var activeDisplayPowerW: Double {
         let bestInW = max(systemInW, max(lenovoTotalInW, max(shortPowerW, longPowerW)))
@@ -214,7 +224,7 @@ struct EldenSnapshot {
 
     var powerState: String {
         if chargeHeld && externalConnected {
-            if chargeModeCode == 1 { return "旁路供电" }
+            if chargeModeCode == 1 { return "插电直供" }
             if chargeLimitPct > 0 { return "限充 \(chargeLimitPct)%" }
             return "暂停充电"
         }
@@ -243,8 +253,11 @@ struct EldenSnapshot {
         var powerProfile: String = ""
         var powerNote: String = ""
         var wifiLowLatency: Bool? = nil
+        var wifiLowLatencyMode: String = ""
+        var wifiLowLatencyReason: String = ""
         var wifiLowLatencyDispatched: Bool? = nil
         var wifiLowLatencyOk: Bool? = nil
+        var experimental: [String: ExperimentalState] = [:]
     }
 
     @MainActor
@@ -273,8 +286,22 @@ struct EldenSnapshot {
                 if let id = obj["idle_dropped"] as? Bool { fresh.idleDropped = id }
                 if let disp = obj["display_on"] as? Bool { fresh.displayOn = disp }
                 if let wll = obj["wifi_low_latency"] as? Bool { fresh.wifiLowLatency = wll }
+                if let wlm = obj["wifi_low_latency_mode"] as? String { fresh.wifiLowLatencyMode = wlm }
+                if let wlr = obj["wifi_low_latency_reason"] as? String { fresh.wifiLowLatencyReason = wlr }
                 if let wld = obj["wifi_low_latency_dispatched"] as? Bool { fresh.wifiLowLatencyDispatched = wld }
                 if let wlo = obj["wifi_low_latency_ok"] as? Bool { fresh.wifiLowLatencyOk = wlo }
+                if let expObj = obj["experimental"] as? [String: [String: Any]] {
+                    var parsed: [String: ExperimentalState] = [:]
+                    for (k, v) in expObj {
+                        parsed[k] = ExperimentalState(
+                            available: (v["available"] as? Bool) ?? false,
+                            enabled: (v["enabled"] as? Bool) ?? false,
+                            busy: (v["busy"] as? Bool) ?? false,
+                            ok: (v["ok"] as? Bool) ?? true
+                        )
+                    }
+                    fresh.experimental = parsed
+                }
             }
             cachedRefreshState = fresh
         }
@@ -287,8 +314,11 @@ struct EldenSnapshot {
         s.powerProfile = st.powerProfile
         s.powerNote = st.powerNote
         s.wifiLowLatency = st.wifiLowLatency
+        s.wifiLowLatencyMode = st.wifiLowLatencyMode
+        s.wifiLowLatencyReason = st.wifiLowLatencyReason
         s.wifiLowLatencyDispatched = st.wifiLowLatencyDispatched
         s.wifiLowLatencyOk = st.wifiLowLatencyOk
+        s.experimental = st.experimental
         if !st.reason.isEmpty { s.refreshReason = st.reason }
         if st.activeHz > 0 { s.refreshHz = st.activeHz }
     }
@@ -979,18 +1009,211 @@ private final class ShortcutButton: NSButton {
     }
 }
 
+/// Control Center-style clickable navigation row that pushes an embedded subpage.
+@MainActor
+private final class NavigationRow: NSButton {
+    private let iconView: NSImageView
+    private let titleLabel: NSTextField
+    private let detailLabel: NSTextField
+    private let chevron: NSImageView
+
+    var detailText: String {
+        get { detailLabel.stringValue }
+        set { detailLabel.stringValue = newValue }
+    }
+    var detailColor: NSColor {
+        get { detailLabel.textColor ?? .secondaryLabelColor }
+        set { detailLabel.textColor = newValue }
+    }
+
+    init(_ title: String, symbol: String, detail: String = "") {
+        iconView = Theme.icon(symbol, size: 14)
+        titleLabel = Theme.label(title, size: 13, weight: .medium)
+        detailLabel = Theme.label(detail, size: 12, weight: .regular, color: .secondaryLabelColor)
+        chevron = Theme.icon("chevron.right", size: 11)
+        super.init(frame: .zero)
+        isBordered = false
+        self.title = ""
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.cornerCurve = .continuous
+        iconView.widthAnchor.constraint(equalToConstant: 21).isActive = true
+        detailLabel.alignment = .right
+        detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        chevron.contentTintColor = .tertiaryLabelColor
+        let row = Theme.row([iconView, titleLabel, Theme.spacer(), detailLabel, chevron], spacing: 7)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(row)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 32),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            row.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        setAccessibilityLabel(title)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
+    override func highlight(_ flag: Bool) {
+        super.highlight(flag)
+        layer?.backgroundColor = flag
+            ? NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            : NSColor.clear.cgColor
+    }
+}
+
+/// Shared keyboard auto-show bridge (`org.elden.EldenKeyboard` preference + DistributedNotification).
+private enum KeyboardAutoShowBridge {
+    private static let domain = "org.elden.EldenKeyboard" as CFString
+    private static let key = "AutoShowOnFocus" as CFString
+    private static let setNotification = NSNotification.Name("org.elden.EldenKeyboard.setAutoShow")
+
+    static func isEnabled() -> Bool {
+        CFPreferencesAppSynchronize(domain)
+        guard let raw = CFPreferencesCopyAppValue(key, domain) else { return true }
+        if let b = raw as? Bool { return b }
+        if let n = raw as? NSNumber { return n.boolValue }
+        return true
+    }
+
+    static func setEnabled(_ enabled: Bool) {
+        CFPreferencesSetAppValue(key, enabled as CFBoolean, domain)
+        CFPreferencesAppSynchronize(domain)
+        DistributedNotificationCenter.default().postNotificationName(
+            setNotification,
+            object: nil,
+            userInfo: ["enabled": enabled],
+            deliverImmediately: true
+        )
+    }
+}
+
+/// Centralized permission & background-service guidance with one-click System Settings deep links.
+@MainActor
+private enum PermissionGuide {
+    static func openAccessibility(promptSystemDialog: Bool = false) {
+        if promptSystemDialog {
+            let key = "AXTrustedCheckOptionPrompt" as CFString
+            _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    static func openLoginItems() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        } else {
+            NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/System Settings.app"))
+        }
+    }
+
+    static func showAccessibilityGuide(feature: String, appName: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "「\(feature)」需要开启辅助功能权限"
+        alert.informativeText = """
+        请前往“系统设置 → 隐私与安全性 → 辅助功能”，打开「\(appName)」右侧的开关。
+
+        如果列表里已经勾选但仍无反应，请先取消勾选再重新开启。
+        """
+        alert.addButton(withTitle: "前往开启权限")
+        alert.addButton(withTitle: "稍后")
+        NSApp.activate()
+        if alert.runModal() == .alertFirstButtonReturn {
+            openAccessibility(promptSystemDialog: appName == "EldenStatus")
+        }
+    }
+
+    static func showSleepServiceGuide(detail: String? = nil) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "后台电源服务未运行"
+        let extra = detail.map { "\n\n详细信息：\($0)" } ?? ""
+        alert.informativeText = """
+        「息屏保活」「熄屏 / 定时休眠」和电源键策略依赖 Elden 后台电源服务（elden-refreshd）。
+
+        请前往“系统设置 → 通用 → 登录项与扩展”，确认已允许 Elden 后台项目运行；如刚更新系统，可重新运行工具包安装脚本。\(extra)
+        """
+        alert.addButton(withTitle: "打开登录项设置")
+        alert.addButton(withTitle: "我知道了")
+        NSApp.activate()
+        if alert.runModal() == .alertFirstButtonReturn {
+            openLoginItems()
+        }
+    }
+
+    static func showSleepSaveError(_ error: Error) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "无法保存休眠与保活设置"
+        alert.informativeText = """
+        写入共享配置文件 /Users/Shared/elden-sleep.json 失败：\(error.localizedDescription)
+
+        通常是该文件权限被系统锁定或后台电源服务未就绪。你可以点下方按钮检查“登录项与扩展”是否已允许 Elden 后台运行，或在终端执行：
+        sudo chmod 666 /Users/Shared/elden-sleep.json
+        """
+        alert.addButton(withTitle: "复制修复命令")
+        alert.addButton(withTitle: "打开登录项设置")
+        alert.addButton(withTitle: "关闭")
+        NSApp.activate()
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString("sudo chmod 666 /Users/Shared/elden-sleep.json", forType: .string)
+        } else if resp == .alertSecondButtonReturn {
+            openLoginItems()
+        }
+    }
+}
+
 // MARK: - Status popover
 
 @MainActor
 final class StatusPopoverController: NSViewController {
+    private enum PanelPage: Equatable {
+        case home
+        case refreshDetails
+        case advanced
+        case displaySleep
+        case bootSwitch
+        case appearance
+    }
+
     var dismiss: (() -> Void)?
     var openPreferences: (() -> Void)?
+    fileprivate var preferencesProvider: (() -> StatusPreferences?)?
+
     private final class PanelStack: NSStackView {
         override var isFlipped: Bool { true }
     }
     private let stack = PanelStack()
     private let scroll = NSScrollView()
     private weak var anchorButton: NSStatusBarButton?
+    private var currentPage: PanelPage = .home
+    private var lastSnapshot = EldenSnapshot()
+
+    // Page containers (only active page is visible inside `stack`)
+    private lazy var homePage = makeHomePage()
+    private lazy var refreshDetailsPage = makeRefreshDetailsPage()
+    private lazy var advancedPage = makeAdvancedPage()
+    private lazy var displaySleepPage = makeDisplaySleepPage()
+    private lazy var bootSwitchPage = makeBootSwitchPage()
+    private lazy var appearancePage = makeAppearancePage()
+
+    // Home — Permission / Service Alert Banner (only shown when action is needed)
+    private let bannerTitle = Theme.label("", size: 12.5, weight: .semibold, color: .systemOrange)
+    private let bannerDetail = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+    private let bannerActionBtn = NSButton(title: "去开启", target: nil, action: nil)
+    private var bannerActionKind: Int = 0 // 0=none, 1=sleepService, 2=accessibility
+    private lazy var permissionBanner = makePermissionBanner()
+
+    // Home — Overview
     private let uptime = Theme.label("", size: 12, color: .secondaryLabelColor)
     private let percent = Theme.number(30, weight: .semibold)
     private let powerState = Theme.label("", weight: .semibold)
@@ -999,46 +1222,108 @@ final class StatusPopoverController: NSViewController {
     private let source = Theme.label("", size: 12, color: .secondaryLabelColor)
     private let batteryTemp = Theme.label("", size: 12, color: .secondaryLabelColor)
     private let health = Theme.label("", size: 12, color: .secondaryLabelColor)
-    private let cpu = Reading("处理器", symbol: "cpu")
+    private let cpu = Reading("芯片", symbol: "cpu")
     private let body = Reading("机身", symbol: "thermometer.medium")
     private let brightness = Reading("亮度", symbol: "sun.max")
     private lazy var overview = makeOverview()
 
-    private let refreshRate = Theme.number(17)
+    // Home — Refresh & Power Profile
+    private let refreshRate = Theme.number(15, weight: .semibold)
+    private let refreshDetailBtn = NSButton(title: "策略 ›", target: nil, action: nil)
     private let refreshSelector = RefreshSelector()
     private let dailySeg = NSSegmentedControl(labels: ["90 Hz", "120 Hz"], trackingMode: .selectOne, target: nil, action: nil)
     private let idleDrop = NSSwitch()
     private let thermalCap = NSSwitch()
     private let batterySmart = NSSwitch()
-    private lazy var autoSubRow = makeAutoOptions()
-    private lazy var autoSmartRow = makeAutoSmartOptions()
     private let refreshConfigPath = "/Users/Shared/elden-refresh.json"
 
     private let npu = NPUControl()
     private let profileCodes = ["eco","balanced","performance"]
-    private let profileSeg = NSSegmentedControl(labels:["省电","平衡","性能"],trackingMode:.selectOne,target:nil,action:nil)
+    private let profileSeg = NSSegmentedControl(labels:["省电","均衡","性能"],trackingMode:.selectOne,target:nil,action:nil)
     private let profileNote = Theme.label("",size:11.5,color:.secondaryLabelColor)
-    private let chargeSeg = NSSegmentedControl(labels: ["标准", "80%", "40–60%", "旁路"], trackingMode: .selectOne, target: nil, action: nil)
-    private let usbMuxSeg = NSSegmentedControl(labels: ["自动", "长边", "短边"], trackingMode: .selectOne, target: nil, action: nil)
-    private let torchSeg = NSSegmentedControl(labels: ["关", "低", "中", "高"], trackingMode: .selectOne, target: nil, action: nil)
-    private let fwUnlockLabel = Theme.label("", size: 12, color: .secondaryLabelColor)
-    private lazy var fwUnlockRow = makeFwUnlockRow()
+
+    // Home — Primary Hardware Controls (Touch, Refresh, Charge, Torch)
+    private let pointerSeg = NSSegmentedControl(labels:["直接触控","触控板"],trackingMode:.selectOne,target:nil,action:nil)
+    private lazy var pointerRow = controlRow("触控方式",symbol:"cursorarrow",control:pointerSeg,action:#selector(pointerChanged(_:)))
+    private let chargeSeg = NSSegmentedControl(labels: ["充满", "80%", "60%", "直供"], trackingMode: .selectOne, target: nil, action: nil)
     private lazy var chargeRow = controlRow("充电保护", symbol: "battery.75percent", control: chargeSeg,
                                             action: #selector(chargeModeChanged(_:)))
-    private lazy var usbMuxRow = controlRow("USB 口", symbol: "cable.connector.horizontal", control: usbMuxSeg,
-                                            action: #selector(usbMuxChanged(_:)))
+    private let fwUnlockLabel = Theme.label("", size: 12, color: .secondaryLabelColor)
+    private lazy var fwUnlockRow = makeFwUnlockRow()
+    private let torchSeg = NSSegmentedControl(labels: ["关", "低", "中", "高"], trackingMode: .selectOne, target: nil, action: nil)
     private lazy var torchRow = controlRow("手电筒", symbol: "flashlight.on.fill", control: torchSeg,
                                            action: #selector(torchLevelChanged(_:)))
-    private let pointerSeg = NSSegmentedControl(labels:["直接触控","触控板"],trackingMode:.selectOne,target:nil,action:nil)
-    private lazy var pointerRow = controlRow("指针模式",symbol:"cursorarrow",control:pointerSeg,action:#selector(pointerChanged(_:)))
-    private let wifiLowLatencySwitch = NSSwitch()
-    private let wifiLowLatencyLabel = Theme.label("Wi-Fi 低延迟")
-    private var savedWifiLowLatency = false
-    private lazy var wifiLowLatencyRow = makeWifiLowLatencyRow()
-    private lazy var controls = PanelSection(rows: [pointerRow, wifiLowLatencyRow, chargeRow, fwUnlockRow, usbMuxRow, torchRow])
+
+    // Home — Shortcuts (2x3 clear tiles)
+    private let rotLockTile = ShortcutButton("方向锁定", symbol: "lock.rotation", toggle: true)
+    private let caffeinateTile = ShortcutButton("屏幕常亮", symbol: "sun.max", toggle: true)
+    private let keepTile = ShortcutButton("息屏保活", symbol: "bolt.horizontal", toggle: true)
+    private let sleepMenuTile = ShortcutButton("熄屏 / 定时", symbol: "moon.zzz")
+
+    // Home — Subpage Navigation Rows
+    private let advancedNavRow = NavigationRow("高级与实验室", symbol: "slider.horizontal.3", detail: "Wi-Fi 自动")
+    private let displaySleepNavRow = NavigationRow("显示与休眠", symbol: "display.2", detail: "")
+    private let bootSwitchNavRow = NavigationRow("切换系统", symbol: "arrow.triangle.2.circlepath", detail: "")
+    private let appearanceNavRow = NavigationRow("外观与系统更新", symbol: "gearshape", detail: "菜单栏 · 更新")
+
+    // Subpage: Advanced & Labs
+    private let wifiModeCodes = ["auto", "on", "off"]
+    private let wifiLowLatencySeg = NSSegmentedControl(labels: ["自动", "始终开启", "省电"], trackingMode: .selectOne, target: nil, action: nil)
+    private let wifiLowLatencyNote = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+    private var savedWifiLowLatencyMode = "auto"
+
+    private let wifiTsoSwitch = NSSwitch()
+    private let wifiTsoNote = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+    private let wifiLroSwitch = NSSwitch()
+    private let wifiLroNote = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+    private let dpuExtVigSwitch = NSSwitch()
+    private let dpuExtVigNote = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+    private let dpuYuvSwitch = NSSwitch()
+    private let dpuYuvNote = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+    private let hdmi120Key = "elden-dp-1080p120"
+    private let hdmi120Switch = NSSwitch()
+    private let hdmi120Note = Theme.label("仅本次连接有效，遇外屏黑屏重插扩展坞恢复。", size: 11.5, color: .secondaryLabelColor)
+    private lazy var hdmi120Block = makeSwitchBlock("补充 HDMI 1080p 120 Hz", symbol: "display", toggle: hdmi120Switch, note: hdmi120Note, action: #selector(hdmi120Changed(_:)))
+
+    private let usbMuxSeg = NSSegmentedControl(labels: ["自动", "仅长边", "仅短边"], trackingMode: .selectOne, target: nil, action: nil)
+    private let usbMuxNote = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+    private lazy var usbMuxBlock = makeUsbMuxBlock()
+    private let kbAutoShowSwitch = NSSwitch()
+
+    // Subpage: Display & Sleep (embedded)
+    private let sleepStatusLabel = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+    private let desktopModeSeg = NSSegmentedControl(labels: ["双屏", "仅外屏", "黑屏触控板"], trackingMode: .selectOne, target: nil, action: nil)
+    private let desktopModeNote = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+    private var sleepPopups = [(button: NSPopUpButton, path: WritableKeyPath<SleepSettings, SleepProfile>, row: Int)]()
+    private var sleepSwitches = [(button: NSSwitch, path: WritableKeyPath<SleepSettings, Bool>)]()
+
+    // Subpage: Boot Switch
+    private let bootSwitchAndroidTile = ShortcutButton("Android", symbol: "candybarphone", toggle: true)
+    private let bootSwitchLinuxTile = ShortcutButton("Linux", symbol: "terminal", toggle: true)
+    private let bootSwitchMenuTile = ShortcutButton("启动菜单", symbol: "square.grid.2x2", toggle: true)
+    private let bootSwitchNote = Theme.label("", size: 12, color: .secondaryLabelColor)
+    private let bootSwitchCancelBtn = NSButton(title: "取消切换", target: nil, action: nil)
+    private var bootSwitchState = BootSwitchState.unavailable
+
+    // Subpage: Appearance & Updates
+    private let barPreviewLabel = Theme.label("")
+    private var barFieldLabels = [NSTextField]()
+    private var barFieldValues = [NSTextField]()
+    private var barFieldToggles = [NSSwitch]()
+    private let quickWakeSwitch = NSSwitch()
+    private let axStatusLabel = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+    private let axGrantBtn = NSButton(title: "去授权", target: nil, action: nil)
+    private let daemonStatusLabel = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+    private let daemonGrantBtn = NSButton(title: "登录项设置", target: nil, action: nil)
+    private let updateSourcePopup = NSPopUpButton()
+    private let checkUpdateBtn = NSButton(title: "检查系统更新…", target: nil, action: nil)
+
+    private var caffeinateProc: Process?
+
     private var padApp: NSRunningApplication? {
         NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenPad").first
     }
+
     @objc private func pointerChanged(_ sender:NSSegmentedControl) {
         guard !DesktopController.shared.ownsPointer else { return }
         if sender.selectedSegment == 0 {
@@ -1057,21 +1342,6 @@ final class StatusPopoverController: NSViewController {
         }
     }
 
-    private let rotLockTile = ShortcutButton("方向锁定", symbol: "lock.rotation", toggle: true)
-    private let caffeinateTile = ShortcutButton("保持常亮", symbol: "sun.max", toggle: true)
-    private let keepTile = ShortcutButton("保持运行", symbol: "bolt.horizontal", toggle: true)
-    private let displayTile = ShortcutButton("立即息屏", symbol: "moon.fill")
-    private let timerTile = ShortcutButton("定时休眠", symbol: "timer")
-    private let sleepTile = ShortcutButton("显示与休眠", symbol: "display")
-    private let bootSwitchAndroidTile = ShortcutButton("Android", symbol: "candybarphone", toggle: true)
-    private let bootSwitchLinuxTile = ShortcutButton("Linux", symbol: "terminal", toggle: true)
-    private let bootSwitchMenuTile = ShortcutButton("启动菜单", symbol: "square.grid.2x2", toggle: true)
-    private let bootSwitchNote = Theme.label("", size: 11, color: .secondaryLabelColor)
-    private let bootSwitchCancelBtn = NSButton(title: "取消切换", target: nil, action: nil)
-    private lazy var bootSwitchSection = makeBootSwitchSection()
-    private var bootSwitchState = BootSwitchState.unavailable
-    private var caffeinateProc: Process?
-
     override func loadView() {
         let root = NSVisualEffectView()
         root.material = .popover
@@ -1079,7 +1349,7 @@ final class StatusPopoverController: NSViewController {
         root.state = .active
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 8
+        stack.spacing = 0
         stack.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 14, right: 14)
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
@@ -1087,69 +1357,204 @@ final class StatusPopoverController: NSViewController {
         scroll.scrollerStyle = .overlay
         scroll.autoresizingMask = [.width, .height]
         root.addSubview(scroll)
-        stack.widthAnchor.constraint(equalToConstant: 390).isActive = true
+        stack.widthAnchor.constraint(equalToConstant: 392).isActive = true
         scroll.documentView = stack
-        for section in [makeHeader(), overview, makeRefreshSection(), controls, makeShortcuts(), makeSleepShortcuts(), bootSwitchSection] {
-            stack.addArrangedSubview(section)
-            section.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28).isActive = true
+        for page in [homePage, refreshDetailsPage, advancedPage, displaySleepPage, bootSwitchPage, appearancePage] {
+            stack.addArrangedSubview(page)
+            page.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28).isActive = true
         }
         view = root
+        showPage(.home, animated: false)
+    }
+
+    func handleEscapeKey() -> Bool {
+        guard currentPage != .home else { return false }
+        showPage(.home)
+        return true
+    }
+
+    private func showPage(_ page: PanelPage, animated: Bool = true) {
+        currentPage = page
+        homePage.isHidden = (page != .home)
+        refreshDetailsPage.isHidden = (page != .refreshDetails)
+        advancedPage.isHidden = (page != .advanced)
+        displaySleepPage.isHidden = (page != .displaySleep)
+        bootSwitchPage.isHidden = (page != .bootSwitch)
+        appearancePage.isHidden = (page != .appearance)
+        if page == .advanced { npu.update() }
+        if page == .displaySleep { refreshEmbeddedSleepPage() }
+        if page == .appearance { refreshAppearancePage(with: lastSnapshot) }
+        stack.scroll(.zero)
         resizePanel()
+        if animated {
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        }
+    }
+
+    @objc private func goBackHome() { showPage(.home) }
+    @objc private func openRefreshDetailsPage() { showPage(.refreshDetails) }
+    @objc private func openAdvancedPage() { showPage(.advanced) }
+    @objc private func openDisplaySleepPage() { showPage(.displaySleep) }
+    @objc private func openBootSwitchPage() { showPage(.bootSwitch) }
+    @objc private func openAppearancePage() { showPage(.appearance) }
+
+    private func makePageStack(_ views: [NSView], spacing: CGFloat = 8) -> NSStackView {
+        let s = NSStackView(views: views)
+        s.orientation = .vertical
+        s.alignment = .leading
+        s.spacing = spacing
+        for v in views {
+            v.widthAnchor.constraint(equalTo: s.widthAnchor).isActive = true
+        }
+        return s
+    }
+
+    private func makeSubpageHeader(_ title: String, trailing: NSView? = nil) -> NSStackView {
+        let back = NSButton(title: "返回", target: self, action: #selector(goBackHome))
+        back.image = Theme.symbol("chevron.left", size: 12, weight: .semibold)
+        back.imagePosition = .imageLeading
+        back.isBordered = false
+        back.font = .systemFont(ofSize: 13, weight: .medium)
+        back.contentTintColor = .controlAccentColor
+        back.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        let titleLbl = Theme.label(title, size: 15, weight: .semibold)
+        var items: [NSView] = [back, Theme.spacer(), titleLbl, Theme.spacer()]
+        if let trailing {
+            items.append(trailing)
+        } else {
+            let balance = NSView()
+            balance.widthAnchor.constraint(equalToConstant: 44).isActive = true
+            items.append(balance)
+        }
+        let row = Theme.row(items, spacing: 6)
+        row.edgeInsets = NSEdgeInsets(top: 0, left: 2, bottom: 2, right: 2)
+        return row
+    }
+
+    private func makeGroupHeading(_ title: String) -> NSTextField {
+        Theme.label(title, size: 11.5, weight: .semibold, color: .secondaryLabelColor)
+    }
+
+    private func makeSwitchBlock(_ title: String, symbol: String, badge: String? = nil,
+                                 toggle: NSSwitch, note: NSTextField, action: Selector) -> NSStackView {
+        toggle.target = self
+        toggle.action = action
+        toggle.setAccessibilityLabel(title)
+        let icon = Theme.icon(symbol, size: 13)
+        icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        var headerItems: [NSView] = [icon, Theme.label(title, size: 13, weight: .medium)]
+        if let badge {
+            let pill = Theme.label(badge, size: 10.5, weight: .medium, color: .secondaryLabelColor)
+            headerItems.append(pill)
+        }
+        headerItems.append(Theme.spacer())
+        headerItems.append(toggle)
+        let top = Theme.row(headerItems, spacing: 6)
+        note.maximumNumberOfLines = 2
+        note.lineBreakMode = .byWordWrapping
+        let box = NSStackView(views: [top, note])
+        box.orientation = .vertical
+        box.alignment = .leading
+        box.spacing = 3
+        top.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
+        note.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
+        return box
+    }
+
+    private func makePermissionBanner() -> PanelSection {
+        let icon = Theme.icon("exclamationmark.triangle.fill", size: 15)
+        icon.contentTintColor = .systemOrange
+        bannerActionBtn.target = self
+        bannerActionBtn.action = #selector(handlePermissionBannerAction)
+        bannerActionBtn.bezelStyle = .rounded
+        bannerActionBtn.controlSize = .small
+        bannerActionBtn.font = .systemFont(ofSize: 12, weight: .semibold)
+        bannerDetail.maximumNumberOfLines = 2
+        bannerDetail.lineBreakMode = .byWordWrapping
+        let top = Theme.row([icon, bannerTitle, Theme.spacer(), bannerActionBtn], spacing: 6)
+        let card = PanelSection(rows: [top, bannerDetail], spacing: 4)
+        card.isHidden = true
+        return card
+    }
+
+    @objc private func handlePermissionBannerAction() {
+        let kind = bannerActionKind
+        dismiss?()
+        DispatchQueue.main.async {
+            if kind == 1 {
+                PermissionGuide.showSleepServiceGuide()
+            } else if kind == 2 {
+                PermissionGuide.showAccessibilityGuide(feature: "状态栏快捷键与全局触控", appName: "EldenStatus")
+            }
+        }
+    }
+
+    private func updatePermissionBanner() {
+        let sleepReady = (SleepPreferences.shared.report != nil)
+        let axTrusted = AXIsProcessTrusted()
+        if !sleepReady {
+            bannerActionKind = 1
+            bannerTitle.stringValue = "后台电源服务未运行"
+            bannerDetail.stringValue = "息屏保活与定时休眠暂不可用，请在“登录项与扩展”中允许 Elden 后台运行。"
+            bannerActionBtn.title = "去开启"
+            permissionBanner.isHidden = false
+        } else if !axTrusted {
+            bannerActionKind = 2
+            bannerTitle.stringValue = "需要开启“辅助功能”权限"
+            bannerDetail.stringValue = "开启后状态栏快捷键、触控板与全局交互才能正常工作。"
+            bannerActionBtn.title = "去授权"
+            permissionBanner.isHidden = false
+        } else {
+            bannerActionKind = 0
+            permissionBanner.isHidden = true
+        }
+    }
+
+    // MARK: - Home Page
+
+    private func makeHomePage() -> NSStackView {
+        let refreshHeader = makeRefreshInlineHeader()
+        refreshSelector.target = self
+        refreshSelector.action = #selector(changeRefreshMode(_:))
+        let refreshBlock = NSStackView(views: [refreshHeader, refreshSelector])
+        refreshBlock.orientation = .vertical
+        refreshBlock.alignment = .leading
+        refreshBlock.spacing = 7
+        refreshHeader.widthAnchor.constraint(equalTo: refreshBlock.widthAnchor).isActive = true
+        refreshSelector.widthAnchor.constraint(equalTo: refreshBlock.widthAnchor).isActive = true
+
+        chargeSeg.setToolTip("不限制充电上限，充满至 100%", forSegment: 0)
+        chargeSeg.setToolTip("充到 80% 自动停充，延长电池寿命", forSegment: 1)
+        chargeSeg.setToolTip("保持电量在 40%–60%，适合长期插电使用", forSegment: 2)
+        chargeSeg.setToolTip("插电直供系统供电，不给电池充电", forSegment: 3)
+
+        let controlsCard = PanelSection(rows: [pointerRow, refreshBlock, chargeRow, fwUnlockRow, torchRow], spacing: 9)
+
+        advancedNavRow.target = self; advancedNavRow.action = #selector(openAdvancedPage)
+        displaySleepNavRow.target = self; displaySleepNavRow.action = #selector(openDisplaySleepPage)
+        bootSwitchNavRow.target = self; bootSwitchNavRow.action = #selector(openBootSwitchPage)
+        appearanceNavRow.target = self; appearanceNavRow.action = #selector(openAppearancePage)
+        let navCard = PanelSection(rows: [advancedNavRow, displaySleepNavRow, bootSwitchNavRow, appearanceNavRow], spacing: 4)
+
+        return makePageStack([makeHeader(), permissionBanner, overview, makeShortcuts(), controlsCard, navCard], spacing: 8)
     }
 
     private func makeHeader() -> NSStackView {
         let title = Theme.label("Legion Y700", size: 16, weight: .semibold)
         let time = Theme.row([Theme.label("已运行", size: 12, color: .secondaryLabelColor), uptime], spacing: 4)
-        let gear = NSButton(title:"",target:self,action:#selector(preferences))
-        gear.image = Theme.symbol("gearshape",size:17)
+        let gear = NSButton(title: "", target: self, action: #selector(openAppearancePage))
+        gear.image = Theme.symbol("gearshape", size: 16)
         gear.isBordered = false
-        gear.setAccessibilityLabel("EldenStatus 设置")
-        gear.toolTip = "菜单栏显示与快速回亮"
-        gear.widthAnchor.constraint(equalToConstant:32).isActive = true
-        gear.heightAnchor.constraint(equalToConstant:32).isActive = true
-        let more = NSButton(title: "", target: self, action: #selector(showMenu(_:)))
-        more.image = Theme.symbol("ellipsis.circle", size: 18)
-        more.isBordered = false
-        more.setAccessibilityLabel("更多")
-        more.toolTip = "EldenStatus 设置、系统设置与退出"
-        more.widthAnchor.constraint(equalToConstant: 32).isActive = true
-        more.heightAnchor.constraint(equalToConstant: 32).isActive = true
-        let row = Theme.row([Theme.icon("ipad.landscape", size: 18), title, Theme.spacer(), time, gear, more], spacing: 9)
-        row.edgeInsets = NSEdgeInsets(top: 0, left: 5, bottom: 0, right: 0)
+        gear.setAccessibilityLabel("外观与系统更新")
+        gear.toolTip = "菜单栏显示、快速回亮、系统更新与退出"
+        gear.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        gear.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        let row = Theme.row([Theme.icon("ipad.landscape", size: 18), title, Theme.spacer(), time, gear], spacing: 8)
+        row.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 0)
         return row
     }
 
-    @objc private func preferences() { openPreferences?() }
-
-    @objc private func showMenu(_ sender: NSButton) {
-        let menu = NSMenu()
-        menu.addItem(withTitle: "EldenStatus 设置…", action: #selector(preferences), keyEquivalent: ",").target = self
-        menu.addItem(withTitle: "显示与休眠…", action: #selector(showSleepSettings), keyEquivalent: "").target = self
-        let sourceMenu = NSMenu()
-        for source in UpdateSource.allCases {
-            let item = sourceMenu.addItem(withTitle: source.title, action: #selector(selectSource(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = source.rawValue
-            item.state = source == UpdateSource.selected ? .on : .off
-        }
-        menu.addItem(withTitle: "更新下载源", action: nil, keyEquivalent: "").submenu = sourceMenu
-        let updateTitle = SystemUpdate.checking ? "正在检查系统更新…" : "检查系统更新…"
-        menu.addItem(withTitle: updateTitle, action: SystemUpdate.checking ? nil : #selector(openSelfUpdate), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "系统设置…", action: #selector(openSettings), keyEquivalent: "").target = self
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 EldenStatus", action: #selector(quitApp), keyEquivalent: "").target = self
-        menu.popUp(positioning: nil, at: NSPoint(x: sender.bounds.maxX - menu.size.width, y: sender.bounds.maxY), in: sender)
-    }
-
-    @objc private func selectSource(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let source = UpdateSource(rawValue: raw) else { return }
-        UpdateSource.selected = source
-    }
-
-    @objc private func openSelfUpdate() {
-        dismiss?()
-        SystemUpdate.check()
-    }
+    @objc private func preferences() { showPage(.appearance) }
 
     private func makeOverview() -> PanelSection {
         let headline = Theme.row([percent, powerState, Theme.spacer(), power], spacing: 10)
@@ -1159,59 +1564,34 @@ final class StatusPopoverController: NSViewController {
         readings.distribution = .fillEqually
         let divider = NSBox()
         divider.boxType = .separator
-        let profile = controlRow("功耗模式",symbol:"speedometer",control:profileSeg,action:#selector(changePowerProfile(_:)))
-        profileSeg.setToolTip("提前降低频率，减少耗电",forSegment:0)
-        profileSeg.setToolTip("按机身和芯片温度平衡速度与续航",forSegment:1)
-        profileSeg.setToolTip("常温下开放原厂最高频率，仍保留温控",forSegment:2)
+        let profile = controlRow("性能模式", symbol: "speedometer", control: profileSeg, action: #selector(changePowerProfile(_:)))
+        profileSeg.setToolTip("提前降低频率，优先续航与低温", forSegment: 0)
+        profileSeg.setToolTip("按机身和芯片温度自动平衡性能与续航", forSegment: 1)
+        profileSeg.setToolTip("常温开放原厂最高频率，仍保留壳温与过热保护", forSegment: 2)
         profileNote.alignment = .center
-        profileNote.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
-        let group = NSStackView(views:[profile,profileNote])
+        profileNote.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let group = NSStackView(views: [profile, profileNote])
         group.orientation = .vertical
         group.alignment = .centerX
         group.spacing = 4
-        profile.widthAnchor.constraint(equalTo:group.widthAnchor).isActive = true
-        profileNote.widthAnchor.constraint(equalTo:group.widthAnchor).isActive = true
-        let acceleration = Theme.row([Theme.icon("cpu"), Theme.label("NPU 加速（实验性）", size: 13),
-                                      Theme.spacer(), npu.note, npu.toggle], spacing: 6)
-        return PanelSection(rows: [headline, batteryLevel, detail, divider, readings, group, acceleration])
+        profile.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
+        profileNote.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
+        return PanelSection(rows: [headline, batteryLevel, detail, divider, readings, group], spacing: 9)
     }
 
-    private func makeRefreshSection() -> PanelSection {
-        let title = Theme.label("刷新率", size: 14, weight: .semibold)
+    private func makeRefreshInlineHeader() -> NSStackView {
+        let icon = Theme.icon("display", size: 13)
+        icon.widthAnchor.constraint(equalToConstant: 21).isActive = true
+        let title = Theme.label("刷新率", size: 13, weight: .medium)
         refreshRate.alignment = .right
-        refreshRate.stringValue = "165 Hz"
-        let rateWidth = refreshRate.intrinsicContentSize.width
-        refreshRate.widthAnchor.constraint(equalToConstant: rateWidth).isActive = true
-        let header = Theme.row([Theme.icon("display"), title, Theme.spacer(), refreshRate])
-        refreshSelector.target = self
-        refreshSelector.action = #selector(changeRefreshMode(_:))
-        return PanelSection(rows: [header, refreshSelector, autoSubRow, autoSmartRow])
-    }
-
-    private func makeAutoOptions() -> NSStackView {
-        dailySeg.segmentStyle = .rounded
-        dailySeg.controlSize = .regular
-        dailySeg.target = self
-        dailySeg.action = #selector(refreshAutoOptionChanged(_:))
-        dailySeg.setAccessibilityLabel("日常刷新率")
-        idleDrop.target = self
-        idleDrop.action = #selector(refreshAutoOptionChanged(_:))
-        idleDrop.setAccessibilityLabel("静置时降至 60 Hz")
-        let daily = Theme.label("日常", size: 12, color: .secondaryLabelColor)
-        let idle = Theme.label("静置降至 60 Hz", size: 12, color: .secondaryLabelColor)
-        return Theme.row([daily, dailySeg, Theme.spacer(), idle, idleDrop], spacing: 7)
-    }
-
-    private func makeAutoSmartOptions() -> NSStackView {
-        thermalCap.target = self
-        thermalCap.action = #selector(refreshAutoOptionChanged(_:))
-        thermalCap.setAccessibilityLabel("高负载温控降刷")
-        batterySmart.target = self
-        batterySmart.action = #selector(refreshAutoOptionChanged(_:))
-        batterySmart.setAccessibilityLabel("离电智能省电")
-        let thermLbl = Theme.label("温控降刷", size: 12, color: .secondaryLabelColor)
-        let battLbl = Theme.label("离电省电", size: 12, color: .secondaryLabelColor)
-        return Theme.row([thermLbl, thermalCap, Theme.spacer(), battLbl, batterySmart], spacing: 7)
+        refreshRate.stringValue = "120 Hz"
+        refreshDetailBtn.target = self
+        refreshDetailBtn.action = #selector(openRefreshDetailsPage)
+        refreshDetailBtn.isBordered = false
+        refreshDetailBtn.font = .systemFont(ofSize: 12, weight: .medium)
+        refreshDetailBtn.contentTintColor = .controlAccentColor
+        refreshDetailBtn.toolTip = "调整自动刷新率的日常档位、静置降频与温控策略"
+        return Theme.row([icon, title, Theme.spacer(), refreshRate, refreshDetailBtn], spacing: 6)
     }
 
     private func makeFwUnlockRow() -> NSStackView {
@@ -1222,39 +1602,6 @@ final class StatusPopoverController: NSViewController {
         let row = Theme.row([Theme.icon("bolt.circle", size: 13), fwUnlockLabel, Theme.spacer(), btn], spacing: 7)
         row.isHidden = true
         return row
-    }
-
-    private func makeWifiLowLatencyRow() -> NSStackView {
-        let icon = Theme.icon("wifi")
-        icon.widthAnchor.constraint(equalToConstant: 21).isActive = true
-        wifiLowLatencySwitch.target = self
-        wifiLowLatencySwitch.action = #selector(wifiLowLatencyChanged(_:))
-        wifiLowLatencySwitch.setAccessibilityLabel("Wi-Fi 低延迟")
-        let row = Theme.row([icon, wifiLowLatencyLabel, Theme.spacer(), wifiLowLatencySwitch])
-        row.toolTip = "向内核下发 machdep.sm8750_wifi_ps=0，请求关闭 WCN7851 节电休眠以降低远程桌面与局域网延迟抖动（保留隔空投送）"
-        return row
-    }
-
-    private func updateWifiLowLatencyStatus(with s: EldenSnapshot) {
-        let defaultTip = "向内核下发 machdep.sm8750_wifi_ps=0，请求关闭 WCN7851 节电休眠以降低远程桌面与局域网延迟抖动（保留隔空投送）"
-        if savedWifiLowLatency {
-            if s.wifiLowLatencyOk == false {
-                wifiLowLatencyLabel.stringValue = "Wi-Fi 低延迟（下发失败）"
-                wifiLowLatencyRow.toolTip = "内核 sysctl machdep.sm8750_wifi_ps 下发失败或键不可用，elden-refreshd 正在重试"
-            } else if s.wifiLowLatency != true || s.wifiLowLatencyDispatched != true {
-                wifiLowLatencyLabel.stringValue = "Wi-Fi 低延迟（待下发）"
-                wifiLowLatencyRow.toolTip = "正在等待 elden-refreshd 下发 machdep.sm8750_wifi_ps=0"
-            } else {
-                wifiLowLatencyLabel.stringValue = "Wi-Fi 低延迟（已下发）"
-                wifiLowLatencyRow.toolTip = "已向内核下发 machdep.sm8750_wifi_ps=0，驱动异步关闭 WCN7851 节电休眠（保留隔空投送）"
-            }
-        } else if s.wifiLowLatencyOk == false && s.wifiLowLatencyDispatched == true {
-            wifiLowLatencyLabel.stringValue = "Wi-Fi 低延迟（恢复中）"
-            wifiLowLatencyRow.toolTip = "恢复默认节电设置 machdep.sm8750_wifi_ps 失败，elden-refreshd 正在重试"
-        } else {
-            wifiLowLatencyLabel.stringValue = "Wi-Fi 低延迟"
-            wifiLowLatencyRow.toolTip = defaultTip
-        }
     }
 
     private func controlRow(_ title: String, symbol: String, control: NSSegmentedControl, action: Selector) -> NSStackView {
@@ -1272,42 +1619,286 @@ final class StatusPopoverController: NSViewController {
     }
 
     private func makeShortcuts() -> NSStackView {
-        let keyboard = ShortcutButton("触控键盘", symbol: "keyboard")
+        let keyboard = ShortcutButton("屏幕键盘", symbol: "keyboard")
         let lock = ShortcutButton("立即锁屏", symbol: "lock.fill")
         keyboard.action = #selector(toggleKeyboard)
         rotLockTile.action = #selector(toggleRotationLock)
         caffeinateTile.action = #selector(toggleCaffeinate)
-        lock.action = #selector(lockScreenNow)
-        let buttons = [keyboard, rotLockTile, caffeinateTile, lock]
-        for button in buttons { button.target = self }
-        let row = Theme.row(buttons, spacing: 7)
-        row.alignment = .top
-        row.distribution = .fillEqually
-        return row
-    }
-
-    private func makeSleepShortcuts() -> NSStackView {
+        caffeinateTile.toolTip = "防止屏幕自动熄灭与休眠"
         keepTile.action = #selector(toggleRunning)
-        displayTile.action = #selector(blankNow)
-        displayTile.toolTip = "关闭屏幕，按当前电源设置决定何时休眠"
-        timerTile.action = #selector(sleepTimer(_:))
-        sleepTile.action = #selector(showSleepSettings)
-        let buttons = [keepTile, displayTile, timerTile, sleepTile]
-        for button in buttons { button.target = self }
-        let row = Theme.row(buttons, spacing: 7)
-        row.distribution = .fillEqually
-        return row
+        lock.action = #selector(lockScreenNow)
+        sleepMenuTile.action = #selector(openSleepActionMenu(_:))
+
+        let row1Buttons = [keyboard, rotLockTile, caffeinateTile]
+        let row2Buttons = [keepTile, lock, sleepMenuTile]
+        for button in row1Buttons + row2Buttons { button.target = self }
+        let r1 = Theme.row(row1Buttons, spacing: 7)
+        r1.distribution = .fillEqually
+        let r2 = Theme.row(row2Buttons, spacing: 7)
+        r2.distribution = .fillEqually
+        let box = NSStackView(views: [r1, r2])
+        box.orientation = .vertical
+        box.alignment = .leading
+        box.spacing = 7
+        r1.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
+        r2.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
+        return box
     }
 
-    private func makeBootSwitchSection() -> PanelSection {
-        let title = Theme.label("多系统切换", size: 13, weight: .semibold)
+    // MARK: - Subpage 1: Auto Refresh Details
+
+    private func makeRefreshDetailsPage() -> NSStackView {
+        dailySeg.segmentStyle = .rounded
+        dailySeg.controlSize = .regular
+        dailySeg.target = self
+        dailySeg.action = #selector(refreshAutoOptionChanged(_:))
+        dailySeg.setAccessibilityLabel("日常默认刷新率")
+        let dailyRow = Theme.row([Theme.icon("display", size: 13), Theme.label("日常默认刷新率"), Theme.spacer(), dailySeg], spacing: 6)
+        let dailyNote = Theme.label("日常滑动浏览时的目标刷新率；玩游戏或串流时仍会自动拉高。", size: 11.5, color: .secondaryLabelColor)
+        dailyNote.maximumNumberOfLines = 2
+        let dailyBox = NSStackView(views: [dailyRow, dailyNote])
+        dailyBox.orientation = .vertical; dailyBox.alignment = .leading; dailyBox.spacing = 3
+        dailyRow.widthAnchor.constraint(equalTo: dailyBox.widthAnchor).isActive = true
+        dailyNote.widthAnchor.constraint(equalTo: dailyBox.widthAnchor).isActive = true
+
+        let idleBlock = makeSwitchBlock(
+            "静置时降至 60 Hz", symbol: "hourglass",
+            toggle: idleDrop,
+            note: Theme.label("阅读或画面静止几秒后自动降至 60 Hz 省电，触碰屏幕立即恢复高刷。", size: 11.5, color: .secondaryLabelColor),
+            action: #selector(refreshAutoOptionChanged(_:))
+        )
+        let thermalBlock = makeSwitchBlock(
+            "高负载温控降刷", symbol: "thermometer.medium",
+            toggle: thermalCap,
+            note: Theme.label("机身明显发烫时平滑下调刷新率上限，降低发热与功耗。", size: 11.5, color: .secondaryLabelColor),
+            action: #selector(refreshAutoOptionChanged(_:))
+        )
+        let battBlock = makeSwitchBlock(
+            "离电智能省电", symbol: "battery.50percent",
+            toggle: batterySmart,
+            note: Theme.label("不插电时更快进入静置降刷，电量偏低时自动限制高刷上限。", size: 11.5, color: .secondaryLabelColor),
+            action: #selector(refreshAutoOptionChanged(_:))
+        )
+
+        let card = PanelSection(rows: [dailyBox, idleBlock, thermalBlock, battBlock], spacing: 11)
+        return makePageStack([makeSubpageHeader("自动刷新率策略"), card], spacing: 8)
+    }
+
+    // MARK: - Subpage 2: Advanced & Labs
+
+    private func makeUsbMuxBlock() -> NSStackView {
+        let row = controlRow("USB 外设口", symbol: "cable.connector.horizontal", control: usbMuxSeg,
+                             action: #selector(usbMuxChanged(_:)))
+        usbMuxNote.maximumNumberOfLines = 2
+        let box = NSStackView(views: [row, usbMuxNote])
+        box.orientation = .vertical; box.alignment = .leading; box.spacing = 3
+        row.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
+        usbMuxNote.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
+        return box
+    }
+
+    private func makeAdvancedPage() -> NSStackView {
+        // Group 1: Network & Wi-Fi
+        let wifiRow = controlRow("Wi-Fi 低延迟", symbol: "wifi", control: wifiLowLatencySeg,
+                                 action: #selector(wifiLowLatencyChanged(_:)))
+        wifiLowLatencySeg.setToolTip("插电、性能模式、游戏或网络活跃时自动防卡顿，安静后自动省电", forSegment: 0)
+        wifiLowLatencySeg.setToolTip("始终关闭 Wi-Fi 休眠，适合重度远程桌面或低延迟串流", forSegment: 1)
+        wifiLowLatencySeg.setToolTip("优先延长电池续航，允许 Wi-Fi 随时休眠", forSegment: 2)
+        wifiLowLatencyNote.maximumNumberOfLines = 2
+        let wifiBox = NSStackView(views: [wifiRow, wifiLowLatencyNote])
+        wifiBox.orientation = .vertical; wifiBox.alignment = .leading; wifiBox.spacing = 3
+        wifiRow.widthAnchor.constraint(equalTo: wifiBox.widthAnchor).isActive = true
+        wifiLowLatencyNote.widthAnchor.constraint(equalTo: wifiBox.widthAnchor).isActive = true
+
+        let tsoBlock = makeSwitchBlock(
+            "Wi-Fi 发送加速 (TSO)", symbol: "arrow.up.circle", badge: "实验性",
+            toggle: wifiTsoSwitch, note: wifiTsoNote, action: #selector(experimentalToggleChanged(_:))
+        )
+        wifiTsoSwitch.tag = 3
+        let lroBlock = makeSwitchBlock(
+            "Wi-Fi 接收加速 (LRO)", symbol: "arrow.down.circle", badge: "实验性",
+            toggle: wifiLroSwitch, note: wifiLroNote, action: #selector(experimentalToggleChanged(_:))
+        )
+        wifiLroSwitch.tag = 4
+        let netCard = PanelSection(rows: [makeGroupHeading("网络与 Wi-Fi"), wifiBox, tsoBlock, lroBlock], spacing: 10)
+
+        // Group 2: Display & External Screen
+        let vigBlock = makeSwitchBlock(
+            "外接屏硬件缩放", symbol: "rectangle.expand.vertical",
+            toggle: dpuExtVigSwitch, note: dpuExtVigNote, action: #selector(experimentalToggleChanged(_:))
+        )
+        dpuExtVigSwitch.tag = 1
+        let yuvBlock = makeSwitchBlock(
+            "视频色彩硬件直出 (NV12)", symbol: "film", badge: "实验性",
+            toggle: dpuYuvSwitch, note: dpuYuvNote, action: #selector(experimentalToggleChanged(_:))
+        )
+        yuvBlock.toolTip = "即时生效。正在播放视频时无法直接关闭，请先暂停视频播放。"
+        dpuYuvSwitch.tag = 2
+        let dispCard = PanelSection(rows: [makeGroupHeading("显示与外接屏"), vigBlock, yuvBlock, hdmi120Block], spacing: 10)
+
+        // Group 3: Peripherals & Input
+        let kbAutoBlock = makeSwitchBlock(
+            "点击输入框自动弹出键盘", symbol: "keyboard",
+            toggle: kbAutoShowSwitch,
+            note: Theme.label("需在“辅助功能”中允许 EldenKeyboard，外接物理键盘时自动避让。", size: 11.5, color: .secondaryLabelColor),
+            action: #selector(kbAutoShowChanged(_:))
+        )
+        let kbAuthBtn = NSButton(title: "前往授权辅助功能 ›", target: self, action: #selector(openKeyboardAccessibilityGuide))
+        kbAuthBtn.isBordered = false
+        kbAuthBtn.font = .systemFont(ofSize: 12, weight: .medium)
+        kbAuthBtn.contentTintColor = .controlAccentColor
+        let ioCard = PanelSection(rows: [makeGroupHeading("接口与输入"), usbMuxBlock, kbAutoBlock, kbAuthBtn], spacing: 9)
+
+        // Group 4: Compute (NPU)
+        let npuTop = Theme.row([Theme.icon("cpu", size: 13), Theme.label("NPU 硬件加速", size: 13, weight: .medium),
+                                Theme.label("实验性", size: 10.5, color: .secondaryLabelColor),
+                                Theme.spacer(), npu.toggle], spacing: 6)
+        let npuBox = NSStackView(views: [npuTop, npu.note])
+        npuBox.orientation = .vertical; npuBox.alignment = .leading; npuBox.spacing = 3
+        npuTop.widthAnchor.constraint(equalTo: npuBox.widthAnchor).isActive = true
+        npu.note.widthAnchor.constraint(equalTo: npuBox.widthAnchor).isActive = true
+        let computeCard = PanelSection(rows: [makeGroupHeading("算力加速"), npuBox], spacing: 8)
+
+        return makePageStack([makeSubpageHeader("高级与实验室"), netCard, dispCard, ioCard, computeCard], spacing: 8)
+    }
+
+    // MARK: - Subpage 3: Display & Sleep (embedded)
+
+    private func makeDisplaySleepPage() -> NSStackView {
+        desktopModeSeg.controlSize = .regular
+        desktopModeSeg.segmentStyle = .rounded
+        desktopModeSeg.segmentDistribution = .fillEqually
+        desktopModeSeg.target = self
+        desktopModeSeg.action = #selector(embeddedDesktopModeChanged(_:))
+        desktopModeNote.maximumNumberOfLines = 2
+        let extCard = PanelSection(rows: [
+            Theme.row([Theme.icon("display.2", size: 13), Theme.label("外接显示器模式", size: 13, weight: .semibold),
+                       Theme.spacer(), desktopModeNote], spacing: 6),
+            desktopModeSeg
+        ], spacing: 8)
+
+        func colLabel(_ text: String) -> NSTextField {
+            let f = Theme.label(text, size: 11.5, color: .secondaryLabelColor)
+            f.alignment = .center
+            f.widthAnchor.constraint(equalToConstant: 108).isActive = true
+            return f
+        }
+        let times = [(30, "30 秒"), (60, "1 分钟"), (120, "2 分钟"), (300, "5 分钟"),
+                     (600, "10 分钟"), (900, "15 分钟"), (1800, "30 分钟")]
+        let fields = [
+            ("短按电源键", [(0, "锁屏并休眠"), (1, "锁屏并息屏"), (2, "仅锁屏")]),
+            ("自动息屏", [(0, "跟随系统")] + times),
+            ("息屏后休眠", [(-1, "跟随系统"), (0, "永不")] + times)
+        ]
+        var policyRows: [NSView] = [
+            Theme.row([Theme.icon("power", size: 13), Theme.label("电源与休眠策略", size: 13, weight: .semibold),
+                       Theme.spacer(), sleepStatusLabel], spacing: 6),
+            Theme.row([Theme.spacer(), colLabel("使用电池"), colLabel("接入电源")], spacing: 6)
+        ]
+        let sources = [\SleepSettings.battery, \SleepSettings.plugged]
+        for (index, field) in fields.enumerated() {
+            var controls: [NSView] = [Theme.label(field.0, size: 12.5), Theme.spacer()]
+            for path in sources {
+                let btn = NSPopUpButton()
+                btn.controlSize = .regular
+                btn.font = .systemFont(ofSize: 12)
+                btn.widthAnchor.constraint(equalToConstant: 108).isActive = true
+                for (value, title) in field.1 {
+                    btn.addItem(withTitle: title)
+                    btn.lastItem?.tag = value
+                }
+                btn.target = self
+                btn.action = #selector(embeddedSleepPopupChanged(_:))
+                sleepPopups.append((btn, path, index))
+                controls.append(btn)
+            }
+            policyRows.append(Theme.row(controls, spacing: 6))
+        }
+        let policyCard = PanelSection(rows: policyRows, spacing: 8)
+
+        func sleepToggle(_ name: String, _ symbol: String, _ key: WritableKeyPath<SleepSettings, Bool>, _ desc: String) -> NSView {
+            let sw = NSSwitch()
+            sw.target = self
+            sw.action = #selector(embeddedSleepSwitchChanged(_:))
+            sleepSwitches.append((sw, key))
+            return makeSwitchBlock(
+                name, symbol: symbol, toggle: sw,
+                note: Theme.label(desc, size: 11.5, color: .secondaryLabelColor),
+                action: #selector(embeddedSleepSwitchChanged(_:))
+            )
+        }
+        let keepCard = PanelSection(rows: [
+            makeGroupHeading("息屏保活与唤醒"),
+            sleepToggle("息屏保活（保持运行）", "bolt.horizontal", \.keepRunning, "锁屏或熄屏后继续运行后台任务，定时休眠优先。"),
+            sleepToggle("传输文件时自动保活", "arrow.up.arrow.down", \.protectTransfers, "检测到活跃网络/磁盘传输时阻止休眠，结束后 30 秒恢复。"),
+            sleepToggle("播放音频时允许息屏", "speaker.wave.2", \.protectAudio, "放歌或播客时可先熄灭屏幕，但保持播放不中断。"),
+            sleepToggle("低电量自动省电", "battery.25percent", \.saveAtLowCharge, "电量低于 10% 时暂停保活并缩短息屏休眠时间。"),
+            sleepToggle("外接键鼠唤亮屏幕", "keyboard", \.wakeWithKeyboard, "连接 USB 或蓝牙键鼠时，按键或动鼠标可点亮屏幕。")
+        ], spacing: 9)
+
+        return makePageStack([makeSubpageHeader("显示与休眠"), extCard, policyCard, keepCard], spacing: 8)
+    }
+
+    private func refreshEmbeddedSleepPage() {
+        let prefs = SleepPreferences.shared
+        let current = prefs.report
+        sleepStatusLabel.stringValue = prefs.status
+        desktopModeSeg.selectedSegment = DesktopController.shared.mode.rawValue
+        desktopModeSeg.isEnabled = DesktopController.shared.supported
+        desktopModeNote.stringValue = DesktopController.shared.status
+        for (btn, path, row) in sleepPopups {
+            let profile = prefs.settings[keyPath: path]
+            let tags = [Int(profile.key.rawValue), profile.idleSeconds, profile.sleepSeconds]
+            btn.selectItem(withTag: tags[row])
+            btn.isEnabled = (row == 0) ? (current?.keyMode != nil) : (current != nil)
+        }
+        for (sw, path) in sleepSwitches {
+            sw.state = prefs.settings[keyPath: path] ? .on : .off
+            if path == \SleepSettings.keepRunning && current?.saving == true {
+                sw.state = .off
+                sw.isEnabled = false
+            } else {
+                sw.isEnabled = current != nil
+            }
+        }
+    }
+
+    @objc private func embeddedDesktopModeChanged(_ sender: NSSegmentedControl) {
+        guard let mode = DesktopController.Mode(rawValue: sender.selectedSegment) else { return }
+        DesktopController.shared.choose(mode)
+        refreshEmbeddedSleepPage()
+    }
+
+    @objc private func embeddedSleepPopupChanged(_ sender: NSPopUpButton) {
+        guard let entry = sleepPopups.first(where: { $0.button === sender }),
+              let tag = sender.selectedItem?.tag else { return }
+        SleepPreferences.shared.change { settings in
+            switch entry.row {
+            case 0: settings[keyPath: entry.path].key = ShortPress(rawValue: Int32(tag))!
+            case 1: settings[keyPath: entry.path].idleSeconds = tag
+            default: settings[keyPath: entry.path].sleepSeconds = tag
+            }
+        }
+        refreshEmbeddedSleepPage()
+        updateSleepShortcuts()
+    }
+
+    @objc private func embeddedSleepSwitchChanged(_ sender: NSSwitch) {
+        guard let entry = sleepSwitches.first(where: { $0.button === sender }) else { return }
+        SleepPreferences.shared.change { $0[keyPath: entry.path] = (sender.state == .on) }
+        refreshEmbeddedSleepPage()
+        updateSleepShortcuts()
+    }
+
+    // MARK: - Subpage 4: Boot Switch
+
+    private func makeBootSwitchPage() -> NSStackView {
         bootSwitchCancelBtn.target = self
         bootSwitchCancelBtn.action = #selector(cancelPendingBootSwitch)
         bootSwitchCancelBtn.bezelStyle = .rounded
         bootSwitchCancelBtn.controlSize = .small
-        bootSwitchCancelBtn.font = .systemFont(ofSize: 11, weight: .medium)
+        bootSwitchCancelBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
         bootSwitchCancelBtn.isHidden = true
-        let header = Theme.row([Theme.icon("arrow.triangle.2.circlepath", size: 14), title, Theme.spacer(), bootSwitchCancelBtn], spacing: 7)
 
         bootSwitchAndroidTile.target = self
         bootSwitchAndroidTile.action = #selector(switchBootTarget(_:))
@@ -1322,20 +1913,181 @@ final class StatusPopoverController: NSViewController {
         bootSwitchMenuTile.target = self
         bootSwitchMenuTile.action = #selector(switchBootTarget(_:))
         bootSwitchMenuTile.tag = 3
-        bootSwitchMenuTile.toolTip = "设置下次重启停留 UniXNU 图形启动菜单（可选择其他系统或诊断）"
+        bootSwitchMenuTile.toolTip = "设置下次重启停留 UniXNU 启动菜单"
 
-        let row = Theme.row([bootSwitchAndroidTile, bootSwitchLinuxTile, bootSwitchMenuTile], spacing: 7)
-        row.distribution = .fillEqually
-        bootSwitchNote.lineBreakMode = .byTruncatingTail
-        let section = PanelSection(rows: [header, row, bootSwitchNote])
-        section.isHidden = true
-        return section
+        let tileRow = Theme.row([bootSwitchAndroidTile, bootSwitchLinuxTile, bootSwitchMenuTile], spacing: 8)
+        tileRow.distribution = .fillEqually
+        bootSwitchNote.maximumNumberOfLines = 3
+        bootSwitchNote.lineBreakMode = .byWordWrapping
+        let tip = Theme.label("选择后仅对下一次重启生效，不会更改默认启动系统。", size: 11.5, color: .secondaryLabelColor)
+        tip.maximumNumberOfLines = 2
+        let card = PanelSection(rows: [tileRow, bootSwitchNote, tip], spacing: 10)
+        return makePageStack([makeSubpageHeader("切换系统", trailing: bootSwitchCancelBtn), card], spacing: 8)
     }
+
+    // MARK: - Subpage 5: Appearance & System Updates
+
+    private func makeAppearancePage() -> NSStackView {
+        let resetBtn = NSButton(title: "恢复默认", target: self, action: #selector(restoreBarDefaults))
+        resetBtn.bezelStyle = .rounded
+        resetBtn.controlSize = .small
+        resetBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
+
+        barPreviewLabel.alignment = .center
+        barPreviewLabel.lineBreakMode = .byTruncatingMiddle
+        barPreviewLabel.heightAnchor.constraint(equalToConstant: 22).isActive = true
+
+        var fieldRows: [NSView] = [
+            Theme.row([makeGroupHeading("顶部菜单栏显示项"), Theme.spacer(), resetBtn], spacing: 6),
+            barPreviewLabel
+        ]
+        for i in BarField.allCases.indices {
+            let name = Theme.label("", size: 12.5)
+            let value = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+            let toggle = NSSwitch()
+            toggle.tag = i
+            toggle.target = self
+            toggle.action = #selector(toggleBarFieldInline(_:))
+            barFieldLabels.append(name); barFieldValues.append(value); barFieldToggles.append(toggle)
+
+            func arrow(_ up: Bool) -> NSButton {
+                let b = NSButton(title: "", target: self, action: up ? #selector(moveBarFieldUp(_:)) : #selector(moveBarFieldDown(_:)))
+                b.image = Theme.symbol(up ? "chevron.up" : "chevron.down", size: 11)
+                b.isBordered = false
+                b.tag = i
+                b.isEnabled = up ? i > 0 : (i + 1 < BarField.allCases.count)
+                b.widthAnchor.constraint(equalToConstant: 26).isActive = true
+                b.heightAnchor.constraint(equalToConstant: 26).isActive = true
+                b.setAccessibilityLabel(up ? "左移" : "右移")
+                return b
+            }
+            fieldRows.append(Theme.row([name, Theme.spacer(), value, arrow(true), arrow(false), toggle], spacing: 6))
+        }
+        let barCard = PanelSection(rows: fieldRows, spacing: 5)
+
+        let quickWakeBlock = makeSwitchBlock(
+            "锁屏后快速回亮", symbol: "moon.zzz.fill",
+            toggle: quickWakeSwitch,
+            note: Theme.label("锁定后短暂延迟深度睡眠，方便立刻按电源键亮屏。", size: 11.5, color: .secondaryLabelColor),
+            action: #selector(quickWakeChanged(_:))
+        )
+        let wakeCard = PanelSection(rows: [quickWakeBlock], spacing: 6)
+
+        updateSourcePopup.controlSize = .regular
+        updateSourcePopup.target = self
+        updateSourcePopup.action = #selector(updateSourcePopupChanged(_:))
+        for src in UpdateSource.allCases {
+            updateSourcePopup.addItem(withTitle: src.title)
+            updateSourcePopup.lastItem?.representedObject = src.rawValue
+        }
+        let sourceRow = Theme.row([Theme.icon("arrow.down.circle", size: 13), Theme.label("更新下载源", size: 13),
+                                   Theme.spacer(), updateSourcePopup], spacing: 6)
+
+        checkUpdateBtn.target = self; checkUpdateBtn.action = #selector(openSelfUpdate)
+        checkUpdateBtn.bezelStyle = .rounded; checkUpdateBtn.controlSize = .regular
+        let sysSettingsBtn = NSButton(title: "系统设置…", target: self, action: #selector(openSettings))
+        sysSettingsBtn.bezelStyle = .rounded; sysSettingsBtn.controlSize = .regular
+        let quitBtn = NSButton(title: "退出状态栏", target: self, action: #selector(quitApp))
+        quitBtn.bezelStyle = .rounded; quitBtn.controlSize = .regular
+        let actionRow = Theme.row([checkUpdateBtn, sysSettingsBtn, Theme.spacer(), quitBtn], spacing: 6)
+
+        let sysCard = PanelSection(rows: [makeGroupHeading("更新与维护"), sourceRow, actionRow], spacing: 10)
+
+        axGrantBtn.target = self; axGrantBtn.action = #selector(openStatusAccessibilityGuide)
+        axGrantBtn.bezelStyle = .rounded; axGrantBtn.controlSize = .small
+        daemonGrantBtn.target = self; daemonGrantBtn.action = #selector(openDaemonLoginItemsGuide)
+        daemonGrantBtn.bezelStyle = .rounded; daemonGrantBtn.controlSize = .small
+        let axRow = Theme.row([Theme.icon("hand.raised", size: 13), Theme.label("辅助功能权限", size: 12.5),
+                               Theme.spacer(), axStatusLabel, axGrantBtn], spacing: 6)
+        let daemonRow = Theme.row([Theme.icon("bolt.shield", size: 13), Theme.label("后台电源服务", size: 12.5),
+                                   Theme.spacer(), daemonStatusLabel, daemonGrantBtn], spacing: 6)
+        let permCard = PanelSection(rows: [makeGroupHeading("权限与后台服务"), axRow, daemonRow], spacing: 8)
+
+        return makePageStack([makeSubpageHeader("外观与系统更新"), barCard, wakeCard, permCard, sysCard], spacing: 8)
+    }
+
+    private func refreshAppearancePage(with s: EldenSnapshot) {
+        if let prefs = preferencesProvider?() {
+            barPreviewLabel.attributedStringValue = prefs.layout.title(s)
+            for (i, kind) in prefs.layout.order.enumerated() where i < barFieldLabels.count {
+                barFieldLabels[i].stringValue = kind.label
+                barFieldValues[i].stringValue = kind.value(s)
+                barFieldToggles[i].state = prefs.layout.enabled.contains(kind) ? .on : .off
+                barFieldToggles[i].isEnabled = prefs.layout.enabled.count > 1 || !prefs.layout.enabled.contains(kind)
+            }
+        }
+        quickWakeSwitch.state = StatusPreferences.quickWake ? .on : .off
+        let axOk = AXIsProcessTrusted()
+        axStatusLabel.stringValue = axOk ? "已授权" : "未授权"
+        axStatusLabel.textColor = axOk ? .systemGreen : .systemOrange
+        axGrantBtn.title = axOk ? "查看" : "去授权"
+        let daemonOk = (SleepPreferences.shared.report != nil)
+        daemonStatusLabel.stringValue = daemonOk ? "运行中" : "未运行"
+        daemonStatusLabel.textColor = daemonOk ? .systemGreen : .systemOrange
+        daemonGrantBtn.isHidden = daemonOk
+        if let idx = UpdateSource.allCases.firstIndex(of: UpdateSource.selected) {
+            updateSourcePopup.selectItem(at: idx)
+        }
+        checkUpdateBtn.title = SystemUpdate.checking ? "正在检查更新…" : "检查系统更新…"
+        checkUpdateBtn.isEnabled = !SystemUpdate.checking
+    }
+
+    @objc private func openKeyboardAccessibilityGuide() {
+        dismiss?()
+        DispatchQueue.main.async {
+            PermissionGuide.showAccessibilityGuide(feature: "点击输入框自动弹出键盘", appName: "EldenKeyboard")
+        }
+    }
+
+    @objc private func openStatusAccessibilityGuide() {
+        dismiss?()
+        DispatchQueue.main.async {
+            PermissionGuide.openAccessibility(promptSystemDialog: !AXIsProcessTrusted())
+        }
+    }
+
+    @objc private func openDaemonLoginItemsGuide() {
+        dismiss?()
+        DispatchQueue.main.async {
+            PermissionGuide.showSleepServiceGuide()
+        }
+    }
+
+    @objc private func restoreBarDefaults() {
+        preferencesProvider?()?.resetLayout()
+        refreshAppearancePage(with: lastSnapshot)
+    }
+    @objc private func toggleBarFieldInline(_ sender: NSSwitch) {
+        preferencesProvider?()?.setFieldEnabled(at: sender.tag, enabled: sender.state == .on)
+        refreshAppearancePage(with: lastSnapshot)
+    }
+    @objc private func moveBarFieldUp(_ sender: NSButton) {
+        preferencesProvider?()?.moveField(at: sender.tag, delta: -1)
+        refreshAppearancePage(with: lastSnapshot)
+    }
+    @objc private func moveBarFieldDown(_ sender: NSButton) {
+        preferencesProvider?()?.moveField(at: sender.tag, delta: 1)
+        refreshAppearancePage(with: lastSnapshot)
+    }
+    @objc private func quickWakeChanged(_ sender: NSSwitch) {
+        UserDefaults.standard.set(sender.state == .on, forKey: "QuickWake")
+    }
+    @objc private func updateSourcePopupChanged(_ sender: NSPopUpButton) {
+        guard let raw = sender.selectedItem?.representedObject as? String,
+              let src = UpdateSource(rawValue: raw) else { return }
+        UpdateSource.selected = src
+    }
+    @objc private func openSelfUpdate() {
+        dismiss?()
+        SystemUpdate.check()
+    }
+
+    // MARK: - Boot Switch & Sleep Actions
 
     private func updateBootSwitchSection() {
         let state = BootSwitchBackend.readState()
         bootSwitchState = state
-        bootSwitchSection.isHidden = !state.available
+        bootSwitchNavRow.isHidden = !state.available
         guard state.available else { return }
         bootSwitchAndroidTile.isHidden = !state.haveAndroid
         bootSwitchLinuxTile.isHidden = !state.haveLinux
@@ -1346,6 +2098,16 @@ final class StatusPopoverController: NSViewController {
         bootSwitchCancelBtn.isHidden = (state.pendingNext == nil)
         bootSwitchNote.stringValue = state.summaryNote
         bootSwitchNote.textColor = (state.pendingNext != nil) ? .systemOrange : .secondaryLabelColor
+        if let pending = state.pendingNext {
+            bootSwitchNavRow.detailText = "下次：\(pending.descriptionText)"
+            bootSwitchNavRow.detailColor = .systemOrange
+        } else {
+            var targets: [String] = []
+            if state.haveAndroid { targets.append("Android") }
+            if state.haveLinux { targets.append("Linux") }
+            bootSwitchNavRow.detailText = targets.isEmpty ? "启动菜单" : targets.joined(separator: " / ")
+            bootSwitchNavRow.detailColor = .secondaryLabelColor
+        }
     }
 
     @objc private func switchBootTarget(_ sender: NSButton) {
@@ -1399,33 +2161,52 @@ final class StatusPopoverController: NSViewController {
     }
 
     @objc private func toggleRunning() {
+        guard SleepPreferences.shared.report != nil else {
+            dismiss?()
+            DispatchQueue.main.async { PermissionGuide.showSleepServiceGuide() }
+            return
+        }
+        if SleepPreferences.shared.report?.saving == true {
+            NSSound.beep()
+            return
+        }
         SleepPreferences.shared.change { $0.keepRunning.toggle() }
         updateSleepShortcuts()
     }
 
     @objc private func blankNow() {
+        guard SleepPreferences.shared.report != nil else {
+            dismiss?()
+            DispatchQueue.main.async { PermissionGuide.showSleepServiceGuide() }
+            return
+        }
         stopAlwaysOn()
         dismiss?()
         SleepPreferences.shared.change { $0.displayRequest = Date().timeIntervalSince1970 }
     }
 
-    @objc private func showSleepSettings() {
-        dismiss?()
-        DispatchQueue.main.async { SleepPreferences.shared.show() }
-    }
+    @objc private func showSleepSettings() { showPage(.displaySleep) }
 
-    @objc private func sleepTimer(_ sender: NSButton) {
+    @objc private func openSleepActionMenu(_ sender: NSButton) {
+        guard SleepPreferences.shared.report != nil else {
+            dismiss?()
+            DispatchQueue.main.async { PermissionGuide.showSleepServiceGuide() }
+            return
+        }
         let menu = NSMenu()
+        let blankItem = menu.addItem(withTitle: "立即熄灭屏幕", action: #selector(blankNow), keyEquivalent: "")
+        blankItem.target = self
+        menu.addItem(.separator())
         let docked = SleepPreferences.shared.report?.docked == true
         if docked {
-            menu.addItem(withTitle: "使用扩展坞时仅支持息屏", action: nil, keyEquivalent: "")
-        }
-        for (minutes, title) in [(0, "立即休眠"), (15, "15 分钟后"), (30, "30 分钟后"),
-                                 (60, "1 小时后"), (120, "2 小时后")] {
-            if docked { break }
-            let item = menu.addItem(withTitle: title, action: #selector(setTimer(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = minutes
+            menu.addItem(withTitle: "使用扩展坞时仅支持熄屏", action: nil, keyEquivalent: "")
+        } else {
+            for (minutes, title) in [(0, "立即休眠"), (15, "15 分钟后休眠"), (30, "30 分钟后休眠"),
+                                     (60, "1 小时后休眠"), (120, "2 小时后休眠")] {
+                let item = menu.addItem(withTitle: title, action: #selector(setTimer(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = minutes
+            }
         }
         if let time = SleepPreferences.shared.timerLabel {
             menu.addItem(.separator())
@@ -1450,17 +2231,26 @@ final class StatusPopoverController: NSViewController {
         let prefs = SleepPreferences.shared
         let report = prefs.report
         keepTile.isToggled = prefs.settings.keepRunning && report != nil && report?.saving != true
-        keepTile.toolTip = report?.saving == true ? "低电量，保持运行已暂停" : "锁屏、息屏后继续运行后台任务"
-        timerTile.isToggled = prefs.timerLabel != nil
-        timerTile.toolTip = prefs.timerLabel.map { "\($0) 休眠" } ?? "选择休眠时间"
-        for button in [keepTile, timerTile, displayTile] { button.isEnabled = report != nil }
-        keepTile.isEnabled = report != nil && report?.saving != true
+        if report == nil {
+            keepTile.toolTip = "后台电源服务未运行，点击查看开启引导"
+            sleepMenuTile.toolTip = "后台电源服务未运行，点击查看开启引导"
+        } else {
+            keepTile.toolTip = report?.saving == true ? "低电量，息屏保活已暂停" : "锁屏、熄屏后继续运行后台任务不断网"
+            sleepMenuTile.toolTip = prefs.timerLabel.map { "已预约 \($0) 休眠，点击调整或熄屏" } ?? "立即熄屏或设置定时休眠"
+        }
+        sleepMenuTile.isToggled = prefs.timerLabel != nil
+        // Keep clickable when report == nil so tapping triggers the guided recovery dialog instead of dead-greying out.
+        keepTile.isEnabled = (report?.saving != true)
+        sleepMenuTile.isEnabled = true
         caffeinateTile.isEnabled = report?.saving != true
-        sleepTile.toolTip = prefs.status
+        displaySleepNavRow.detailText = prefs.timerLabel.map { "\($0) 休眠" } ?? prefs.status
+        displaySleepNavRow.detailColor = (report == nil) ? .systemOrange
+            : (prefs.timerLabel != nil ? .controlAccentColor : .secondaryLabelColor)
     }
 
     func prepareToShow(from button: NSStatusBarButton) {
         anchorButton = button
+        showPage(.home, animated: false)
         update(with: EldenSnapshot.collect())
         stack.scroll(.zero)
     }
@@ -1497,6 +2287,7 @@ final class StatusPopoverController: NSViewController {
             "thermal_cap": true,
             "battery_smart": true,
             "wifi_low_latency": false,
+            "wifi_low_latency_mode": "auto",
             "game_apps": [
                 "steam", "moonlight", "dolphin", "ppsspp", "retroarch", "pcsx2",
                 "crossover", "whisky", "minecraft", "genshin", "starrail", "wuthering",
@@ -1537,20 +2328,18 @@ final class StatusPopoverController: NSViewController {
         profileSeg.selectedSegment = profileCodes.firstIndex(of:dict["power_profile"] as? String ?? "balanced") ?? 1
         let mode = (dict["mode"] as? String) ?? "auto"
         refreshSelector.selectedSegment = RefreshSelector.modes.firstIndex(of: mode) ?? 0
+        refreshDetailBtn.isHidden = (refreshSelector.selectedSegment != 0)
         let daily = (dict["daily_hz"] as? Int) ?? 120
         dailySeg.selectedSegment = (daily == 90) ? 0 : 1
-        let dropWhenIdle = (dict["idle_drop"] as? Bool) ?? true
-        idleDrop.state = dropWhenIdle ? .on : .off
-        let thermOn = (dict["thermal_cap"] as? Bool) ?? true
-        thermalCap.state = thermOn ? .on : .off
-        let battOn = (dict["battery_smart"] as? Bool) ?? true
-        batterySmart.state = battOn ? .on : .off
-        let wifiLowLat = (dict["wifi_low_latency"] as? Bool) ?? false
-        savedWifiLowLatency = wifiLowLat
-        wifiLowLatencySwitch.state = wifiLowLat ? .on : .off
-        let hideAuto = refreshSelector.selectedSegment != 0
-        autoSubRow.isHidden = hideAuto
-        autoSmartRow.isHidden = hideAuto
+        idleDrop.state = ((dict["idle_drop"] as? Bool) ?? true) ? .on : .off
+        thermalCap.state = ((dict["thermal_cap"] as? Bool) ?? true) ? .on : .off
+        batterySmart.state = ((dict["battery_smart"] as? Bool) ?? true) ? .on : .off
+
+        let rawWifiMode = (dict["wifi_low_latency_mode"] as? String)
+            ?? (((dict["wifi_low_latency"] as? Bool) == true) ? "on" : "auto")
+        let wifiMode = wifiModeCodes.contains(rawWifiMode) ? rawWifiMode : "auto"
+        savedWifiLowLatencyMode = wifiMode
+        wifiLowLatencySeg.selectedSegment = wifiModeCodes.firstIndex(of: wifiMode) ?? 0
     }
 
     @objc private func changeRefreshMode(_ sender: RefreshSelector) {
@@ -1566,9 +2355,7 @@ final class StatusPopoverController: NSViewController {
         }
         let daily = (dict["daily_hz"] as? Int) ?? 120
         DisplayRefreshSync.syncIfNeeded(configMode: mode, dailyHz: daily, userInitiated: true, persist: true)
-        let hideAuto = (mode != "auto")
-        autoSubRow.isHidden = hideAuto
-        autoSmartRow.isHidden = hideAuto
+        refreshDetailBtn.isHidden = (mode != "auto")
         resizePanel()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             self?.update(with: EldenSnapshot.collect())
@@ -1594,16 +2381,18 @@ final class StatusPopoverController: NSViewController {
         }
     }
 
-    @objc private func wifiLowLatencyChanged(_ sender: NSSwitch) {
+    @objc private func wifiLowLatencyChanged(_ sender: NSSegmentedControl) {
+        guard wifiModeCodes.indices.contains(sender.selectedSegment) else { return }
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
-        let desired = (sender.state == .on)
+        let mode = wifiModeCodes[sender.selectedSegment]
         var dict = loadRefreshConfigDict()
-        dict["wifi_low_latency"] = desired
+        dict["wifi_low_latency_mode"] = mode
+        dict["wifi_low_latency"] = (mode == "on")
         guard saveRefreshConfigDict(dict) else {
             syncRefreshControlsFromDisk()
             return
         }
-        savedWifiLowLatency = desired
+        savedWifiLowLatencyMode = mode
         updateWifiLowLatencyStatus(with: EldenSnapshot.collect())
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             self?.update(with: EldenSnapshot.collect())
@@ -1613,12 +2402,161 @@ final class StatusPopoverController: NSViewController {
         }
     }
 
+    @objc private func experimentalToggleChanged(_ sender: NSSwitch) {
+        let key: String
+        switch sender.tag {
+        case 1: key = "dpu_ext_vig"
+        case 2: key = "dpu_yuv"
+        case 3: key = "wifi_tso"
+        case 4: key = "wifi_lro"
+        default: return
+        }
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        var dict = loadRefreshConfigDict()
+        dict[key] = (sender.state == .on)
+        guard saveRefreshConfigDict(dict) else {
+            update(with: EldenSnapshot.collect())
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.update(with: EldenSnapshot.collect())
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+            self?.update(with: EldenSnapshot.collect())
+        }
+    }
+
+    @objc private func hdmi120Changed(_ sender: NSSwitch) {
+        sender.isEnabled = false
+        if !IOKitReader.setProperty(ofClass: "Sm8750Dp", key: hdmi120Key, value: sender.state == .on) {
+            NSSound.beep()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.update(with: EldenSnapshot.collect())
+        }
+    }
+
+    @objc private func kbAutoShowChanged(_ sender: NSSwitch) {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        KeyboardAutoShowBridge.setEnabled(sender.state == .on)
+    }
+
+    private func updateWifiLowLatencyStatus(with s: EldenSnapshot) {
+        let modeText: String
+        switch savedWifiLowLatencyMode {
+        case "on": modeText = "始终低延迟"
+        case "off": modeText = "省电优先"
+        default: modeText = "自动"
+        }
+        if s.wifiLowLatencyOk == false {
+            wifiLowLatencyNote.stringValue = "内核同步失败，后台服务正在重试。"
+            wifiLowLatencyNote.textColor = .systemOrange
+            wifiLowLatencyNote.toolTip = "machdep.sm8750_wifi_ps 下发失败或驱动不支持"
+        } else if !s.wifiLowLatencyReason.isEmpty {
+            let stateHint = (s.wifiLowLatencyDispatched == true) ? "低延迟已生效" : "当前节电中"
+            wifiLowLatencyNote.stringValue = "当前：\(s.wifiLowLatencyReason)（\(stateHint)）"
+            wifiLowLatencyNote.textColor = .secondaryLabelColor
+            wifiLowLatencyNote.toolTip = (s.wifiLowLatencyDispatched == true)
+                ? "已向内核下发 machdep.sm8750_wifi_ps=0（已下发），减少远程桌面与联机抖动并保留隔空投送"
+                : "当前允许 WCN7851 节电休眠以延长续航"
+        } else {
+            wifiLowLatencyNote.stringValue = "模式：\(modeText)，等待后台服务同步。"
+            wifiLowLatencyNote.textColor = .secondaryLabelColor
+            wifiLowLatencyNote.toolTip = "自动模式在插电、性能模式或活跃流量时防卡顿，安静后自动恢复省电"
+        }
+    }
+
+    private func updateAdvancedControls(with s: EldenSnapshot) {
+        updateWifiLowLatencyStatus(with: s)
+        let dict = loadRefreshConfigDict()
+
+        func syncExp(_ id: String, sw: NSSwitch, note: NSTextField,
+                     onDesc: String, offDesc: String, unavailableDesc: String, busyDesc: String? = nil) {
+            if let st = s.experimental[id] {
+                sw.isEnabled = st.available
+                if !st.available {
+                    sw.state = .off
+                    note.stringValue = unavailableDesc
+                    note.textColor = .tertiaryLabelColor
+                } else {
+                    sw.state = st.enabled ? .on : .off
+                    if st.busy, let busyDesc {
+                        note.stringValue = busyDesc
+                        note.textColor = .systemOrange
+                    } else if !st.ok {
+                        note.stringValue = "内核切换未生效，请稍后重试。"
+                        note.textColor = .systemOrange
+                    } else {
+                        note.stringValue = st.enabled ? onDesc : offDesc
+                        note.textColor = .secondaryLabelColor
+                    }
+                }
+            } else {
+                let fallbackOn = (dict[id] as? Bool) ?? (id == "dpu_ext_vig")
+                sw.isEnabled = false
+                sw.state = fallbackOn ? .on : .off
+                note.stringValue = unavailableDesc
+                note.textColor = .tertiaryLabelColor
+            }
+        }
+
+        syncExp("wifi_tso", sw: wifiTsoSwitch, note: wifiTsoNote,
+                onDesc: "已开启（即时生效）：提升局域网大文件上传速率，如遇断流可关闭。",
+                offDesc: "默认关闭（即时生效）：开启后可加速大文件上传。",
+                unavailableDesc: "当前 Wi-Fi 驱动版本不支持此加速项。")
+        syncExp("wifi_lro", sw: wifiLroSwitch, note: wifiLroNote,
+                onDesc: "已开启（即时生效）：合并接收数据包提升下载速率，如遇异常可关闭。",
+                offDesc: "默认关闭（即时生效）：开启后可加速大文件下载。",
+                unavailableDesc: "当前 Wi-Fi 驱动版本不支持此加速项。")
+        syncExp("dpu_ext_vig", sw: dpuExtVigSwitch, note: dpuExtVigNote,
+                onDesc: "默认开启（重插外屏生效）：用空闲硬件通道加速外接高分屏缩放。",
+                offDesc: "已回退兼容模式（重插外屏生效）：如外屏显示正常建议保持开启。",
+                unavailableDesc: "当前显示驱动版本不支持此项。")
+        syncExp("dpu_yuv", sw: dpuYuvSwitch, note: dpuYuvNote,
+                onDesc: "已开启（即时生效）：支持高清视频色彩硬件直出，更省电。",
+                offDesc: "默认关闭（即时生效）：实验性视频直出，开启后播放高清视频更省电。",
+                unavailableDesc: "当前显示驱动版本不支持此项。",
+                busyDesc: "正在播放硬件视频，请先暂停视频播放后再关闭。")
+
+        let hdmiEnabled = IOKitReader.bool(IOKitReader.properties(ofClass: "Sm8750Dp"), hdmi120Key)
+        hdmi120Block.isHidden = (hdmiEnabled == nil)
+        if let hdmiEnabled {
+            hdmi120Switch.state = hdmiEnabled ? .on : .off
+            hdmi120Switch.isEnabled = true
+        }
+
+        usbMuxBlock.isHidden = !s.usbMuxAvailable
+        if s.usbMuxAvailable {
+            usbMuxSeg.selectedSegment = max(0, min(2, s.usbMuxPolicyCode))
+            if s.usbMuxPort == 2 {
+                usbMuxNote.stringValue = s.usbHostRole == "host"
+                    ? "当前由短边口连接 U 盘/扩展坞，长边口可专供充电。"
+                    : "当前由短边口连接电脑，长边口可独立 PD 快充。"
+            } else {
+                usbMuxNote.stringValue = "当前由长边口连接 U 盘/扩展坞（默认长边优先）。"
+            }
+        }
+
+        kbAutoShowSwitch.state = KeyboardAutoShowBridge.isEnabled() ? .on : .off
+
+        // Concise summary on Home navigation row
+        let wifiSummary: String
+        switch savedWifiLowLatencyMode {
+        case "on": wifiSummary = "Wi-Fi 始终低延迟"
+        case "off": wifiSummary = "Wi-Fi 省电"
+        default: wifiSummary = (s.wifiLowLatencyDispatched == true) ? "Wi-Fi 自动·低延迟" : "Wi-Fi 自动"
+        }
+        let expOnCount = ["dpu_yuv", "wifi_tso", "wifi_lro"].filter { s.experimental[$0]?.available == true && s.experimental[$0]?.enabled == true }.count
+        advancedNavRow.detailText = expOnCount > 0 ? "\(wifiSummary) · \(expOnCount) 项实验" : wifiSummary
+    }
+
     // MARK: - Snapshot UI Update
 
     func update(with s: EldenSnapshot) {
         loadViewIfNeeded()
+        lastSnapshot = s
 
-        npu.update()
+        if currentPage == .advanced { npu.update() }
         uptime.stringValue = s.uptimeStr
         percent.stringValue = "\(s.percent)%"
         powerState.stringValue = s.powerState
@@ -1631,7 +2569,7 @@ final class StatusPopoverController: NSViewController {
         } else {
             powerState.toolTip = nil
         }
-        power.stringValue = String(format: "%.1f W", s.activeDisplayPowerW)
+        power.stringValue = String(format: "%@%.1f W", s.isCharging ? "+" : "", s.activeDisplayPowerW)
         if s.lenovoIbusTotalMa > 0 && s.externalConnected {
             if s.lenovoCp1IbusMa > 0 || s.lenovoCp2IbusMa > 0 {
                 power.toolTip = String(
@@ -1681,7 +2619,8 @@ final class StatusPopoverController: NSViewController {
 
         profileNote.stringValue = s.powerProfile.isEmpty ? "等待功耗服务" :
             (s.powerProfile == profileCodes[profileSeg.selectedSegment] ? s.powerNote : "正在切换…")
-        updateWifiLowLatencyStatus(with: s)
+        updateAdvancedControls(with: s)
+
         let desktop = DesktopController.shared
         pointerSeg.isEnabled = !desktop.ownsPointer
         pointerSeg.selectedSegment = desktop.ownsPointer ? (desktop.mode == .pad ? 1 : -1) : (padApp == nil ? 0 : 1)
@@ -1699,17 +2638,6 @@ final class StatusPopoverController: NSViewController {
                 ? "检测到固件 \(s.fwChargeLimitPct)% 充电保护"
                 : "检测到固件充电保护"
         }
-        usbMuxRow.isHidden = !s.usbMuxAvailable
-        if s.usbMuxAvailable {
-            usbMuxSeg.selectedSegment = max(0, min(2, s.usbMuxPolicyCode))
-            if s.usbMuxPort == 2 {
-                usbMuxRow.toolTip = s.usbHostRole == "host"
-                    ? "当前活动口：短边 USB 2.0 Host (GPIO29=\(s.usbMuxGpio29))"
-                    : "当前活动口：短边 USB 2.0 连接电脑（长边可独立 PD 快充，GPIO29=\(s.usbMuxGpio29)）"
-            } else {
-                usbMuxRow.toolTip = "当前活动口：长边 USB-C (GPIO29=\(s.usbMuxGpio29))"
-            }
-        }
         torchRow.isHidden = !s.torchAvailable
         if s.torchAvailable {
             let tIdx: Int = (!s.torchLit || s.torchMa <= 0) ? 0 : (s.torchMa <= 140 ? 1 : (s.torchMa <= 320 ? 2 : 3))
@@ -1717,8 +2645,11 @@ final class StatusPopoverController: NSViewController {
         }
         rotLockTile.isToggled = isRotationLocked()
         caffeinateTile.isToggled = (caffeinateProc?.isRunning == true)
+        updatePermissionBanner()
         updateSleepShortcuts()
         updateBootSwitchSection()
+        if currentPage == .displaySleep { refreshEmbeddedSleepPage() }
+        if currentPage == .appearance { refreshAppearancePage(with: s) }
         resizePanel()
     }
 
@@ -2629,7 +3560,7 @@ final class EldenLockManager: NSObject {
 }
 
 // MARK: - Menu bar preferences
-private enum BarField: String, CaseIterable {
+fileprivate enum BarField: String, CaseIterable {
     case icon, charge, power, hz, cpu, battery, skin
     var label: String {
         switch self {
@@ -2658,9 +3589,9 @@ private enum BarField: String, CaseIterable {
     }
 }
 
-private struct MenuLayout {
+fileprivate struct MenuLayout {
     var order = BarField.allCases
-    var enabled: Set<BarField> = [.icon,.charge,.power,.hz]
+    var enabled: Set<BarField> = [.icon, .charge, .power]
     var visible: [BarField] { order.filter(enabled.contains) }
     static let key = "StatusBarLayout"
     static func load(_ defaults: UserDefaults = .standard) -> Self {
@@ -2691,8 +3622,7 @@ private struct MenuLayout {
             }
             if part == .icon {
                 let level = min(4,max(0,Int((Double(s.percent)/25).rounded()))) * 25
-                let name = s.usbHostRole == "host" ? "cable.connector.horizontal" :
-                    (s.isCharging ? "bolt.fill" : "battery.\(level)percent")
+                let name = s.isCharging ? "bolt.fill" : "battery.\(level)percent"
                 if let image = Theme.symbol(name,size:12) ?? Theme.symbol("bolt.fill") {
                     let attachment = NSTextAttachment()
                     attachment.image = image
@@ -2709,8 +3639,8 @@ private struct MenuLayout {
 }
 
 @MainActor
-private final class StatusPreferences: NSObject {
-    private(set) var layout = MenuLayout.load()
+fileprivate final class StatusPreferences: NSObject {
+    fileprivate(set) var layout = MenuLayout.load()
     var changed: (() -> Void)?
     private var window: NSWindow?
     private let preview = Theme.label("")
@@ -2798,6 +3728,18 @@ private final class StatusPreferences: NSObject {
         w.contentView = stack
         w.center()
         window = w
+    }
+    fileprivate func resetLayout() { layout = MenuLayout(); commit() }
+    fileprivate func setFieldEnabled(at index: Int, enabled: Bool) {
+        guard layout.order.indices.contains(index) else { return }
+        let item = layout.order[index]
+        if enabled { layout.enabled.insert(item) }
+        else if layout.enabled.count > 1 { layout.enabled.remove(item) }
+        commit()
+    }
+    fileprivate func moveField(at index: Int, delta: Int) {
+        layout.move(index, delta)
+        commit()
     }
     private func commit() { layout.save(); update(snapshot); changed?() }
     @objc private func restore() { layout = MenuLayout(); commit() }
@@ -3022,7 +3964,7 @@ private final class SleepPreferences: NSObject {
             loadError = nil
         } catch {
             loadError = error
-            NSAlert(error: error).runModal()
+            PermissionGuide.showSleepSaveError(error)
         }
         refresh()
     }
@@ -3620,6 +4562,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self?.barWidth = 0
                 self?.refresh()
             }
+            panelVC.preferencesProvider = { [weak self] in self?.preferences }
             panelVC.openPreferences = { [weak self] in
                 self?.closePanel()
                 DispatchQueue.main.async { self?.preferences.show() }
@@ -3882,7 +4825,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks.union(.keyDown)) { [weak self] event in
             guard let self, self.popover.isShown else { return event }
             if event.type == .keyDown {
-                if event.keyCode == 53 { self.closePanel(); return nil }
+                if event.keyCode == 53 {
+                    if !self.panelVC.handleEscapeKey() { self.closePanel() }
+                    return nil
+                }
                 return event
             }
             guard let window = event.window, window !== self.statusItem.button?.window,

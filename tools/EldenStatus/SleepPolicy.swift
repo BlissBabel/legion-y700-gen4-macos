@@ -57,7 +57,10 @@ struct SleepSettings: Codable, Equatable {
     }
 
     func save() throws {
-        try JSONEncoder().encode(self).write(to: Self.url, options: .atomic)
+        // Non-atomic direct write avoids EPERM rename failure on root-owned files
+        // inside sticky /Users/Shared (Pitfall #29).
+        try JSONEncoder().encode(self).write(to: Self.url)
+        chmod(Self.url.path, 0o666)
     }
 
     static func load() throws -> Self {
