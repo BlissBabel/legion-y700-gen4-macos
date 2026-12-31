@@ -403,10 +403,14 @@ install_tool() {
     center)
       echo "==> [center] 安装统一单 App EldenCenter.app（含软键盘/触控板/设置/人脸入口/内置插件）+ 系统守护..."
       local app_src daemon_src plist_src npu_src
-      app_src="$(find_artifact "EldenCenter/EldenCenter.app" "EldenCenter/build/EldenCenter.app")" || {
-        echo "ERROR: 找不到预编译的 EldenCenter.app，请运行 tools/EldenCenter/build_elden_center.sh" >&2
-        return 1
-      }
+      if [[ "$REPO_ROOT" == *EldenCenter.app/Contents/Resources/Toolkit ]]; then
+        app_src="$(cd "$REPO_ROOT/../../.." && pwd)"
+      else
+        app_src="$(find_artifact "EldenCenter/EldenCenter.app" "EldenCenter/build/EldenCenter.app")" || {
+          echo "ERROR: 找不到预编译的 EldenCenter.app，请运行 tools/EldenCenter/build_elden_center.sh" >&2
+          return 1
+        }
+      fi
       if [ "$KEEP_LEGACY_APPS" -eq 0 ] && [ "$(uname -s)" = Darwin ]; then
         local legacy_apps=(
           "EldenStatus.app:org.elden.EldenStatus"
@@ -443,23 +447,26 @@ install_tool() {
         done
       fi
 
-      if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ]; then
-        run_as_user pkill -f "$APPS_DIR/EldenCenter.app/Contents/Helpers/EldenCenter" 2>/dev/null || true
-        run_as_user pkill -f "$APPS_DIR/EldenCenter.app/Contents/Helpers/EldenUnlock" 2>/dev/null || true
-      fi
+      if [ "$app_src" != "$APPS_DIR/EldenCenter.app" ]; then
+        if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ]; then
+          run_as_user pkill -f "$APPS_DIR/EldenCenter.app/Contents/Helpers/EldenCenter" 2>/dev/null || true
+          run_as_user pkill -f "$APPS_DIR/EldenCenter.app/Contents/Helpers/EldenUnlock" 2>/dev/null || true
+        fi
 
-      install_root_app_bundle "$app_src" "$APPS_DIR/EldenCenter.app"
-      if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -f "$SCRIPT_DIR/elden_codesign.sh" ]; then
-        # shellcheck source=/dev/null
-        source "$SCRIPT_DIR/elden_codesign.sh"
-        local local_sign_id
-        local_sign_id="$(run_root bash -c "cd /tmp && source '$SCRIPT_DIR/elden_codesign.sh' && elden_ensure_local_signing_cert" 2>/dev/null | tail -n 1 || true)"
-        if [ -n "$local_sign_id" ] && [ "$local_sign_id" != "-" ]; then
-          run_root bash -c "cd /tmp && source '$SCRIPT_DIR/elden_codesign.sh' && elden_seal_sign_status_app '$APPS_DIR/EldenCenter.app' '$local_sign_id'" >/dev/null 2>&1 || true
-          echo "    [固定签名] 已使用本机证书 ($ELDEN_LOCAL_CERT_CN) 密封签名 EldenCenter.app、Helpers 与 BuiltinPlugins"
+        install_root_app_bundle "$app_src" "$APPS_DIR/EldenCenter.app"
+        if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -f "$SCRIPT_DIR/elden_codesign.sh" ]; then
+          # shellcheck source=/dev/null
+          source "$SCRIPT_DIR/elden_codesign.sh"
+          local local_sign_id
+          local_sign_id="$(run_root bash -c "cd /tmp && source '$SCRIPT_DIR/elden_codesign.sh' && elden_ensure_local_signing_cert" 2>/dev/null | tail -n 1 || true)"
+          if [ -n "$local_sign_id" ] && [ "$local_sign_id" != "-" ]; then
+            run_root bash -c "cd /tmp && source '$SCRIPT_DIR/elden_codesign.sh' && elden_seal_sign_status_app '$APPS_DIR/EldenCenter.app' '$local_sign_id'" >/dev/null 2>&1 || true
+            echo "    [固定签名] 已使用本机证书 ($ELDEN_LOCAL_CERT_CN) 密封签名 EldenCenter.app、Helpers 与 BuiltinPlugins"
+          fi
         fi
       fi
       queue_tcc_refresh_app "$APPS_DIR/EldenCenter.app"
+      run_root rm -f "$RECEIPTS/status.json" "$RECEIPTS/keyboard.json" 2>/dev/null || true
 
       daemon_src="$(find_artifact "EldenStatus/elden-refreshd" "EldenStatus/build/elden-refreshd" || true)"
       npu_src="$(find_artifact "EldenStatus/elden-npud" "EldenStatus/build/elden-npud" || true)"

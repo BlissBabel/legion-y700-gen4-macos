@@ -264,7 +264,8 @@ final class ToolboxViewModel: ObservableObject {
                         componentMessage = "内置版本较新，使用 \(local.catalog.tag)"
                     } else {
                         package = remote
-                        componentMessage = "\(remote.source.title) · \(remote.catalog.tag)"
+                        let via = remote.activeMirrorLabel ?? remote.source.title
+                        componentMessage = "\(via) · \(remote.catalog.tag)"
                     }
                 } catch {
                     package = local
@@ -1290,7 +1291,7 @@ private struct ToolsPage: View {
                     .frame(maxWidth: 240)
                     .disabled(vm.busy)
                     .onChange(of: source) { vm.checkComponents() }
-                    Text(source == .configured ? "组件直连 GitHub，系统沿用机内更新设置。" : "用于组件和系统更新。")
+                    Text(source == .configured ? "组件与系统均自动在官网公益站、多路加速源与直连间择优轮转。" : "组件与系统均优先使用「\(source.title)」，失败时自动回退备用线路。")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 if !vm.componentMessage.isEmpty {

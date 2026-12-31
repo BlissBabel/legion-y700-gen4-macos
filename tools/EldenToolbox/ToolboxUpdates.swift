@@ -3,6 +3,26 @@ import AppKit
 import CryptoKit
 import Foundation
 
+enum EldenAppBundle {
+    static var url: URL {
+        if let idx = CommandLine.arguments.firstIndex(of: "--bundle-path"),
+           idx + 1 < CommandLine.arguments.count {
+            return URL(fileURLWithPath: CommandLine.arguments[idx + 1])
+        }
+        let main = Bundle.main.bundleURL
+        if main.lastPathComponent == "Helpers",
+           main.deletingLastPathComponent().lastPathComponent == "Contents",
+           main.deletingLastPathComponent().deletingLastPathComponent().pathExtension == "app" {
+            return main.deletingLastPathComponent().deletingLastPathComponent()
+        }
+        return main
+    }
+
+    static var isHostedByCenter: Bool {
+        CommandLine.arguments.contains("--hosted-by-center") || url.lastPathComponent == "EldenCenter.app"
+    }
+}
+
 struct ComponentCatalog: Decodable, Equatable, Sendable {
     let tag: String
     let built: Int
@@ -24,16 +44,89 @@ struct ComponentCatalog: Decodable, Equatable, Sendable {
 
     static func inspect(_ tool: inout ToolRecord, root: URL = URL(fileURLWithPath: "/")) {
         let code = tool.code
-        let path = code == .toolbox
-            ? "Applications/EldenToolbox.app/\(ComponentPackage.resources)/components.json"
-            : "Library/Application Support/org.elden.Toolbox/Receipts/\(code.rawValue).json"
-        guard let catalog = try? decode(Data(contentsOf: root.appendingPathComponent(path))) else { return }
+        let fm = FileManager.default
+        let centerAppURL = root.appendingPathComponent("Applications/EldenCenter.app")
+        let centerInstalled = fm.isExecutableFile(atPath: centerAppURL.appendingPathComponent("Contents/MacOS/EldenCenter").path)
+        let centerCatalogPath = "Applications/EldenCenter.app/\(ComponentPackage.resources)/components.json"
+
+        let candidatePaths: [String]
+        if centerInstalled {
+            switch code {
+            case .toolbox:
+                candidatePaths = [
+                    centerCatalogPath,
+                    "Library/Application Support/org.elden.Toolbox/Receipts/center.json",
+                    "Applications/EldenToolbox.app/\(ComponentPackage.resources)/components.json",
+                ]
+            case .status, .keyboard:
+                candidatePaths = [
+                    "Library/Application Support/org.elden.Toolbox/Receipts/center.json",
+                    centerCatalogPath,
+                    "Library/Application Support/org.elden.Toolbox/Receipts/\(code.rawValue).json",
+                ]
+            default:
+                candidatePaths = ["Library/Application Support/org.elden.Toolbox/Receipts/\(code.rawValue).json"]
+            }
+        } else {
+            candidatePaths = [
+                code == .toolbox
+                    ? "Applications/EldenToolbox.app/\(ComponentPackage.resources)/components.json"
+                    : "Library/Application Support/org.elden.Toolbox/Receipts/\(code.rawValue).json"
+            ]
+        }
+
+        var loaded: ComponentCatalog?
+        for rel in candidatePaths {
+            if let data = try? Data(contentsOf: root.appendingPathComponent(rel)),
+               let decoded = try? decode(data) {
+                loaded = decoded
+                break
+            }
+        }
+        guard let catalog = loaded else { return }
         tool.catalog = catalog
         if !tool.installed {
             tool.installed = true
             tool.needsRepair = true
             tool.detail = "保留了安装记录，缺少主程序"
         }
+
+        if centerInstalled {
+            let hostedInCenterApp = (code == .toolbox || code == .status || code == .keyboard)
+                || (code == .unlock && fm.isExecutableFile(atPath: centerAppURL.appendingPathComponent("Contents/Helpers/EldenUnlock").path))
+            if code == .toolbox && !ComponentPackage.isIntact(centerAppURL) {
+                tool.needsRepair = true
+            }
+            if !hostedInCenterApp, let digest = catalog.executables?[tool.id] {
+                var file = root.appendingPathComponent(tool.primaryPath)
+                if code.appPath != nil {
+                    let name = file.deletingPathExtension().lastPathComponent
+                    file.appendPathComponent("Contents/MacOS/\(name)")
+                }
+                if (try? ComponentPackage.verify(file, digest: digest)) == nil {
+                    tool.needsRepair = true
+                }
+            }
+            for (path, digest) in catalog.helpers?[tool.id] ?? [:] {
+                if code == .status && path.hasPrefix("Applications/EldenStatus.app/") {
+                    continue
+                }
+                if code == .keyboard && path == "Applications/EldenKeyboard.app/Contents/Resources/Pinyin.txt" {
+                    let centerPinyin = centerAppURL.appendingPathComponent("Contents/Resources/Pinyin.txt")
+                    if (try? ComponentPackage.verify(centerPinyin, digest: digest)) == nil {
+                        tool.needsRepair = true
+                        break
+                    }
+                    continue
+                }
+                if (try? ComponentPackage.verify(root.appendingPathComponent(path), digest: digest)) == nil {
+                    tool.needsRepair = true
+                    break
+                }
+            }
+            return
+        }
+
         if code == .toolbox && !ComponentPackage.isIntact(root.appendingPathComponent(tool.primaryPath)) {
             tool.needsRepair = true
         }
@@ -197,9 +290,16 @@ struct OfficialRelease: Decodable {
         }
     }
 
-    static func latest() async throws -> Self {
+    static func latest(matchingTag: String? = nil) async throws -> Self {
         let data = try await ComponentPackage.readMetadata(URL(string: origin + "/api/v1/downloads/manifest")!)
-        guard let release = try JSONDecoder().decode(Index.self, from: data).releases.first else {
+        let releases = try JSONDecoder().decode(Index.self, from: data).releases
+        if let matchingTag {
+            guard let found = releases.first(where: { $0.tag == matchingTag }) else {
+                throw UpdateError("官网镜像尚未同步 \(matchingTag)。")
+            }
+            return found
+        }
+        guard let release = releases.first else {
             throw UpdateError("官网镜像暂时没有可用版本。")
         }
         return release
@@ -238,9 +338,11 @@ struct ComponentPackage: Sendable {
     private static let releases = URL(string: "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases")!
     let catalog: ComponentCatalog
     let zipDigest: String?
+    var centerZipDigest: String? = nil
     var source: UpdateSource = .direct
+    var activeMirrorLabel: String? = nil
 
-    static func bundled(in app: URL = Bundle.main.bundleURL) -> Self? {
+    static func bundled(in app: URL = EldenAppBundle.url) -> Self? {
         let tools = app.appendingPathComponent(resources)
         guard FileManager.default.fileExists(atPath: tools.appendingPathComponent("install_elden_toolkit.sh").path),
               let data = try? Data(contentsOf: tools.appendingPathComponent("components.json")),
@@ -251,6 +353,10 @@ struct ComponentPackage: Sendable {
 
     private static func zipName(_ tag: String) -> String {
         "EldenToolbox-\(tag)-macos-arm64.zip"
+    }
+
+    private static func centerZipName(_ tag: String) -> String {
+        "EldenCenter-\(tag)-macos-arm64.zip"
     }
 
     static func parseRelease(_ data: Data) throws -> Self {
@@ -267,13 +373,31 @@ struct ComponentPackage: Sendable {
               digest.wholeMatch(of: #/[a-f0-9]{64}/#) != nil else {
             throw UpdateError("线上发布包缺少匹配的工具箱校验值。")
         }
-        return Self(catalog: catalog, zipDigest: String(digest))
+        let centerSuffix = "  " + centerZipName(catalog.tag)
+        let centerMatches = lines.filter { $0.hasSuffix(centerSuffix) }
+        let centerDigest: String?
+        if centerMatches.count == 1,
+           let d = centerMatches.first?.dropLast(centerSuffix.count),
+           d.wholeMatch(of: #/[a-f0-9]{64}/#) != nil {
+            centerDigest = String(d)
+        } else {
+            centerDigest = nil
+        }
+        return Self(catalog: catalog, zipDigest: String(digest), centerZipDigest: centerDigest)
     }
 
-    private static let mirrors = ["https://gh-proxy.org/", "https://wget.la/", "https://hk.gh-proxy.org/"]
+    private static let mirrors = ["https://hk.gh-proxy.org/", "https://gh-proxy.org/", "https://wget.la/"]
 
-    private static func fetch<T>(_ url: URL, load: (URL) async throws -> T) async throws -> T {
-        let sources = [url] + mirrors.compactMap { URL(string: $0 + url.absoluteString) }
+    private static func mirrorDisplayName(for url: URL) -> String {
+        guard let host = url.host?.lowercased() else { return "自动择优" }
+        if host.contains("0v0.live") { return "官网公益站" }
+        if host == "github.com" { return "GitHub 直连" }
+        return "加速源（\(host)）"
+    }
+
+    private static func fetch<T>(_ url: URL, preferDirect: Bool = true, load: (URL) async throws -> T) async throws -> T {
+        let proxyURLs = mirrors.compactMap { URL(string: $0 + url.absoluteString) }
+        let sources = preferDirect ? ([url] + proxyURLs) : (proxyURLs + [url])
         var lastError: Error = UpdateError("没有可用的下载源。")
         for source in sources {
             try Task.checkCancellation()
@@ -288,7 +412,7 @@ struct ComponentPackage: Sendable {
     }
 
     fileprivate static func readMetadata(_ url: URL) async throws -> Data {
-        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else {
             throw UpdateError("无法获取组件更新清单。")
@@ -296,42 +420,106 @@ struct ComponentPackage: Sendable {
         return data
     }
 
-    // Both the selected source and the approved alternative failed. The
-    // third-party proxy list requires separate consent, outside the file lock.
-    @MainActor
-    private static func withSources<T: Sendable>(
-        _ preferred: UpdateSource,
-        primary: (UpdateSource) async throws -> T,
-        fallback: () async throws -> T
-    ) async throws -> T {
-        do {
-            return try await preferred.retrying { source in
-                try await DownloadSlot.transfer(source) { try await primary(source) }
-            }
-        } catch let error as UpdateSource.Failure {
-            let alert = NSAlert()
-            alert.messageText = "两个下载源都失败了，尝试备用线路？"
-            alert.informativeText = error.localizedDescription + "\n将依次尝试 GitHub 指定版本和 " +
-                mirrors.compactMap { URL(string: $0)?.host }.joined(separator: "、") + "。"
-            alert.addButton(withTitle: "尝试备用线路")
-            alert.addButton(withTitle: "取消")
-            guard alert.runModal() == .alertFirstButtonReturn else { throw CancellationError() }
-            return try await DownloadSlot.transfer(.direct, fallback)
+    static func latest(selection: UpdateSource, includePrerelease: Bool = UpdateSource.includePrerelease) async throws -> Self {
+        try await DownloadSlot.transfer(selection) {
+            try await resolveLatestMultiSource(selection: selection, includePrerelease: includePrerelease)
         }
     }
 
-    static func latest(selection: UpdateSource) async throws -> Self {
-        let preferred = selection == .official ? UpdateSource.official : .direct
-        return try await withSources(preferred) { source in
-            if source == .official {
-                let index = try await OfficialRelease.latest()
-                return try await mirroredRelease(index: index, read: readMetadata)
-            }
-            let direct = releases.appendingPathComponent("latest/download/SHA256SUMS.txt")
-            return try parseRelease(await readMetadata(direct))
-        } fallback: {
-            try await mirroredRelease(read: readMetadata)
+    private static func resolveLatestMultiSource(
+        selection: UpdateSource,
+        includePrerelease: Bool
+    ) async throws -> Self {
+        struct ReleaseAsset: Decodable { let name: String; let digest: String? }
+        struct ReleaseInfo: Decodable {
+            let tag_name: String
+            let draft: Bool?
+            let prerelease: Bool?
+            let assets: [ReleaseAsset]
         }
+
+        // 1. Fetch authoritative release tag + SHA256SUMS.txt digest from GitHub API
+        var releaseInfo: ReleaseInfo?
+        do {
+            if includePrerelease {
+                let api = URL(string: "https://api.github.com/repos/chenyuhao0628/legion-y700-gen4-macos/releases?per_page=10")!
+                let list = try JSONDecoder().decode([ReleaseInfo].self, from: try await readMetadata(api))
+                releaseInfo = list.first(where: { $0.draft != true })
+            } else {
+                let api = URL(string: "https://api.github.com/repos/chenyuhao0628/legion-y700-gen4-macos/releases/latest")!
+                releaseInfo = try JSONDecoder().decode(ReleaseInfo.self, from: try await readMetadata(api))
+            }
+        } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+            releaseInfo = nil
+        }
+
+        guard let info = releaseInfo,
+              let digest = info.assets.first(where: { $0.name == "SHA256SUMS.txt" })?.digest else {
+            // API unreachable/rate-limited: try direct latest if formal release
+            if !includePrerelease {
+                let direct = releases.appendingPathComponent("latest/download/SHA256SUMS.txt")
+                var pkg = try parseRelease(await readMetadata(direct))
+                pkg.source = .direct
+                pkg.activeMirrorLabel = "GitHub 直连"
+                return pkg
+            }
+            throw UpdateError("无法连接 GitHub API 获取版本摘要，已自动保留本机内置组件清单。")
+        }
+
+        func verified(_ url: URL, sourceKind: UpdateSource) async throws -> Self {
+            let data = try await readMetadata(url)
+            guard "sha256:" + sha256(data) == digest else {
+                throw UpdateError("组件清单与官方摘要不一致。")
+            }
+            var package = try parseRelease(data)
+            guard package.catalog.tag == info.tag_name else {
+                throw UpdateError("组件清单版本不匹配。")
+            }
+            package.source = sourceKind
+            package.activeMirrorLabel = mirrorDisplayName(for: url)
+            return package
+        }
+
+        let pinned = releases.appendingPathComponent("download/\(info.tag_name)/SHA256SUMS.txt")
+        var errors: [String] = []
+
+        func tryOfficial() async -> Self? {
+            do {
+                let index = try await OfficialRelease.latest(matchingTag: info.tag_name)
+                let (url, sha) = try index.asset("SHA256SUMS.txt", tag: info.tag_name)
+                guard "sha256:" + sha == digest else { return nil }
+                return try await verified(url, sourceKind: .official)
+            } catch {
+                errors.append("官网公益站: \(error.localizedDescription)")
+                return nil
+            }
+        }
+
+        func tryMirrors(preferDirect: Bool) async -> Self? {
+            do {
+                return try await fetch(pinned, preferDirect: preferDirect) { url in
+                    let kind: UpdateSource = (url.host == "github.com") ? .direct : .configured
+                    return try await verified(url, sourceKind: kind)
+                }
+            } catch {
+                errors.append("加速源/直连: \(error.localizedDescription)")
+                return nil
+            }
+        }
+
+        if selection == .direct {
+            if let pkg = try? await verified(pinned, sourceKind: .direct) { return pkg }
+            if let pkg = await tryOfficial() { return pkg }
+            if let pkg = await tryMirrors(preferDirect: false) { return pkg }
+        } else {
+            // .configured ("自动择优") and .official ("官网公益站"):
+            // Try official mirror first (if it carries this tag), then seamlessly fail over across 3 proxies + GitHub direct.
+            if let pkg = await tryOfficial() { return pkg }
+            if let pkg = await tryMirrors(preferDirect: false) { return pkg }
+        }
+
+        throw UpdateError("所有下载源均暂不可用（\(errors.joined(separator: "；"))）。")
     }
 
     static func mirroredRelease(index: OfficialRelease? = nil, read: (URL) async throws -> Data) async throws -> Self {
@@ -349,8 +537,9 @@ struct ComponentPackage: Sendable {
         func verified(_ source: URL) async throws -> Self {
             let data = try await read(source)
             guard "sha256:" + sha256(data) == digest else { throw UpdateError("组件清单与官方摘要不一致。") }
-            let package = try parseRelease(data)
+            var package = try parseRelease(data)
             guard package.catalog.tag == info.tag_name else { throw UpdateError("组件清单版本不匹配。") }
+            package.activeMirrorLabel = mirrorDisplayName(for: source)
             return package
         }
         if let index {
@@ -361,7 +550,7 @@ struct ComponentPackage: Sendable {
             return package
         }
         let pinned = releases.appendingPathComponent("download/\(info.tag_name)/SHA256SUMS.txt")
-        return try await fetch(pinned, load: verified)
+        return try await fetch(pinned, preferDirect: true, load: verified)
     }
 
     private static func sha256(_ data: Data) -> String {
@@ -374,11 +563,15 @@ struct ComponentPackage: Sendable {
         }
     }
 
-    private func download(to directory: URL, digest: String) async throws -> URL {
-        let name = Self.zipName(catalog.tag)
+    private func download(to directory: URL, preferCenter: Bool) async throws -> URL {
+        let useCenter = preferCenter && centerZipDigest != nil
+        let name = useCenter ? Self.centerZipName(catalog.tag) : Self.zipName(catalog.tag)
+        guard let digest = useCenter ? centerZipDigest : zipDigest else {
+            throw UpdateError("内置工具箱校验失败，请重新下载。")
+        }
         let url = Self.releases.appendingPathComponent("download/\(catalog.tag)/\(name)")
-        func verified(_ source: URL) async throws -> URL {
-            let (file, response) = try await URLSession.shared.download(for: URLRequest(url: source, timeoutInterval: 30))
+        func verified(_ sourceURL: URL) async throws -> URL {
+            let (file, response) = try await URLSession.shared.download(for: URLRequest(url: sourceURL, timeoutInterval: 45))
             do {
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else {
                     throw UpdateError("工具箱下载失败，请稍后重试。")
@@ -390,21 +583,29 @@ struct ComponentPackage: Sendable {
                 throw error
             }
         }
-        let zip = try await Self.withSources(source) { selected in
-            if selected == .official {
-                let index = try await OfficialRelease.latest()
-                return try await index.downloadZip(name, tag: catalog.tag, digest: digest)
+        let zip: URL = try await DownloadSlot.transfer(source) {
+            if source == .direct {
+                if let file = try? await verified(url) { return file }
+                if let index = try? await OfficialRelease.latest(matchingTag: catalog.tag),
+                   let file = try? await index.downloadZip(name, tag: catalog.tag, digest: digest) {
+                    return file
+                }
+                return try await Self.fetch(url, preferDirect: false, load: verified)
             }
-            return try await verified(url)
-        } fallback: {
-            try await Self.fetch(url, load: verified)
+            // .configured ("自动择优") / .official ("官网公益站"):
+            // Try official mirror first (if it carries this tag/asset), then auto-failover across 3 proxies + direct.
+            if let index = try? await OfficialRelease.latest(matchingTag: catalog.tag),
+               let file = try? await index.downloadZip(name, tag: catalog.tag, digest: digest) {
+                return file
+            }
+            return try await Self.fetch(url, preferDirect: false, load: verified)
         }
         defer { try? FileManager.default.removeItem(at: zip) }
-        return try unpack(zip, into: directory)
+        return try unpack(zip, into: directory, appName: useCenter ? "EldenCenter.app" : "EldenToolbox.app")
     }
 
-    func unpack(_ zip: URL, into directory: URL) throws -> URL {
-        let app = directory.appendingPathComponent("EldenToolbox.app")
+    func unpack(_ zip: URL, into directory: URL, appName: String = "EldenToolbox.app") throws -> URL {
+        let app = directory.appendingPathComponent(appName)
         let result = ToolboxScanner.runCapture("/usr/bin/ditto", ["-x", "-k", zip.path, directory.path], timeoutSec: 60)
         guard result.0 == 0, Self.bundled(in: app)?.catalog == catalog else {
             throw UpdateError("解压失败或组件版本与清单不一致。")
@@ -416,22 +617,39 @@ struct ComponentPackage: Sendable {
         ToolboxScanner.runCapture("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path], timeoutSec: 30).0 == 0
     }
 
-    static func command(script: String, codes: [ToolCode], installed: Bool, uninstall: Bool) -> String {
+    static func command(script: String, codes: [ToolCode], installed: Bool, uninstall: Bool, unifiedCenter: Bool = false) -> String {
         let action = uninstall ? "uninstall" : (installed ? "update" : "install")
         let quoted = script.replacingOccurrences(of: "'", with: "'\\''")
-        return "/bin/bash '\(quoted)' --yes --\(action) \(codes.map(\.rawValue).joined(separator: ","))"
+        let items: [String]
+        if unifiedCenter && !uninstall {
+            let centerHosted: Set<ToolCode> = [.toolbox, .status, .keyboard]
+            var nonCenter: [String] = []
+            var needsCenter = false
+            for code in codes {
+                if centerHosted.contains(code) {
+                    needsCenter = true
+                } else {
+                    nonCenter.append(code.rawValue)
+                }
+            }
+            if needsCenter { nonCenter.append("center") }
+            items = nonCenter
+        } else {
+            items = codes.map(\.rawValue)
+        }
+        return "/bin/bash '\(quoted)' --yes --\(action) \(items.joined(separator: ","))"
     }
 
     func apply(_ tools: [ToolRecord], uninstall: Bool = false, aligning: Bool = false) async throws {
         guard let first = tools.first else { return }
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }
-        var app = Bundle.main.bundleURL
+        let unifiedCenter = EldenAppBundle.isHostedByCenter
+        var app = EldenAppBundle.url
         let embedded = Self.bundled(in: app)?.catalog
         let outdated = !uninstall && tools.contains { embedded?.revisions[$0.id] != catalog.revisions[$0.id] }
         if outdated || embedded == nil || !Self.isIntact(app) {
-            guard let zipDigest else { throw UpdateError("内置工具箱校验失败，请重新下载。") }
-            app = try await download(to: temp, digest: zipDigest)
+            app = try await download(to: temp, preferCenter: unifiedCenter)
             guard Self.isIntact(app) else { throw UpdateError("下载的工具箱签名校验失败。") }
         }
         let script = app.appendingPathComponent(Self.resources + "/install_elden_toolkit.sh")
@@ -439,7 +657,8 @@ struct ComponentPackage: Sendable {
             throw UpdateError("找不到工具箱内置安装脚本。")
         }
         let command = Self.command(script: script.path, codes: tools.map(\.code),
-                                   installed: aligning || first.installed, uninstall: uninstall)
+                                   installed: aligning || first.installed, uninstall: uninstall,
+                                   unifiedCenter: unifiedCenter)
         let (ok, message) = ToolboxScanner.runAdminScript(shellCommand: command)
         if !ok { throw UpdateError(message) }
     }

@@ -90,6 +90,7 @@ struct TestEldenToolbox {
             switch url.host {
             case "github.com": throw URLError(.timedOut)
             case "api.github.com": return releaseJSON
+            case "hk.gh-proxy.org": return Data((sums + line + "# stale\n").utf8)
             case "gh-proxy.org": return Data((sums + line + "# stale\n").utf8)
             case "wget.la": return body
             default: fatalError("Unexpected source")
@@ -196,6 +197,9 @@ struct TestEldenToolbox {
         let command = ComponentPackage.command(script: "/kit", codes: plan.changes.map(\.code),
                                                installed: true, uninstall: false)
         precondition(command == "/bin/bash '/kit' --yes --update status,keyboard,ota,toolbox")
+        let unifiedCmd = ComponentPackage.command(script: "/kit", codes: plan.changes.map(\.code),
+                                                  installed: true, uninstall: false, unifiedCenter: true)
+        precondition(unifiedCmd == "/bin/bash '/kit' --yes --update ota,center")
         records[1].catalog = target
         let retry = AlignmentPlan(records, target: target)
         precondition(retry.changes.map(\.code) == [.keyboard, .ota, .toolbox])

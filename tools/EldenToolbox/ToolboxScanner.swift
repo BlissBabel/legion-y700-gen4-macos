@@ -295,11 +295,11 @@ enum ToolboxScanner {
             ToolRecord(
                 code: .toolbox,
                 installed: toolboxInstalled,
-                running: Bundle.main.bundlePath == ToolCode.toolbox.appPath,
+                running: Bundle.main.bundlePath == ToolCode.toolbox.appPath || EldenAppBundle.isHostedByCenter,
                 autostartEnabled: false,
-                detail: toolboxInstalled ? "已安装到应用程序" : "正在从外部目录运行",
-                primaryPath: "/Applications/EldenToolbox.app",
-                extras: ["独立管理中心"]
+                detail: centerInstalled ? "已整合至 EldenCenter.app" : (toolboxInstalled ? "已安装到应用程序" : "正在从外部目录运行"),
+                primaryPath: centerInstalled ? centerAppPath : "/Applications/EldenToolbox.app",
+                extras: [centerInstalled ? "统一控制中心" : "独立管理中心"]
             ),
             ToolRecord(
                 code: .status,
@@ -309,7 +309,7 @@ enum ToolboxScanner {
                 detail: statusInstalled
                     ? "菜单栏：\(statusRunning ? "运行中" : "未启动") · 刷新率守护：\(refreshdRunning ? "运行中" : "未启动")"
                     : "未安装",
-                primaryPath: "/Applications/EldenStatus.app",
+                primaryPath: centerInstalled ? centerAppPath : "/Applications/EldenStatus.app",
                 extras: [
                     statusAgentOn ? "登录自启：开" : "登录自启：关",
                     padInstalled ? "含 EldenPad 触控板" : "未含触控板",
@@ -322,7 +322,7 @@ enum ToolboxScanner {
                 running: keyboardRunning,
                 autostartEnabled: keyboardAgentOn,
                 detail: keyboardInstalled ? (keyboardRunning ? "运行中（内核虚拟 HID）" : "已安装，按需启动") : "未安装",
-                primaryPath: "/Applications/EldenKeyboard.app",
+                primaryPath: (centerInstalled && keyboardHostedByStatus) ? centerAppPath : "/Applications/EldenKeyboard.app",
                 extras: [keyboardAgentOn ? "登录自启：开" : "登录自启：关"]
             ),
             ToolRecord(
@@ -395,11 +395,15 @@ enum ToolboxScanner {
         } else {
             deviceIdentity = .notApplicable
         }
-        let ensureOtaPath = resolveEnsureIdentityOtaPath(appBundleURL: Bundle.main.bundleURL)
+        let appBundleURL = EldenAppBundle.url
+        let ensureOtaPath = resolveEnsureIdentityOtaPath(appBundleURL: appBundleURL)
 
         let osVer = ProcessInfo.processInfo.operatingSystemVersionString
         let restorePath = fileExists("/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh")
             ? "/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh" : nil
+        let bundleBlackbox = appBundleURL.appendingPathComponent("Contents/Resources/collect_blackbox_logs.sh").path
+        let blackboxPath = Bundle.main.path(forResource: "collect_blackbox_logs", ofType: "sh")
+            ?? (fileExists(bundleBlackbox) ? bundleBlackbox : nil)
 
         let sys = SystemHealthSnapshot(
             macOSVersion: osVer,
@@ -408,8 +412,8 @@ enum ToolboxScanner {
             rotationDegrees: rotDeg,
             rotationLocked: rotLocked,
             espLeaseReady: espReady,
-            toolkitScriptPath: installer(in: Bundle.main.bundleURL),
-            blackboxScriptPath: Bundle.main.path(forResource: "collect_blackbox_logs", ofType: "sh"),
+            toolkitScriptPath: installer(in: appBundleURL),
+            blackboxScriptPath: blackboxPath,
             restoreAuthDbPath: restorePath,
             deviceIdentity: deviceIdentity,
             ensureIdentityOtaPath: ensureOtaPath
@@ -856,7 +860,7 @@ enum ToolboxScanner {
         return (false, detail.isEmpty ? "重置旧授权记录失败。" : detail)
     }
 
-    static func resolveEnsureIdentityOtaPath(appBundleURL: URL = Bundle.main.bundleURL) -> String? {
+    static func resolveEnsureIdentityOtaPath(appBundleURL: URL = EldenAppBundle.url) -> String? {
         let candidates = [
             "/usr/local/bin/elden-ota",
             appBundleURL.appendingPathComponent(ComponentPackage.resources + "/EldenOta/elden-ota").path,
