@@ -152,6 +152,13 @@ final class PluginSupervisor {
         let degradedNote: String?
     }
 
+    struct RenderedPluginPanel: Equatable {
+        let pluginId: String
+        let pluginName: String
+        let spec: EldenPluginPanelSpec
+        let degradedNote: String?
+    }
+
     struct FaultedPluginBanner: Equatable {
         let pluginId: String
         let pluginName: String
@@ -169,11 +176,14 @@ final class PluginSupervisor {
         var faultReason: String?
         var statusBarSegment: EldenPluginStatusBarSegment?
         var cardSpec: EldenPluginCardSpec?
+        var panelSpec: EldenPluginPanelSpec?
         var degradedNote: String?
         var lastHeartbeatAt: TimeInterval?
         var lastResetNonce: TimeInterval?
         var lastOverlayAt: TimeInterval = -.infinity
         var lastInputAt: TimeInterval = -.infinity
+        var lastHapticAt: TimeInterval = -.infinity
+        var lastControlAt: TimeInterval = -.infinity
         var pendingActionTimers: [String: DispatchWorkItem] = [:]
         var intentionallyStopped = false
 
@@ -188,6 +198,12 @@ final class PluginSupervisor {
 
     /// Provider returning latest host telemetry JSON dictionary without re-polling IOKit.
     var telemetryProvider: (() -> [String: Any])?
+
+    /// Optional custom haptic executor (defaults to `/usr/local/bin/elden-haptic` with NSHapticFeedback fallback).
+    var hapticHandler: ((EldenPluginHapticRequest) -> Bool)?
+
+    /// Host callback executing vetted allowlisted `system.control` actions.
+    var systemControlHandler: ((EldenPluginSystemControlRequest) -> Result<Void, EldenPluginSystemControlGate.GateError>)?
 
     /// Custom directory overrides for unit testing.
     var builtinDirOverride: URL?
@@ -242,6 +258,25 @@ final class PluginSupervisor {
             }
     }
 
+    var panels: [RenderedPluginPanel] {
+        managed.values
+            .filter { $0.state == .running && $0.capabilities.contains(.uiPanel) }
+            .sorted { $0.plugin.id < $1.plugin.id }
+            .compactMap { m in
+                guard let spec = m.panelSpec else { return nil }
+                return RenderedPluginPanel(
+                    pluginId: m.plugin.id,
+                    pluginName: m.plugin.manifest.name,
+                    spec: spec,
+                    degradedNote: m.degradedNote
+                )
+            }
+    }
+
+    func panel(for pluginId: String) -> RenderedPluginPanel? {
+        panels.first { $0.pluginId == pluginId }
+    }
+
     var faultedBanners: [FaultedPluginBanner] {
         managed.values
             .filter { $0.state == .faulted }
@@ -275,6 +310,12 @@ final class PluginSupervisor {
             name: EldenPluginPaths.reloadNotificationName,
             object: nil
         )
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleOpenPanelNotification(_:)),
+            name: EldenPluginPaths.openPanelNotificationName,
+            object: nil
+        )
         reloadPlugins()
     }
 
@@ -286,6 +327,9 @@ final class PluginSupervisor {
         pendingSnapshotWork = nil
         DistributedNotificationCenter.default().removeObserver(
             self, name: EldenPluginPaths.reloadNotificationName, object: nil
+        )
+        DistributedNotificationCenter.default().removeObserver(
+            self, name: EldenPluginPaths.openPanelNotificationName, object: nil
         )
         for m in managed.values {
             stopManagedPlugin(m, clearUI: true)
@@ -497,6 +541,7 @@ final class PluginSupervisor {
                     entry.state = .faulted
                     entry.statusBarSegment = nil
                     entry.cardSpec = nil
+                    entry.panelSpec = nil
                     entry.faultReason = "60 秒内异常退出达到 3 次（退出码 \(terminated.terminationStatus)），已自动熔断停用"
                     NSLog("[PluginSupervisor] plugin %@ faulted: %@", entry.plugin.id, entry.faultReason ?? "")
                 } else {
@@ -550,6 +595,7 @@ final class PluginSupervisor {
         if clearUI {
             entry.statusBarSegment = nil
             entry.cardSpec = nil
+            entry.panelSpec = nil
             entry.degradedNote = nil
         }
     }
@@ -779,7 +825,7 @@ final class PluginSupervisor {
             entry.lastHeartbeatAt = Date().timeIntervalSince1970
             clientPluginByFD[fd] = pluginId
             reply(id: reqId, ok: true, result: [
-                "host_version": "2.4.0",
+                "host_version": "3.0.0",
                 "capabilities": entry.capabilities.map(\.rawValue).sorted(),
             ], to: fd)
             scheduleRuntimeSnapshot()
@@ -864,6 +910,89 @@ final class PluginSupervisor {
                 reply(id: reqId, ok: false, error: "invalid_overlay_schema", to: fd)
             }
 
+        case "ui.panel.set":
+            guard entry.capabilities.contains(.uiPanel) else {
+                reply(id: reqId, ok: false, error: "capability_denied:ui.panel", to: fd)
+                return
+            }
+            let newSpec: EldenPluginPanelSpec?
+            if params.isEmpty {
+                newSpec = nil
+            } else if let pData = try? JSONSerialization.data(withJSONObject: params),
+                      let decoded = try? JSONDecoder().decode(EldenPluginPanelSpec.self, from: pData) {
+                newSpec = Self.sanitizePanelSpec(decoded)
+            } else {
+                reply(id: reqId, ok: false, error: "invalid_panel_schema", to: fd)
+                return
+            }
+            let changed = (entry.panelSpec != newSpec) || (entry.degradedNote != nil)
+            entry.panelSpec = newSpec
+            entry.degradedNote = nil
+            if changed {
+                scheduleRuntimeSnapshot()
+                scheduleUIUpdate()
+            }
+            reply(id: reqId, ok: true, to: fd)
+
+        case "hardware.haptic.trigger":
+            guard entry.capabilities.contains(.hardwareHaptic) else {
+                reply(id: reqId, ok: false, error: "capability_denied:hardware.haptic", to: fd)
+                return
+            }
+            let nowMono = ProcessInfo.processInfo.systemUptime
+            guard nowMono - entry.lastHapticAt >= 0.15 else {
+                reply(id: reqId, ok: false, error: "rate_limited", to: fd)
+                return
+            }
+            let wave = params["wave"] as? String
+            let motor = params["motor"] as? String
+            let gain = params["gain"] as? Int
+            switch EldenPluginHapticGate.validate(wave: wave, motor: motor, gain: gain) {
+            case .failure(let err):
+                reply(id: reqId, ok: false, error: err.code, to: fd)
+            case .success(let req):
+                entry.lastHapticAt = nowMono
+                let ok = hapticHandler?(req) ?? Self.triggerDefaultHaptic(req)
+                reply(id: reqId, ok: ok, result: ["wave": req.wave, "motor": req.motor], error: ok ? nil : "haptic_unavailable", to: fd)
+            }
+
+        case "system.control.invoke":
+            guard entry.capabilities.contains(.systemControl) else {
+                reply(id: reqId, ok: false, error: "capability_denied:system.control", to: fd)
+                return
+            }
+            let nowMono = ProcessInfo.processInfo.systemUptime
+            guard nowMono - entry.lastControlAt >= 0.25 else {
+                reply(id: reqId, ok: false, error: "rate_limited", to: fd)
+                return
+            }
+            guard let action = params["action"] as? String else {
+                reply(id: reqId, ok: false, error: "missing_action", to: fd)
+                return
+            }
+            let sessionLocked = PluginOverlayHUD.isSessionLockedOrOffConsole()
+            switch EldenPluginSystemControlGate.validate(
+                action: action,
+                value: params["value"],
+                sessionOnConsole: !sessionLocked,
+                screenLocked: sessionLocked
+            ) {
+            case .failure(let err):
+                reply(id: reqId, ok: false, error: err.code, to: fd)
+            case .success(let req):
+                guard let handler = systemControlHandler else {
+                    reply(id: reqId, ok: false, error: "control_handler_unavailable", to: fd)
+                    return
+                }
+                entry.lastControlAt = nowMono
+                switch handler(req) {
+                case .success:
+                    reply(id: reqId, ok: true, result: ["action": action], to: fd)
+                case .failure(let err):
+                    reply(id: reqId, ok: false, error: err.code, to: fd)
+                }
+            }
+
         case "input.insert_text":
             guard entry.capabilities.contains(.inputInsertText) else {
                 reply(id: reqId, ok: false, error: "capability_denied:input.insert_text", to: fd)
@@ -936,6 +1065,74 @@ final class PluginSupervisor {
         )
     }
 
+    private static func sanitizePanelSpec(_ spec: EldenPluginPanelSpec) -> EldenPluginPanelSpec {
+        func clip(_ s: String?, _ limit: Int) -> String? {
+            guard let s else { return nil }
+            let clean = s.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
+            return clean.count <= limit ? clean : String(clean.prefix(limit))
+        }
+        let sanitizedItems: [EldenPluginUIItem]? = spec.items.map { rawItems in
+            rawItems.prefix(16).map { item in
+                EldenPluginUIItem(
+                    kind: item.kind,
+                    id: clip(item.id, 64),
+                    title: clip(item.title, 64),
+                    subtitle: clip(item.subtitle, 120),
+                    symbol: clip(item.symbol, 48),
+                    value: clip(item.value, 64),
+                    boolValue: item.boolValue,
+                    intValue: item.intValue,
+                    options: item.options.map { Array($0.prefix(5).compactMap { clip($0, 24) }) },
+                    buttonTitle: clip(item.buttonTitle, 24),
+                    tone: clip(item.tone, 16)
+                )
+            }
+        }
+        return EldenPluginPanelSpec(
+            title: clip(spec.title, 28) ?? "插件面板",
+            subtitle: clip(spec.subtitle, 64),
+            symbol: clip(spec.symbol, 48),
+            mode: spec.resolvedMode.rawValue,
+            buttonTitle: clip(spec.buttonTitle, 20),
+            items: sanitizedItems
+        )
+    }
+
+    private static func triggerDefaultHaptic(_ req: EldenPluginHapticRequest) -> Bool {
+        let bin = "/usr/local/bin/elden-haptic"
+        if FileManager.default.isExecutableFile(atPath: bin) {
+            var args = ["pulse", req.wave, "--motor", req.motor]
+            if req.gain > 0 {
+                args += ["--gain", String(req.gain)]
+            }
+            DispatchQueue.global(qos: .userInteractive).async {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: bin)
+                p.arguments = args
+                p.standardOutput = FileHandle.nullDevice
+                p.standardError = FileHandle.nullDevice
+                try? p.run()
+                p.waitUntilExit()
+            }
+            return true
+        }
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        return true
+    }
+
+    @objc private func handleOpenPanelNotification(_ note: Notification) {
+        guard let pluginId = note.object as? String, !pluginId.isEmpty else { return }
+        openPluginPanel(pluginId: pluginId)
+    }
+
+    func openPluginPanel(pluginId: String) {
+        guard let entry = managed[pluginId],
+              entry.state == .running,
+              entry.capabilities.contains(.uiPanel),
+              entry.clientFD >= 0 else { return }
+        sendJSON(["event": "ui.panel.open", "params": ["plugin_id": pluginId]], to: entry.clientFD)
+    }
+
     private static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
         let ab = Array(a.utf8), bb = Array(b.utf8)
         guard ab.count == bb.count else { return false }
@@ -980,6 +1177,10 @@ final class PluginSupervisor {
                     faultReason: m.faultReason,
                     statusBarText: m.statusBarSegment?.sanitizedText,
                     cardTitle: m.cardSpec?.title,
+                    panelTitle: m.panelSpec?.title,
+                    panelSubtitle: m.panelSpec?.subtitle,
+                    panelSymbol: m.panelSpec?.symbol,
+                    panelMode: m.panelSpec?.resolvedMode.rawValue,
                     lastHeartbeatAt: m.lastHeartbeatAt
                 )
             }

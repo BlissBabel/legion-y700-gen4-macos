@@ -1540,6 +1540,7 @@ final class StatusPopoverController: NSViewController {
         case bootSwitch
         case appearance
         case plugins
+        case pluginDetail(String)
     }
 
     var dismiss: (() -> Void)?
@@ -1571,15 +1572,21 @@ final class StatusPopoverController: NSViewController {
     private lazy var bootSwitchPage = makeBootSwitchPage()
     private lazy var appearancePage = makeAppearancePage()
     private lazy var pluginsPage = makePluginsPage()
+    private lazy var pluginDetailPage = makePluginDetailPage()
 
-    // Home — Plugin Fault Banner & Declarative Plugin Cards
+    // Home — Plugin Fault Banner & Declarative Plugin Cards / Dedicated Panels
     private let pluginFaultStack = NSStackView()
     private let homePluginCardsStack = NSStackView()
+    private lazy var pagePluginPanelsHeader = makeSectionSubheader("插件专属面板", trailing: Theme.label("二级页 / 独立窗口", size: 11, color: .tertiaryLabelColor))
+    private let pagePluginPanelsStack = NSStackView()
     private let pagePluginCardsStack = NSStackView()
+    private let pluginDetailHeaderLabel = Theme.label("插件面板", size: 13.5, weight: .semibold)
+    private let pluginDetailContentStack = NSStackView()
     private var pluginActionBindings: [ObjectIdentifier: (pluginId: String, actionId: String)] = [:]
     private var renderedFaultsCache: [PluginSupervisor.FaultedPluginBanner] = []
     private var renderedHomeCardsCache: [PluginSupervisor.RenderedPluginCard] = []
     private var renderedPageCardsCache: [PluginSupervisor.RenderedPluginCard] = []
+    private var renderedPanelsCache: [PluginSupervisor.RenderedPluginPanel] = []
     private var renderedPendingCountCache: Int = -1
 
     // Home — Permission / Service Alert Banner (only shown when action is needed)
@@ -1742,7 +1749,7 @@ final class StatusPopoverController: NSViewController {
         wc.isActive = true
         stackWidthConstraint = wc
         scroll.documentView = stack
-        for page in [homePage, refreshDetailsPage, advancedPage, displaySleepPage, bootSwitchPage, appearancePage, pluginsPage] {
+        for page in [homePage, refreshDetailsPage, advancedPage, displaySleepPage, bootSwitchPage, appearancePage, pluginsPage, pluginDetailPage] {
             stack.addArrangedSubview(page)
             page.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true
         }
@@ -1829,6 +1836,14 @@ final class StatusPopoverController: NSViewController {
         bootSwitchPage.isHidden = (page != .bootSwitch)
         appearancePage.isHidden = (page != .appearance)
         pluginsPage.isHidden = (page != .plugins)
+        let isPluginDetail: Bool
+        if case .pluginDetail(let pid) = page {
+            isPluginDetail = true
+            renderPluginDetailPage(pluginId: pid)
+        } else {
+            isPluginDetail = false
+        }
+        pluginDetailPage.isHidden = !isPluginDetail
         if page == .advanced { npu.update() }
         if page == .displaySleep { refreshEmbeddedSleepPage() }
         if page == .appearance { refreshAppearancePage(with: lastSnapshot) }
@@ -2882,12 +2897,60 @@ final class StatusPopoverController: NSViewController {
         manageBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
         pagePluginCardsStack.orientation = .vertical
         pagePluginCardsStack.alignment = .leading
+        pagePluginPanelsStack.orientation = .vertical
+        pagePluginPanelsStack.alignment = .leading
+        pagePluginPanelsStack.spacing = 6
+        pagePluginPanelsHeader.isHidden = true
+        pagePluginPanelsStack.isHidden = true
         pagePluginCardsStack.spacing = 6
         return makePageStack([
             makeSubpageHeader("扩展插件", trailing: manageBtn),
+            pagePluginPanelsHeader,
+            pagePluginPanelsStack,
             makeSectionSubheader("已加载插件卡片", trailing: Theme.label("沙箱隔离运行", size: 11, color: .tertiaryLabelColor)),
             pagePluginCardsStack
         ], spacing: 6)
+    }
+
+    private func makePluginDetailPage() -> NSStackView {
+        let back = NSButton(title: "‹ 扩展插件", target: self, action: #selector(openPluginsPage))
+        back.isBordered = false
+        back.font = .systemFont(ofSize: 12.5, weight: .medium)
+        back.contentTintColor = .controlAccentColor
+        let hdr = Theme.row([back, Theme.spacer(), pluginDetailHeaderLabel, Theme.spacer()], spacing: 6)
+        pluginDetailContentStack.orientation = .vertical
+        pluginDetailContentStack.alignment = .leading
+        pluginDetailContentStack.spacing = 6
+        return makePageStack([hdr, pluginDetailContentStack], spacing: 8)
+    }
+
+    private func renderPluginDetailPage(pluginId: String) {
+        for v in pluginDetailContentStack.arrangedSubviews {
+            pluginDetailContentStack.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        guard let panel = PluginSupervisor.shared.panel(for: pluginId) else {
+            pluginDetailHeaderLabel.stringValue = "插件面板"
+            let empty = PanelSection(rows: [Theme.label("该插件已停止或未注册面板内容。", size: 12, color: .secondaryLabelColor)], spacing: 6)
+            pluginDetailContentStack.addArrangedSubview(empty)
+            empty.widthAnchor.constraint(equalTo: pluginDetailContentStack.widthAnchor).isActive = true
+            return
+        }
+        pluginDetailHeaderLabel.stringValue = panel.spec.title
+        let pseudoCard = PluginSupervisor.RenderedPluginCard(
+            pluginId: panel.pluginId,
+            pluginName: panel.pluginName,
+            spec: EldenPluginCardSpec(
+                title: panel.spec.subtitle ?? panel.spec.title,
+                symbol: panel.spec.symbol,
+                placement: "plugins_page",
+                items: panel.spec.items ?? []
+            ),
+            degradedNote: panel.degradedNote
+        )
+        let cardView = buildDeclarativePluginCard(pseudoCard)
+        pluginDetailContentStack.addArrangedSubview(cardView)
+        cardView.widthAnchor.constraint(equalTo: pluginDetailContentStack.widthAnchor).isActive = true
     }
 
     @objc private func openToolboxPlugins() {
@@ -2899,17 +2962,20 @@ final class StatusPopoverController: NSViewController {
         let faults = PluginSupervisor.shared.faultedBanners
         let homeCards = PluginSupervisor.shared.cards(for: .home)
         let pageCards = PluginSupervisor.shared.cards(for: .pluginsPage)
+        let panels = PluginSupervisor.shared.panels
         let pending = PluginSupervisor.shared.pendingCount
         // Skip full view rebuild if declarative state is unchanged (preserves scroll position & zero CPU churn).
         if faults == renderedFaultsCache &&
            homeCards == renderedHomeCardsCache &&
            pageCards == renderedPageCardsCache &&
+           panels == renderedPanelsCache &&
            pending == renderedPendingCountCache {
             return
         }
         renderedFaultsCache = faults
         renderedHomeCardsCache = homeCards
         renderedPageCardsCache = pageCards
+        renderedPanelsCache = panels
         renderedPendingCountCache = pending
 
         pluginActionBindings.removeAll()
@@ -2941,13 +3007,43 @@ final class StatusPopoverController: NSViewController {
         }
         homePluginCardsStack.isHidden = homeCards.isEmpty
 
+        // 2b. Dedicated plugin panels (independent window launchers or dedicated subpages)
+        for v in pagePluginPanelsStack.arrangedSubviews { pagePluginPanelsStack.removeArrangedSubview(v); v.removeFromSuperview() }
+        pagePluginPanelsHeader.isHidden = panels.isEmpty
+        pagePluginPanelsStack.isHidden = panels.isEmpty
+        if !panels.isEmpty {
+            var panelRows: [NSView] = []
+            for p in panels {
+                let icon = Theme.icon(p.spec.symbol ?? "macwindow", size: 14)
+                icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+                let title = Theme.label(p.spec.title, size: 13, weight: .medium)
+                let btnTitle = p.spec.buttonTitle ?? (p.spec.resolvedMode == .subpage ? "进入 ›" : "打开面板")
+                let btn = NSButton(title: btnTitle, target: self, action: #selector(handlePluginPanelOpen(_:)))
+                btn.bezelStyle = .rounded; btn.controlSize = .small
+                pluginActionBindings[ObjectIdentifier(btn)] = (p.pluginId, p.spec.resolvedMode == .subpage ? "__panel_subpage__" : "__panel_window__")
+                let top = Theme.row([icon, title, Theme.spacer(), btn], spacing: 6)
+                if let sub = p.spec.subtitle, !sub.isEmpty {
+                    let subLbl = Theme.label(sub, size: 11.5, color: .secondaryLabelColor)
+                    let box = NSStackView(views: [top, subLbl])
+                    box.orientation = .vertical; box.alignment = .leading; box.spacing = 2
+                    top.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
+                    panelRows.append(box)
+                } else {
+                    panelRows.append(top)
+                }
+            }
+            let panelCard = PanelSection(rows: panelRows, spacing: 8)
+            pagePluginPanelsStack.addArrangedSubview(panelCard)
+            panelCard.widthAnchor.constraint(equalTo: pagePluginPanelsStack.widthAnchor).isActive = true
+        }
+
         // 3. Dedicated plugins subpage cards + pending count indicator
         for v in pagePluginCardsStack.arrangedSubviews { pagePluginCardsStack.removeArrangedSubview(v); v.removeFromSuperview() }
         if pageCards.isEmpty {
             let hint = Theme.label(
                 pending > 0
                     ? "发现 \(pending) 个待信任社区插件，请点击右上角「工具箱管理」审批启用。"
-                    : "暂无分配到此页的插件卡片。可在 Elden 工具箱 → 插件管理中添加社区插件。",
+                    : (panels.isEmpty ? "暂无分配到此页的插件卡片。可在 EldenCenter → 插件管理中添加社区插件。" : "已注册的插件面板请从上方入口进入。"),
                 size: 12, color: .secondaryLabelColor
             )
             hint.maximumNumberOfLines = 3
@@ -2963,13 +3059,18 @@ final class StatusPopoverController: NSViewController {
             }
         }
 
-        let showNav = !pageCards.isEmpty || pending > 0
+        if case .pluginDetail(let activeId) = currentPage {
+            renderPluginDetailPage(pluginId: activeId)
+        }
+
+        let totalEntries = pageCards.count + panels.count
+        let showNav = totalEntries > 0 || pending > 0
         pluginsNavRow.isHidden = !showNav
         if pending > 0 {
             pluginsNavRow.detailText = "\(pending) 个待信任"
             pluginsNavRow.detailColor = .systemOrange
-        } else if !pageCards.isEmpty {
-            pluginsNavRow.detailText = "\(pageCards.count) 个卡片"
+        } else if totalEntries > 0 {
+            pluginsNavRow.detailText = panels.isEmpty ? "\(pageCards.count) 个卡片" : "\(totalEntries) 项"
             pluginsNavRow.detailColor = .secondaryLabelColor
         }
         rebuildNavGrid()
@@ -3086,6 +3187,71 @@ final class StatusPopoverController: NSViewController {
     @objc private func handlePluginFaultRestart(_ sender: NSButton) {
         guard let b = pluginActionBindings[ObjectIdentifier(sender)] else { return }
         PluginSupervisor.shared.resetFaultAndRestart(pluginId: b.pluginId)
+    }
+
+    @objc private func handlePluginPanelOpen(_ sender: NSButton) {
+        guard let b = pluginActionBindings[ObjectIdentifier(sender)] else { return }
+        if b.actionId == "__panel_subpage__" {
+            showPage(.pluginDetail(b.pluginId))
+        } else {
+            dismiss?()
+            PluginSupervisor.shared.openPluginPanel(pluginId: b.pluginId)
+        }
+    }
+
+    func applyPluginSystemControl(_ req: EldenPluginSystemControlRequest) -> Result<Void, EldenPluginSystemControlGate.GateError> {
+        switch req {
+        case .torchSet(let level):
+            let maMap = [0, 80, 220, 450]
+            let ma = maMap[max(0, min(maMap.count - 1, level))]
+            guard IOKitReader.setProperty(ofClass: "Sm8750Torch", key: "sm8750-torch-set", value: NSNumber(value: ma)) else {
+                return .failure(.init(code: "torch_unavailable"))
+            }
+        case .refreshSet(let mode):
+            var dict = loadRefreshConfigDict()
+            dict["mode"] = mode
+            guard saveRefreshConfigDict(dict) else {
+                return .failure(.init(code: "refresh_config_write_failed"))
+            }
+            let daily = (dict["daily_hz"] as? Int) ?? 120
+            DisplayRefreshSync.syncIfNeeded(configMode: mode, dailyHz: daily, userInitiated: true, persist: true)
+            syncRefreshControlsFromDisk()
+        case .performanceSet(let profile):
+            var dict = loadRefreshConfigDict()
+            dict["power_profile"] = profile
+            guard saveRefreshConfigDict(dict) else {
+                return .failure(.init(code: "performance_config_write_failed"))
+            }
+            syncRefreshControlsFromDisk()
+        case .keyboardToggle:
+            HelperSupervisor.shared.toggleKeyboard()
+        case .keyboardShow:
+            HelperSupervisor.shared.startManagedKeyboardIfEligible(show: true)
+        case .keyboardHide:
+            DistributedNotificationCenter.default().postNotificationName(
+                NSNotification.Name("org.elden.EldenKeyboard.hide"), object: nil, userInfo: nil, deliverImmediately: true
+            )
+        case .trackpadToggle:
+            guard !DesktopController.shared.ownsPointer else {
+                return .failure(.init(code: "trackpad_owned_by_desktop"))
+            }
+            if HelperSupervisor.shared.isPadRunning {
+                HelperSupervisor.shared.stopPad()
+            } else {
+                _ = HelperSupervisor.shared.startPad()
+            }
+        case .rotationLock(let locked):
+            CFPreferencesSetAppValue("Locked" as CFString, locked as CFBoolean, "org.erhai.sm8750-rotated" as CFString)
+            CFPreferencesAppSynchronize("org.erhai.sm8750-rotated" as CFString)
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/notifyutil")
+            p.arguments = ["-p", "org.erhai.sm8750-rotated.prefs"]
+            try? p.run()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.update(with: EldenSnapshot.collect())
+        }
+        return .success(())
     }
 
     private func refreshAppearancePage(with s: EldenSnapshot) {
@@ -5807,6 +5973,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         PluginSupervisor.shared.telemetryProvider = { [weak self] in
             self?.lastTelemetrySnapshot.toPluginDictionary() ?? EldenSnapshot.collect().toPluginDictionary()
+        }
+        PluginSupervisor.shared.systemControlHandler = { [weak self] req in
+            guard let self else { return .failure(.init(code: "host_unavailable")) }
+            return self.panelVC.applyPluginSystemControl(req)
         }
         PluginSupervisor.shared.onUIUpdated = { [weak self] in
             guard let self else { return }

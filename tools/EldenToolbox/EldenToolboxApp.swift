@@ -175,8 +175,25 @@ final class ToolboxViewModel: ObservableObject {
         let pid: Int32?
         let statusBarText: String?
         let cardTitle: String?
+        let panelTitle: String?
+        let panelSubtitle: String?
+        let panelSymbol: String?
+        let panelMode: String?
 
         var id: String { plugin.id }
+    }
+
+    var activePluginPanels: [PluginDisplayItem] {
+        plugins.filter { $0.runtimeState == .running && ($0.panelTitle?.isEmpty == false) }
+    }
+
+    func openPluginPanel(_ pluginId: String) {
+        DistributedNotificationCenter.default().postNotificationName(
+            EldenPluginPaths.openPanelNotificationName,
+            object: pluginId,
+            userInfo: nil,
+            deliverImmediately: true
+        )
     }
 
     var plan: AlignmentPlan? {
@@ -339,7 +356,11 @@ final class ToolboxViewModel: ObservableObject {
                 faultReason: rt?.faultReason,
                 pid: rt?.pid,
                 statusBarText: rt?.statusBarText,
-                cardTitle: rt?.cardTitle
+                cardTitle: rt?.cardTitle,
+                panelTitle: rt?.panelTitle,
+                panelSubtitle: rt?.panelSubtitle,
+                panelSymbol: rt?.panelSymbol,
+                panelMode: rt?.panelMode
             )
         }
     }
@@ -559,32 +580,55 @@ private struct ToolboxRootView: View {
 
     var body: some View {
         NavigationSplitView {
-            List(ToolboxSection.allCases, selection: $vm.selectedSection) { sec in
-                HStack(spacing: 8) {
-                    Label(sec.title, systemImage: sec.symbol)
-                    Spacer()
-                    if sec == .tools, let plan = vm.plan, !plan.changes.isEmpty {
-                        Text("\(plan.changes.count)").font(.caption.bold()).foregroundStyle(.orange)
-                    }
-                    if sec == .permissions, let count = vm.snapshot?.actionRequiredPermissions.count, count > 0 {
-                        Text("\(count)")
-                            .font(.caption.bold())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.orange, in: Capsule())
-                    }
-                    if sec == .plugins, vm.pendingOrFaultedPluginCount > 0 {
-                        Text("\(vm.pendingOrFaultedPluginCount)")
-                            .font(.caption.bold())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.purple, in: Capsule())
+            List(selection: $vm.selectedSection) {
+                Section {
+                    ForEach(ToolboxSection.allCases) { sec in
+                        HStack(spacing: 8) {
+                            Label(sec.title, systemImage: sec.symbol)
+                            Spacer()
+                            if sec == .tools, let plan = vm.plan, !plan.changes.isEmpty {
+                                Text("\(plan.changes.count)").font(.caption.bold()).foregroundStyle(.orange)
+                            }
+                            if sec == .permissions, let count = vm.snapshot?.actionRequiredPermissions.count, count > 0 {
+                                Text("\(count)")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange, in: Capsule())
+                            }
+                            if sec == .plugins, vm.pendingOrFaultedPluginCount > 0 {
+                                Text("\(vm.pendingOrFaultedPluginCount)")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Color.purple, in: Capsule())
+                            }
+                        }
+                        .padding(.vertical, 3)
+                        .tag(sec)
                     }
                 }
-                .padding(.vertical, 3)
-                .tag(sec)
+                if !vm.activePluginPanels.isEmpty {
+                    Section("插件面板") {
+                        ForEach(vm.activePluginPanels) { item in
+                            Button {
+                                vm.openPluginPanel(item.id)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Label(item.panelTitle ?? item.plugin.manifest.name, systemImage: item.panelSymbol ?? "macwindow")
+                                    Spacer()
+                                    Image(systemName: "arrow.up.forward.square")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
             .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 205, ideal: 225, max: 255)
@@ -1585,7 +1629,7 @@ private struct PluginsPage: View {
                         }
                     }
 
-                    Text("支持声明能力：telemetry.read（遥测只读）、ui.statusbar（状态栏文本）、ui.card（控制中心原生卡片）、ui.overlay（无焦点浮层）、input.insert_text（非密码框纯文本插入）。")
+                    Text("支持声明能力：telemetry.read（遥测只读）、ui.statusbar（状态栏文本）、ui.card（控制中心卡片）、ui.overlay（无焦点浮层）、ui.panel（专属二级页/独立窗口入口）、input.insert_text（安全文本插入）、hardware.haptic（双马达震动反馈）、system.control（白名单硬件联动）。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -1641,6 +1685,12 @@ private struct PluginItemCard: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                 } else {
+                    if item.runtimeState == .running, let panelTitle = item.panelTitle, !panelTitle.isEmpty {
+                        Button("打开面板") {
+                            vm.openPluginPanel(item.id)
+                        }
+                        .controlSize(.small)
+                    }
                     if item.runtimeState == .faulted {
                         Button("重置并重启") {
                             vm.resetFaultAndRestartPlugin(item)

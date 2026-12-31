@@ -175,3 +175,21 @@ bash plugins/examples/swift-telemetry-card/build.sh --install
 - 收到 `ui.action` 后务必在 **1.5 秒内** 回传确认；如背后需执行耗时操作（例如网络请求或模型加载），推荐先立即回执 `ok: true` 并将按钮/说明文字更新为「处理中…」，完成后再推一次 `ui.card.set` 刷新结果。
 - 优先消费宿主推送的 `telemetry.update`，避免在插件内起高频定时器反复轮询 `ioreg` / `sysctl` 拖慢续航。
 - 欢迎配合第 4 节的 `layout.json` 分享社区主题与个性化布局方案，宿主始终保留完全的视觉与功能自定义自由。
+
+## 7. 扩展能力：`ui.panel` / `hardware.haptic` / `system.control`
+
+除基础 5 项能力外，`EldenCenter`（宿主协议 `3.0.0`）额外提供 3 项受控扩展能力（均须在 `manifest.json` 显式声明并经用户信任审批）：
+
+- **`ui.panel`（专属二级页 / 独立窗口入口）**：
+  - 调用 `ui.panel.set`，参数 `{"title": "我的面板", "subtitle": "可选说明", "symbol": "macwindow", "mode": "window" | "subpage", "items": [...]}`。
+  - `mode: "window"` 时，菜单栏「扩展插件」顶部与 `EldenCenter` 主窗口左侧「插件面板」区都会自动生成入口；用户点击后宿主下发事件 `{"event": "ui.panel.open", "params": {"plugin_id": "..."}}`，插件即可拉起或聚焦自己的原生独立窗口（自动继承宿主隐私权限）。
+  - `mode: "subpage"` 时，点击后直接在菜单栏弹窗内进入该插件的专属二级页面渲染 `items`（最多 16 项）。
+- **`hardware.haptic`（双线性马达触觉反馈）**：
+  - 调用 `hardware.haptic.trigger`，参数 `{"wave": "light"|"medium"|"heavy", "motor": "left"|"right"|"both", "gain": 0..96}`；单插件频控 ≥ 150 ms。
+- **`system.control`（高敏·白名单硬件联动，锁屏硬拦截）**：
+  - 调用 `system.control.invoke`，仅允许以下受控动作（频控 ≥ 250 ms，锁屏或离台状态一律拒绝返回 `control_blocked_lockscreen`）：
+    - `torch.set`：`value` 为 `0..3`（关 / 80mA / 220mA / 450mA）
+    - `refresh.set`：`value` 为 `"auto" | "60" | "90" | "120" | "144" | "165"`
+    - `performance.set`：`value` 为 `"eco" | "balanced" | "performance" | "savage"`
+    - `keyboard.toggle` / `keyboard.show` / `keyboard.hide` / `trackpad.toggle`
+    - `rotation.lock`：`value` 为 `true | false`

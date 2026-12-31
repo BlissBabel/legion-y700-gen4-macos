@@ -287,6 +287,17 @@ struct PluginSystemTestRunner {
                 // Restore normal card for final assertion
                 _ = rpcCall(fd, ["id": "8", "method": "ui.card.set", "params": cardParams])
 
+                // Denied new capabilities (ui.panel, hardware.haptic, system.control) must be rejected when undeclared
+                let pDenied = rpcCall(fd, ["id": "9", "method": "ui.panel.set", "params": ["title": "面板"]])
+                assertEq(pDenied["ok"] as? Bool, false)
+                assertEq(pDenied["error"] as? String, "capability_denied:ui.panel")
+                let hDenied = rpcCall(fd, ["id": "10", "method": "hardware.haptic.trigger", "params": ["wave": "light"]])
+                assertEq(hDenied["ok"] as? Bool, false)
+                assertEq(hDenied["error"] as? String, "capability_denied:hardware.haptic")
+                let cDenied = rpcCall(fd, ["id": "11", "method": "system.control.invoke", "params": ["action": "torch.set", "value": 1]])
+                assertEq(cDenied["ok"] as? Bool, false)
+                assertEq(cDenied["error"] as? String, "capability_denied:system.control")
+
                 // Abruptly close socket and trigger broadcastTelemetry -> host MUST survive without SIGPIPE!
                 Darwin.close(fd)
             }.value
@@ -299,8 +310,90 @@ struct PluginSystemTestRunner {
             assertEq(sup.cards(for: .home).first?.spec.title, "测试卡片")
             assertTrue((sup.cards(for: .home).first?.spec.items.count ?? 0) <= 12)
             sup.stopAll()
+
+            // 6. Pure gate tests for hardware.haptic & system.control (allowlist + lockscreen block)
+            switch EldenPluginHapticGate.validate(wave: "medium", motor: "left", gain: 64) {
+            case .success(let r):
+                assertEq(r.wave, "medium"); assertEq(r.motor, "left"); assertEq(r.gain, 64)
+            case .failure(let e):
+                assertTrue(false, "unexpected haptic failure: \(e.code)")
+            }
+            if case .failure(let e) = EldenPluginHapticGate.validate(wave: "nuclear", motor: "both", gain: 10) {
+                assertEq(e.code, "invalid_haptic_wave")
+            } else { assertTrue(false, "must reject invalid wave") }
+            if case .failure(let e) = EldenPluginHapticGate.validate(wave: "light", motor: "both", gain: 200) {
+                assertEq(e.code, "invalid_haptic_gain")
+            } else { assertTrue(false, "must reject out-of-range gain") }
+
+            if case .failure(let e) = EldenPluginSystemControlGate.validate(action: "torch.set", value: 1, sessionOnConsole: true, screenLocked: true) {
+                assertEq(e.code, "control_blocked_lockscreen")
+            } else { assertTrue(false, "must block system.control when locked") }
+            if case .failure(let e) = EldenPluginSystemControlGate.validate(action: "rm_rf_root", value: true, sessionOnConsole: true, screenLocked: false) {
+                assertEq(e.code, "unsupported_control_action")
+            } else { assertTrue(false, "must reject non-allowlisted action") }
+            if case .success(let req) = EldenPluginSystemControlGate.validate(action: "refresh.set", value: "120", sessionOnConsole: true, screenLocked: false) {
+                assertEq(req, .refreshSet(mode: "120"))
+            } else { assertTrue(false, "must accept valid refresh.set") }
+
+            // 7. Live broker test for ui.panel + hardware.haptic + system.control when declared & approved
+            let fullDir = base.appendingPathComponent("full_caps_user", isDirectory: true)
+            let fullEnvOut = base.appendingPathComponent("full_env.txt")
+            try! FileManager.default.createDirectory(at: fullDir, withIntermediateDirectories: true)
+            let fullScript = "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$ELDEN_PLUGIN_ID\" \"$ELDEN_PLUGIN_TOKEN\" \"$ELDEN_BROKER_SOCK\" > \"\(fullEnvOut.path)\"\nsleep 15\n"
+            _ = makePlugin(root: fullDir, folder: "full_plugin", id: "com.test.full", caps: ["ui.panel", "hardware.haptic", "system.control"], script: fullScript)
+            let fullDisc = EldenPluginDiscovery.discoverAll(builtinDir: adminDir, adminDir: adminDir, userDir: fullDir)
+            var fullStore = EldenPluginTrustStore()
+            fullStore.approveAndEnable(fullDisc[0])
+            let fullTrustURL = base.appendingPathComponent("full_trust.json")
+            try! fullStore.save(to: fullTrustURL)
+
+            let sup2 = PluginSupervisor()
+            sup2.builtinDirOverride = adminDir
+            sup2.adminDirOverride = adminDir
+            sup2.userDirOverride = fullDir
+            sup2.trustStateFileOverride = fullTrustURL
+            sup2.runtimeSnapshotFileOverride = base.appendingPathComponent("full_runtime.json")
+            let sock2 = URL(fileURLWithPath: "/tmp/elden-plugin-full-\(getpid()).sock")
+            defer { try? FileManager.default.removeItem(at: sock2) }
+            sup2.socketURLOverride = sock2
+            var gotHaptic: EldenPluginHapticRequest?
+            var gotControl: EldenPluginSystemControlRequest?
+            sup2.hapticHandler = { req in gotHaptic = req; return true }
+            sup2.systemControlHandler = { req in gotControl = req; return .success(()) }
+            sup2.start()
+
+            let dl2 = Date().addingTimeInterval(3.0)
+            while !FileManager.default.fileExists(atPath: fullEnvOut.path) && Date() < dl2 {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            let p2 = (try! String(contentsOf: fullEnvOut, encoding: .utf8)).trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "|").map(String.init)
+            assertEq(p2.count, 3)
+
+            await Task.detached {
+                let fd = connectUnixSocket(sock2.path)
+                defer { Darwin.close(fd) }
+                let h = rpcCall(fd, ["id": "1", "method": "hello", "params": ["plugin_id": p2[0], "token": p2[1]]])
+                assertEq(h["ok"] as? Bool, true)
+                let ps = rpcCall(fd, ["id": "2", "method": "ui.panel.set", "params": [
+                    "title": "独立控制面板", "subtitle": "自定义窗口入口", "symbol": "macwindow", "mode": "window"
+                ]])
+                assertEq(ps["ok"] as? Bool, true)
+                let hp = rpcCall(fd, ["id": "3", "method": "hardware.haptic.trigger", "params": ["wave": "heavy", "motor": "both", "gain": 80]])
+                assertEq(hp["ok"] as? Bool, true)
+                // Immediate duplicate haptic call must be rate-limited
+                let hpRL = rpcCall(fd, ["id": "4", "method": "hardware.haptic.trigger", "params": ["wave": "light"]])
+                assertEq(hpRL["ok"] as? Bool, false)
+                assertEq(hpRL["error"] as? String, "rate_limited")
+                let sc = rpcCall(fd, ["id": "5", "method": "system.control.invoke", "params": ["action": "torch.set", "value": 2]])
+                assertEq(sc["ok"] as? Bool, true)
+            }.value
+
+            assertEq(sup2.panels.first?.spec.title, "独立控制面板")
+            assertEq(gotHaptic, EldenPluginHapticRequest(wave: "heavy", motor: "both", gain: 80))
+            assertEq(gotControl, .torchSet(level: 2))
+            sup2.stopAll()
         }.value
-        print("PASS: Stage 3 plugin discovery, trust store, input gate, circuit breaker, and Unix socket broker")
+        print("PASS: Stage 3 plugin discovery, trust store, input/haptic/control gates, circuit breaker, ui.panel, and Unix socket broker")
     }
 }
 SWIFT

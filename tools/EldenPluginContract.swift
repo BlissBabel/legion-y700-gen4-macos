@@ -55,6 +55,7 @@ enum EldenPluginPaths {
 
     static let reloadNotificationName = NSNotification.Name("org.elden.PluginSupervisor.reload")
     static let reloadLayoutNotificationName = NSNotification.Name("org.elden.EldenStatus.reloadLayout")
+    static let openPanelNotificationName = NSNotification.Name("org.elden.PluginSupervisor.openPanel")
     static let builtinNamespacePrefix = "org.elden.builtin."
 }
 
@@ -185,7 +186,10 @@ enum EldenPluginCapability: String, Codable, CaseIterable, Hashable, Sendable {
     case uiStatusbar = "ui.statusbar"
     case uiCard = "ui.card"
     case uiOverlay = "ui.overlay"
+    case uiPanel = "ui.panel"
     case inputInsertText = "input.insert_text"
+    case hardwareHaptic = "hardware.haptic"
+    case systemControl = "system.control"
 
     var displayName: String {
         switch self {
@@ -193,12 +197,15 @@ enum EldenPluginCapability: String, Codable, CaseIterable, Hashable, Sendable {
         case .uiStatusbar: return "状态栏项"
         case .uiCard: return "控制中心卡片"
         case .uiOverlay: return "视觉浮层"
+        case .uiPanel: return "独立面板"
         case .inputInsertText: return "文本输入"
+        case .hardwareHaptic: return "震动反馈"
+        case .systemControl: return "系统控制"
         }
     }
 
     var isHighRisk: Bool {
-        self == .inputInsertText
+        self == .inputInsertText || self == .systemControl
     }
 
     var summary: String {
@@ -207,7 +214,10 @@ enum EldenPluginCapability: String, Codable, CaseIterable, Hashable, Sendable {
         case .uiStatusbar: return "在顶部菜单栏显示自定义短文本或图标"
         case .uiCard: return "向控制中心注册声明式指标、开关或按钮卡片"
         case .uiOverlay: return "显示无焦点 HUD 提示或过渡视觉浮层"
+        case .uiPanel: return "在控制中心与 EldenCenter 侧栏注册专属二级页或独立窗口入口"
         case .inputInsertText: return "向非密码输入框插入纯文本（锁屏与密码框强制拦截）"
+        case .hardwareHaptic: return "触发双线性马达轻/中/重触觉反馈（受频控保护）"
+        case .systemControl: return "按白名单联动手电筒、刷新率、性能档位、键盘/触控板与旋转锁（锁屏拦截）"
         }
     }
 }
@@ -417,7 +427,37 @@ struct EldenPluginRuntimeEntry: Codable, Equatable, Sendable {
     let faultReason: String?
     let statusBarText: String?
     let cardTitle: String?
+    let panelTitle: String?
+    let panelSubtitle: String?
+    let panelSymbol: String?
+    let panelMode: String?
     let lastHeartbeatAt: TimeInterval?
+
+    init(
+        id: String,
+        state: EldenPluginRuntimeState,
+        pid: Int32?,
+        faultReason: String?,
+        statusBarText: String?,
+        cardTitle: String?,
+        panelTitle: String? = nil,
+        panelSubtitle: String? = nil,
+        panelSymbol: String? = nil,
+        panelMode: String? = nil,
+        lastHeartbeatAt: TimeInterval?
+    ) {
+        self.id = id
+        self.state = state
+        self.pid = pid
+        self.faultReason = faultReason
+        self.statusBarText = statusBarText
+        self.cardTitle = cardTitle
+        self.panelTitle = panelTitle
+        self.panelSubtitle = panelSubtitle
+        self.panelSymbol = panelSymbol
+        self.panelMode = panelMode
+        self.lastHeartbeatAt = lastHeartbeatAt
+    }
 }
 
 struct EldenPluginRuntimeSnapshot: Codable, Equatable, Sendable {
@@ -489,6 +529,29 @@ struct EldenPluginOverlaySpec: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case title, subtitle, symbol
         case durationMs = "duration_ms"
+    }
+}
+
+enum EldenPluginPanelMode: String, Codable, Sendable {
+    case window
+    case subpage
+}
+
+struct EldenPluginPanelSpec: Codable, Equatable, Sendable {
+    let title: String
+    let subtitle: String?
+    let symbol: String?
+    let mode: String? // "window" | "subpage"
+    let buttonTitle: String?
+    let items: [EldenPluginUIItem]?
+
+    enum CodingKeys: String, CodingKey {
+        case title, subtitle, symbol, mode, items
+        case buttonTitle = "button_title"
+    }
+
+    var resolvedMode: EldenPluginPanelMode {
+        EldenPluginPanelMode(rawValue: mode ?? "window") ?? .window
     }
 }
 
@@ -637,5 +700,103 @@ enum EldenPluginInputGate {
             return .failure(GateError(code: "empty_text"))
         }
         return .success(cleaned)
+    }
+}
+
+/// Pure, testable validation gate for `hardware.haptic`.
+struct EldenPluginHapticRequest: Equatable, Sendable {
+    let wave: String   // "light" | "medium" | "heavy"
+    let motor: String  // "left" | "right" | "both"
+    let gain: Int      // 0 = preset default, or 1...96
+}
+
+enum EldenPluginHapticGate {
+    struct GateError: Error, Equatable {
+        let code: String
+    }
+
+    static let allowedWaves: Set<String> = ["light", "medium", "heavy"]
+    static let allowedMotors: Set<String> = ["left", "right", "both"]
+
+    static func validate(wave: String?, motor: String?, gain: Int?) -> Result<EldenPluginHapticRequest, GateError> {
+        let w = (wave ?? "light").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard allowedWaves.contains(w) else {
+            return .failure(GateError(code: "invalid_haptic_wave"))
+        }
+        let m = (motor ?? "both").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard allowedMotors.contains(m) else {
+            return .failure(GateError(code: "invalid_haptic_motor"))
+        }
+        let g = gain ?? 0
+        guard g >= 0 && g <= 96 else {
+            return .failure(GateError(code: "invalid_haptic_gain"))
+        }
+        return .success(EldenPluginHapticRequest(wave: w, motor: m, gain: g))
+    }
+}
+
+/// Pure, testable strict-allowlist security gate for `system.control`.
+enum EldenPluginSystemControlRequest: Equatable, Sendable {
+    case torchSet(level: Int)             // 0...3 (off / 80mA / 220mA / 450mA)
+    case refreshSet(mode: String)         // "auto" | "60" | "90" | "120" | "144" | "165"
+    case performanceSet(profile: String)  // "eco" | "balanced" | "performance" | "savage"
+    case keyboardToggle
+    case keyboardShow
+    case keyboardHide
+    case trackpadToggle
+    case rotationLock(locked: Bool)
+}
+
+enum EldenPluginSystemControlGate {
+    struct GateError: Error, Equatable {
+        let code: String
+    }
+
+    static let allowedRefreshModes: Set<String> = ["auto", "60", "90", "120", "144", "165"]
+    static let allowedProfiles: Set<String> = ["eco", "balanced", "performance", "savage"]
+
+    static func validate(
+        action: String,
+        value: Any?,
+        sessionOnConsole: Bool,
+        screenLocked: Bool
+    ) -> Result<EldenPluginSystemControlRequest, GateError> {
+        guard sessionOnConsole && !screenLocked else {
+            return .failure(GateError(code: "control_blocked_lockscreen"))
+        }
+        switch action.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "torch.set":
+            guard let level = value as? Int, (0...3).contains(level) else {
+                return .failure(GateError(code: "invalid_torch_level"))
+            }
+            return .success(.torchSet(level: level))
+        case "refresh.set":
+            guard let mode = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  allowedRefreshModes.contains(mode) else {
+                return .failure(GateError(code: "invalid_refresh_mode"))
+            }
+            return .success(.refreshSet(mode: mode))
+        case "performance.set":
+            guard let profile = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  allowedProfiles.contains(profile) else {
+                return .failure(GateError(code: "invalid_performance_profile"))
+            }
+            return .success(.performanceSet(profile: profile))
+        case "keyboard.toggle":
+            return .success(.keyboardToggle)
+        case "keyboard.show":
+            return .success(.keyboardShow)
+        case "keyboard.hide":
+            return .success(.keyboardHide)
+        case "trackpad.toggle":
+            return .success(.trackpadToggle)
+        case "rotation.lock":
+            guard let locked = value as? Bool else {
+                return .failure(GateError(code: "invalid_rotation_lock"))
+            }
+            return .success(.rotationLock(locked: locked))
+        default:
+            return .failure(GateError(code: "unsupported_control_action"))
+        }
     }
 }
