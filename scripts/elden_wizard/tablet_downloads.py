@@ -79,6 +79,12 @@ def auto_mirror_candidates(current: str, *, dependency: bool = False, allow_offi
     return ordered
 
 
+def require_prebuilt_assets(tag: str, assets: dict[str, dict]) -> None:
+    """An indexed release may still be syncing individual files."""
+    for name in releases.PREBUILT_REQUIRED_FILES:
+        network.official_asset(tag, assets, name)
+
+
 def probe_fastest_mirror(
     state: WizardState,
     *,
@@ -107,9 +113,7 @@ def probe_fastest_mirror(
                 )
                 with opener.open(req, timeout=timeout_s) as resp:
                     chosen, assets = network.official_release(json.loads(resp.read(4 << 20)), tag)
-                # A newly published release can be indexed before its files are ready.
-                for name in releases.PREBUILT_REQUIRED_FILES:
-                    network.official_asset(chosen, assets, name)
+                require_prebuilt_assets(chosen, assets)
                 return mode, True, int((time.monotonic() - t0) * 1000)
             url = network.rewrite_github_url(base_url, mode, state.custom_mirror_prefix)
             req = urllib.request.Request(url, headers={"User-Agent": "elden-self-update/1.0"})
@@ -181,8 +185,9 @@ def make_gui_download_progress_cb(filename: str) -> Callable[[int, int], None] |
 
 
 class DownloadFailure(RuntimeError):
-    def __init__(self, mode: str, cause: Exception):
+    def __init__(self, mode: str, cause: Exception, *, retryable: bool = True):
         self.mode = mode
+        self.retryable = retryable
         super().__init__(str(cause))
 
 
@@ -224,7 +229,7 @@ def with_consent(
                 if dependency:
                     state.mirror_mode = orig_mode
                 return result
-            except (PermissionError, FileNotFoundError, IsADirectoryError):
+            except (DownloadFailure, PermissionError, FileNotFoundError, IsADirectoryError):
                 if dependency:
                     state.mirror_mode = orig_mode
                 raise
@@ -247,7 +252,7 @@ def with_consent(
         other = "direct" if mode == "official" else "official"
     try:
         return operation()
-    except (PermissionError, FileNotFoundError, IsADirectoryError):
+    except (DownloadFailure, PermissionError, FileNotFoundError, IsADirectoryError):
         raise
     except Exception as exc:
         if mode == "offline" or not confirm_switch(mode, other, exc):
@@ -255,6 +260,9 @@ def with_consent(
     state.mirror_mode = other
     try:
         return operation()
+    except DownloadFailure:
+        state.mirror_mode = mode
+        raise
     except Exception as exc:
         state.mirror_mode = mode
         raise DownloadFailure(other, exc) from exc
@@ -267,6 +275,7 @@ class TabletDownloads:
     def __init__(self, tag: str | None):
         self.tag = tag or "latest"
         self.assets: dict[str, dict] | None = None
+        self.sums_sha256: str | None = None
 
     def resolve(self, state: WizardState, name: str, expected: str | None = None) -> tuple[str, str | None]:
         if state.mirror_mode != "official":
@@ -285,6 +294,8 @@ class TabletDownloads:
     def metadata(self, state: WizardState) -> tuple[str, str, dict, dict]:
         opener = network._build_url_opener(state)
         url, sha = self.resolve(state, "PREBUILT-SHA256SUMS")
+        if state.mirror_mode == "official" and self.assets is not None:
+            require_prebuilt_assets(self.tag, self.assets)
         with opener.open(urllib.request.Request(url, headers={"User-Agent": "elden-self-update/1.0"}),
                          timeout=15) as response:
             body = response.read(32768)
@@ -292,6 +303,10 @@ class TabletDownloads:
         if sha and digest != sha:
             raise ValueError("官网镜像校验清单摘要不符。")
         expected = releases.parse_prebuilt_sums(body.decode("utf-8"))
+        # Pin before the next request: retrying the manifest must not change builds.
+        if self.sums_sha256 is not None and digest != self.sums_sha256:
+            raise DownloadFailure(state.mirror_mode, ValueError("换源后版本校验清单发生变化，请重新检查更新。"), retryable=False)
+        self.sums_sha256 = digest
         manifest = "prebuilt-manifest.json"
         target, sha = self.resolve(state, manifest, expected[manifest])
         req = urllib.request.Request(target, headers={"User-Agent": "elden-self-update/1.0"})

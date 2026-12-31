@@ -184,9 +184,17 @@ struct TestEldenToolbox {
             "--check-only", String(previewJSON)
         ])
         let fallback = try SystemRelease.decode(result)
-        precondition(fallback.transferSource(selected: .official) == .direct)
-        precondition(fallback.transferSource(selected: .configured) == .configured)
-        precondition(release.transferSource(selected: .official) == .official)
+        precondition(fallback.initialSource(for: .configured) == .configured)
+        precondition(release.initialSource(for: .official) == .official)
+        var selected = fallback.initialSource(for: .official)
+        for expected in [UpdateSource.direct, .official, .direct] {
+            precondition(selected.arguments == ["--mirror", expected.rawValue])
+            let failure = OtaErrorDiagnosis.diagnose(
+                exitCode: 69, rawMessage: "timeout", currentSource: selected, stagedReady: false
+            )
+            guard case let .switchMirror(next) = failure.primaryAction else { fatalError("Missing retry source") }
+            selected = next
+        }
         do {
             _ = try await SystemUpdate.runQuickCommand("/bin/sh", [
                 "-c", "echo progress; echo retry >&2; echo 'official: timeout' >&2; exit 69", "--check-only"

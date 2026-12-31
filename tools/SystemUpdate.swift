@@ -16,13 +16,9 @@ struct SystemRelease: Decodable, Sendable {
     let otaRevision: String?
     let menuRepairAvailable: Bool?
 
-    func transferSource(selected: UpdateSource) -> UpdateSource {
-        // A legacy stable-only site can discover a preview via GitHub. Carry
-        // that choice through both phases without changing the saved source.
-        if selected == .official, isPrerelease == true, mirrorMode == UpdateSource.direct.rawValue {
-            return .direct
-        }
-        return selected
+    func initialSource(for requested: UpdateSource) -> UpdateSource {
+        guard requested != .configured else { return .configured }
+        return mirrorMode.flatMap(UpdateSource.init(rawValue:)) ?? requested
     }
 
     func blocker(expectedUpdater: String?) -> String? {
@@ -441,14 +437,15 @@ private final class OtaUpdateViewModel: ObservableObject {
         }
     }
 
-    func startCheck(expectedUpdater: String?, finished: @escaping (SystemRelease?) -> Void) {
+    func startCheck(source: UpdateSource = .selected, expectedUpdater: String?, finished: @escaping (SystemRelease?) -> Void) {
         if isBusy {
             finished(nil)
             return
         }
         self.expectedUpdater = expectedUpdater
         self.completionHandler = finished
-        self.selectedSource = UpdateSource.selected
+        self.release = nil
+        self.selectedSource = source
         self.includePrerelease = UpdateSource.includePrerelease
         self.repairMenuMode = false
         self.stagedReady = false
@@ -468,11 +465,8 @@ private final class OtaUpdateViewModel: ObservableObject {
             : "正在从「\(selectedSource.title)」获取最新发布清单"
 
         activeTask?.cancel()
-        activeTask = Task { [weak self] in
-            await self?.performCheck(
-                source: self?.selectedSource ?? .configured,
-                includePrerelease: self?.includePrerelease ?? false
-            )
+        activeTask = Task { [weak self, includePrerelease] in
+            await self?.performCheck(source: source, includePrerelease: includePrerelease)
         }
     }
 
@@ -480,7 +474,6 @@ private final class OtaUpdateViewModel: ObservableObject {
         UpdateSource.includePrerelease = enabled
         includePrerelease = enabled
         guard !isBusy else { return }
-        release = nil
         startCheck(expectedUpdater: expectedUpdater) { _ in }
     }
 
@@ -543,6 +536,7 @@ private final class OtaUpdateViewModel: ObservableObject {
             }
             checked = decoded
             self.release = decoded
+            selectedSource = decoded.initialSource(for: source)
             if let label = decoded.activeMirrorLabel, !label.isEmpty {
                 self.activeMirrorLabel = label
             } else if let modeStr = decoded.mirrorMode, let resolved = UpdateSource(rawValue: modeStr) {
@@ -592,6 +586,7 @@ private final class OtaUpdateViewModel: ObservableObject {
         warnings = []
         logs = []
         activeDownload = nil
+        activeMirrorLabel = ""
         lastStructuredError = nil
         stageHeadline = repairMenu ? "准备修复启动菜单…" : "开始准备系统更新…"
         stageDetail = "正在启动本机校验与下载流程（免终端、免密码）"
@@ -600,7 +595,7 @@ private final class OtaUpdateViewModel: ObservableObject {
             phase = .running
         }
 
-        let chosenSource = release.transferSource(selected: selectedSource)
+        let chosenSource = selectedSource
         let wantUefi = updateUefi
         activeTask?.cancel()
         activeTask = Task { [weak self] in
@@ -609,10 +604,10 @@ private final class OtaUpdateViewModel: ObservableObject {
     }
 
     func retryWithSource(_ source: UpdateSource) {
-        selectedSource = source
         if release == nil {
-            startCheck(expectedUpdater: expectedUpdater) { _ in }
+            startCheck(source: source, expectedUpdater: expectedUpdater) { _ in }
         } else {
+            selectedSource = source
             beginInstall(repairMenu: repairMenuMode)
         }
     }
@@ -627,7 +622,7 @@ private final class OtaUpdateViewModel: ObservableObject {
         activeTask?.cancel()
         activeTask = Task { [weak self] in
             guard let self else { return }
-            await runPrivilegedApply(source: release?.transferSource(selected: selectedSource) ?? selectedSource)
+            await runPrivilegedApply(source: selectedSource)
         }
     }
 

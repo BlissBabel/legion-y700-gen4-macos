@@ -369,48 +369,48 @@ def newest_channel_release(rows: list, *, official: bool = False) -> tuple[str, 
     return (stable, False) if stable else None
 
 
+def read_release_index(opener, url: str) -> Any:
+    """Discovery is best effort. Download and verification failures propagate separately."""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "elden-self-update/1.0",
+        "Accept": "application/json" if url == network.OFFICIAL_INDEX else "application/vnd.github+json",
+    })
+    try:
+        with opener.open(req, timeout=8) as resp:
+            return json.loads(resp.read(4 << 20))
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+
+
 def resolve_latest_prerelease_tag(state: WizardState) -> tuple[str, bool]:
     """Prefer structured channel metadata over the legacy HTML fallback."""
-    def upstream_choice(tag: str, preview: bool) -> tuple[str, bool]:
-        # A legacy official index cannot serve a preview discovered only via
-        # GitHub. Restore the direct path for this check, including non-TTY GUIs.
-        if preview and state.mirror_mode == "official" and not tablet_downloads.auto_mirror_enabled():
-            state.mirror_mode = "direct"
-        return tag, preview
-
     opener = network._build_url_opener(state)
+    auto = tablet_downloads.auto_mirror_enabled()
+    official = state.mirror_mode == "official"
+    index = None
+    if official or (auto and state.mirror_mode not in ("proxy", "custom", "offline")):
+        index = read_release_index(opener, network.OFFICIAL_INDEX)
+    mirrored = newest_channel_release(index.get("releases"), official=True) if isinstance(index, dict) else None
     api_url = f"https://api.github.com/repos/{network.GITHUB_REPO}/releases?per_page=10"
-    sources = [api_url]
-    if state.mirror_mode == "official":
-        sources.insert(0, network.OFFICIAL_INDEX)
-    elif tablet_downloads.auto_mirror_enabled() and state.mirror_mode not in ("proxy", "custom", "offline"):
-        sources.append(network.OFFICIAL_INDEX)
-    mirrored_stable = None
-    for url in sources:
-        try:
-            official = url == network.OFFICIAL_INDEX
-            req = urllib.request.Request(url, headers={
-                "User-Agent": "elden-self-update/1.0",
-                "Accept": "application/json" if official else "application/vnd.github+json",
-            })
-            with opener.open(req, timeout=8) as resp:
-                payload = json.loads(resp.read(4 << 20))
-            choice = newest_channel_release(payload.get("releases") if official else payload, official=official)
-            if choice:
-                # A site may already mark its stable release explicitly while
-                # the first preview is still syncing. Keep stable as fallback.
-                if official and not choice[1]:
-                    mirrored_stable = choice
-                    continue
-                if mirrored_stable and (not choice[1] or channel_version(choice[0]) <= channel_version(mirrored_stable[0])):
-                    return mirrored_stable
-                return choice if official else upstream_choice(*choice)
-        except (OSError, http.client.HTTPException, ValueError, AttributeError):
-            continue
-    if mirrored_stable:
-        return mirrored_stable
+    upstream = newest_channel_release(read_release_index(opener, api_url))
 
-    # Fallback: mirrored GitHub releases page HTML (rotates across all mirrors so China users work reliably)
+    # The same tag can be promoted while the mirror still marks it as a preview.
+    choices = [release for release in (mirrored, upstream) if release]
+    if choices:
+        tag, preview = max(choices, key=lambda release: (channel_version(release[0]), not release[1]))
+    else:
+        tag, preview = latest_tag_from_html(state, opener), True
+
+    if official and not auto:
+        try:
+            tablet_downloads.require_prebuilt_assets(*network.official_release(index, tag))
+        except ValueError:
+            state.mirror_mode = "direct"
+    return tag, preview
+
+
+def latest_tag_from_html(state: WizardState, opener) -> str:
+    """Legacy GitHub pages expose the tag without structured channel metadata."""
     html_modes = (
         tablet_downloads.auto_mirror_candidates(state.mirror_mode, dependency=True)
         if tablet_downloads.auto_mirror_enabled()
@@ -428,7 +428,7 @@ def resolve_latest_prerelease_tag(state: WizardState) -> tuple[str, bool]:
                 html = resp.read(2 << 20).decode("utf-8", errors="ignore")
             match = re.search(r"/releases/tag/(v[0-9]+(?:\.[0-9]+)*-elden)", html)
             if match:
-                return upstream_choice(match.group(1), True)
+                return match.group(1)
         except (OSError, http.client.HTTPException, ValueError):
             continue
     raise RuntimeError("未能从 GitHub 及加速镜像发现可用的测试版 Release，请检查网络或稍后重试。")
@@ -449,18 +449,9 @@ def check_remote_release(
     if tag is None and include_prerelease:
         rel_tag, is_prerelease = resolve_latest_prerelease_tag(state)
     elif tag is None and state.mirror_mode in ("direct", "proxy"):
-        try:
-            opener = network._build_url_opener(state)
-            req = urllib.request.Request(
-                network.GITHUB_API_LATEST,
-                headers={"User-Agent": "elden-self-update/1.0", "Accept": "application/vnd.github+json"},
-            )
-            with opener.open(req, timeout=10) as resp:
-                rel = json.loads(resp.read().decode("utf-8"))
-            if rel.get("tag_name"):
-                rel_tag = rel["tag_name"]
-        except Exception:
-            pass
+        rel = read_release_index(network._build_url_opener(state), network.GITHUB_API_LATEST)
+        if isinstance(rel, dict) and rel.get("tag_name"):
+            rel_tag = rel["tag_name"]
 
     if tablet_downloads.auto_mirror_enabled():
         # Legacy GUI clients merge stdout and stderr. The check result already
@@ -472,8 +463,10 @@ def check_remote_release(
             report=False,
         )
 
+    client = tablet_downloads.TabletDownloads(rel_tag)
+
     def fetch():
-        return tablet_downloads.TabletDownloads(rel_tag).metadata(state)
+        return client.metadata(state)
 
     used_url, sums_sha, expected, remote = (
         tablet_downloads.with_consent(state, fetch, report=False)
@@ -486,7 +479,7 @@ def check_remote_release(
     awaiting_restart = bool(session and pending.is_file() and pending.read_text() == session)
     available = not awaiting_restart and local_sums_sha != sums_sha and not same_system_payload(expected, remote)
     blocker = migration_blocker(remote, probe_live_tablet_root_disk()) if available else None
-    release_tag = remote.get("release_tag", rel_tag)
+    release_tag = remote.get("release_tag", client.tag)
     return {
         "release_tag": release_tag,
         "is_prerelease": is_prerelease,
@@ -1336,9 +1329,11 @@ def main(argv: list[str] | None = None) -> int:
                     raise RuntimeError("已有系统更新正在进行，请等待完成。") from None
                 return run_self_update(args)
     except tablet_downloads.DownloadFailure as exc:
-        emit_gui_event("error", code=69, mode=exc.mode, message=str(exc))
+        # Exit 69 offers another mirror in the GUI. A changed release needs a fresh check.
+        code = 69 if exc.retryable else 1
+        emit_gui_event("error", code=code, mode=exc.mode, message=str(exc))
         print(f"{exc.mode}: {exc}", file=sys.stderr)
-        return 69  # SystemUpdate.swift offers a switch only for transfer failures.
+        return code
     except Exception as exc:
         emit_gui_event("error", code=1, message=str(exc))
         print(f"FAIL: {exc}", file=sys.stderr)
