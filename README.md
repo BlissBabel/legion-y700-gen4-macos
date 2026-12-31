@@ -8,7 +8,7 @@
 
 **免解 Bootloader · 保留原厂绿锁 · 多版 ZUXOS 自动兼容 · 随时一键无损回原厂安卓**
 
-[English](README.en.md) · [核心亮点](#为什么装它) · [功能支持一览](#支持状态分模块完整展示) · [配套工具](#好用的配套小工具) · [快速上手](#怎么上手) · [首次安装](docs/FIRST_INSTALL.md) · [多系统教程](docs/MULTI_OS_GUIDE.zh.md) · [其他代数](#其他代数支持说明) · [任务看板](https://github.com/users/chenyuhao0628/projects/1) · [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [排错与黑匣子](docs/TROUBLESHOOTING.md) · [交流群：1139398175](#社区交流与反馈)
+[English](README.en.md) · [小白指南](docs/BEGINNER_GUIDE.md) · [核心亮点](#为什么装它) · [功能支持一览](#支持状态分模块完整展示) · [配套工具](#好用的配套小工具) · [快速上手](#怎么上手) · [首次安装](docs/FIRST_INSTALL.md) · [多系统教程](docs/MULTI_OS_GUIDE.zh.md) · [其他代数](#其他代数支持说明) · [任务看板](https://github.com/users/chenyuhao0628/projects/1) · [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases) · [排错与黑匣子](docs/TROUBLESHOOTING.md) · [交流群：1139398175](#社区交流与反馈)
 
 <table>
   <tr>
@@ -120,21 +120,18 @@
 
 ## 开始前需要准备什么？
 
-- 一台 **联想拯救者 Y700 四代（`TB322FC`）** 与一根支持数据传输的 USB-C 线；
-- 一台电脑（**Mac 或 Linux / WSL2(KVM) 均可直接用预编译套装本地组装，免 Docker / Xcode / KDK 与源码编译**；Windows 也可配合 WSL2(KVM) / 云 Linux 或后续机内安装器完成）；
-- **关于容量、槽位与系统版本（已去硬编码）**：
-  - **12+256 / 16+512 / 16+1TB 与 A/B 槽通用**：前 15 个保护分区一致，首次安装用 `scripts/elden_gpt_carve.py` 自动切分；B 槽传入 `--slot b --gpt4 <原厂gpt_main4.bin>` 即可。
-  - **多版 ZUXOS 自动识别**：本机正版联想固件自动按证书链放行；`.259`/`.358` 等高版本优先推荐免降级 LUN4 重签方案（见 [首次安装指南](docs/FIRST_INSTALL.md) 与 [排错指南](docs/TROUBLESHOOTING.md#avb-rollback-index)），亦支持已解锁 BL。
-- 动手前备份本机原厂 `boot_a`（或 `boot_b`）、`vbmeta_a` 和分区表，刷写时保持电量 ≥ 50%；脚本写盘前会自动拦截危险操作，严防误碰原厂保护分区。
+- **Y700 四代（`TB322FC`）** + 数据线 + 一台电脑（**Win/Mac/Linux 通用**，新手直接走独立图形向导，免 Docker/Xcode/源码编译）；
+- **多容量 / A/B 槽 / 多版 ZUXOS 全兼容**：12+256 / 16+512 / 16+1TB 与 A/B 槽自动适配；支持免解 BL 留绿锁（`.259`/`.358` 支持免降级重签，详见 [小白指南](docs/BEGINNER_GUIDE.md) / [首次安装](docs/FIRST_INSTALL.md)），亦支持已解锁 BL；
+- 动手前备份原厂引导与分区表，电量 ≥ 50%，脚本与向导均内置防误写保护。
 
 ---
 
 ## 怎么上手？
 
-### 方式一（推荐 · 图形化向导）：双击一步一步完成
+### 方式一（推荐 · 普通玩家零命令行）：看 [小白指南](docs/BEGINNER_GUIDE.md) 直接下图形向导
 
-- **全平台图形向导**：Mac 双击 **[`Elden一键向导.command`](Elden一键向导.command)**、Windows 双击 **[`Elden一键向导.bat`](Elden一键向导.bat)**、Linux 运行 `python3 elden_gui.py`（加 `--cli` 切终端版）。已内置公开 AOSP 绿锁密钥免下载，支持实时 9008 检测、文件弹窗选路径、滑块调单/双/三系统比例、加速源测速与一键还原。
-- **零门槛装机路线**：在图形向导第 1 步直接选**「平板 3K 触控安装器（6 秒刷入）」**（Win/Mac/Linux 通用，免装 WSL2 与手动提固件），刷入后在平板屏幕选单/双/三系统并调比例、连 Wi-Fi 全自动装齐！
+- **Windows 新装**到 [Releases](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest) 只下 **`EldenWizard-Windows-x64.zip`**，**Mac（M 芯片）**只下 **`EldenWizard-macOS-arm64.zip`**，**老用户升级**只下 **`EldenToolbox-*-macos-arm64.zip`**（其余 `.img`/`.tar.zst` 自动拉取，不用手动下）。
+- 解压打开点**「给新平板装系统」**（支持 `.259`/`.358` 自动免降级、WinUSB 一键切驱动、测速与一键还原），6 秒刷入 3K 触控安装器，平板连 Wi-Fi 全自动装齐！源码版也可运行 `Elden一键向导.command`/`.bat` 或 `python3 elden_gui.py`。
 
 ### 方式二：交给 AI 助手带你完成
 
