@@ -2365,6 +2365,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                                     nine: model.usesNineSize, previewHeight: previewHeight)
     }
     private var trustPollTimer: Timer?
+    private var sessionUnlockTimer: Timer?
     private var screenLocked: Bool = false
     private var lockPanel = LockPanelPolicy()
 
@@ -2398,6 +2399,9 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
     private var focus = FocusPolicy<AXUIElement>()
     private var focusTimer: Timer?
+    private var clickMonitor: Any?
+    private var pendingClickFollowUp: DispatchWorkItem?
+    private var retap = RetapTracker<AXUIElement>()
     private var checking = false
     private var epoch = 0
     private var target: NSRunningApplication?
@@ -2407,9 +2411,79 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private var sessionInactive = false
     private var sleeping: Bool { displayAsleep || sessionInactive }
 
+    private func cgPoint(fromAppKit pt: NSPoint) -> CGPoint {
+        let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? NSScreen.main?.frame.maxY ?? 0
+        return CGPoint(x: pt.x, y: primaryMaxY - pt.y)
+    }
+
+    private func isPointInsideOwnPanels(_ appKitPoint: NSPoint) -> Bool {
+        if let p = panel, p.isVisible && p.frame.contains(appKitPoint) { return true }
+        if let g = gripPanel, g.isVisible && g.frame.contains(appKitPoint) { return true }
+        if let pill = lockPillPanel, pill.isVisible && pill.frame.contains(appKitPoint) { return true }
+        if let win = settings, win.isVisible && win.frame.contains(appKitPoint) { return true }
+        return false
+    }
+
+    private func cancelClickFollowUp(clearRetap: Bool = false) {
+        pendingClickFollowUp?.cancel()
+        pendingClickFollowUp = nil
+        if clearRetap {
+            retap.clear()
+        }
+    }
+
+    private func scheduleClickFollowUp() {
+        pendingClickFollowUp?.cancel()
+        let ticket = epoch
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.epoch == ticket,
+                      !self.sleeping, !self.screenLocked,
+                      self.autoEnabled, !self.panel.isVisible else { return }
+                self.pendingClickFollowUp = nil
+                self.checkFocus()
+            }
+        }
+        pendingClickFollowUp = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14, execute: work)
+    }
+
+    private func updateSessionUnlockTimer() {
+        if screenLocked && !sleeping {
+            guard sessionUnlockTimer == nil else { return }
+            let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.sleeping || !self.screenLocked {
+                        self.sessionUnlockTimer?.invalidate()
+                        self.sessionUnlockTimer = nil
+                    } else if !Self.isLoginWindowOrLockedSession() {
+                        NSLog("[EldenKeyboard] Session unlocked/logged-in; reconciling focus state")
+                        self.onScreenUnlocked()
+                    }
+                }
+            }
+            timer.tolerance = 0.1
+            RunLoop.main.add(timer, forMode: .default)
+            sessionUnlockTimer = timer
+        } else {
+            sessionUnlockTimer?.invalidate()
+            sessionUnlockTimer = nil
+        }
+    }
+
+    @objc private func activeApplicationChanged(_ notification: Notification) {
+        if screenLocked && !Self.isLoginWindowOrLockedSession() {
+            onScreenUnlocked()
+        }
+        guard !sleeping, !screenLocked, autoEnabled || panel.isVisible else { return }
+        checkFocus()
+    }
+
     private func resetFocus() {
         shortcutPress.stop()
         epoch &+= 1
+        cancelClickFollowUp(clearRetap: true)
         lastEditor = nil
         model.clear()
         target = nil
@@ -2433,6 +2507,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             refreshKeyboards()
             if !Self.isLoginWindowOrLockedSession() { onScreenUnlocked() }
         }
+        updateSessionUnlockTimer()
     }
 
     private func startFocusChecks() {
@@ -2447,6 +2522,33 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                      NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             center.addObserver(self, selector: #selector(focusActivityChanged(_:)), name: name, object: nil)
         }
+        center.addObserver(self, selector: #selector(activeApplicationChanged(_:)),
+                           name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] _ in
+            let loc = NSEvent.mouseLocation
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.screenLocked && !Self.isLoginWindowOrLockedSession() {
+                    self.onScreenUnlocked()
+                }
+                guard !self.sleeping, !self.screenLocked,
+                      self.autoEnabled || self.panel.isVisible else { return }
+                if self.isPointInsideOwnPanels(loc) { return }
+                if self.autoEnabled && !self.panel.isVisible && !self.externalConnected {
+                    self.retap.recordClick(at: self.cgPoint(fromAppKit: loc),
+                                           now: ProcessInfo.processInfo.systemUptime)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+                    self?.checkFocus()
+                }
+                if self.autoEnabled && !self.panel.isVisible && !self.externalConnected {
+                    self.scheduleClickFollowUp()
+                }
+            }
+        }
+        trusted = AXIsProcessTrusted()
+        headerBar.refreshTrustState()
+        updateIcon()
         let timer = Timer(timeInterval: 0.15, target: self, selector: #selector(checkFocus), userInfo: nil, repeats: true)
         timer.tolerance = 0.02
         RunLoop.main.add(timer, forMode: .default)
@@ -2465,6 +2567,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         if trusted != allowed {
             trusted = allowed
             headerBar.refreshTrustState()
+            updateIcon()
             if !allowed { resetFocus() }
             if CommandLine.arguments.contains("--input-status"),
                var status = UserDefaults.standard.dictionary(forKey: "LastInputStatus") {
@@ -2489,11 +2592,18 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         let auto = autoEnabled
         let currentProbe = probe
         let ticket = epoch
+        let retapCandidate = retap.activeCandidate(now: ProcessInfo.processInfo.systemUptime)
         checking = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var nextProbe = currentProbe
             let result = nextProbe.sample(pid, bundle: bundle, auto: auto)
-            DispatchQueue.main.async { [weak self, nextProbe] in
+            var hitRetap = false
+            if case .editor(let item, _) = result, let candidate = retapCandidate {
+                hitRetap = matchesRetapPoint(candidate.point, frame: item.elementFrame()) {
+                    item.containsHitTestPoint(candidate.point)
+                }
+            }
+            DispatchQueue.main.async { [weak self, nextProbe, hitRetap, retapCandidate] in
                 guard let self else { return }
                 self.checking = false
                 guard self.epoch == ticket, !self.sleeping, !self.screenLocked,
@@ -2516,6 +2626,11 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                     self.lastEditor = editor
                 }
                 guard self.autoEnabled, !self.externalConnected else { return }
+                if let candidate = retapCandidate, let editor,
+                   self.retap.consumeIfValid(candidate: candidate, hitEditor: hitRetap, sampled: editor,
+                                             policy: self.focus, now: ProcessInfo.processInfo.systemUptime) {
+                    self.focus.clearDismissedForRetap()
+                }
                 switch self.focus.update(editor, visible: self.panel.isVisible) {
                 case .show: self.showPanel()
                 case .hide: self.hidePanel()
@@ -2608,6 +2723,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             screenLocked = true
             setSecure(true)
             showLockPill()
+            updateSessionUnlockTimer()
         } else {
             if focus.launch(auto: autoEnabled, trusted: AXIsProcessTrusted(),
                             arguments: CommandLine.arguments, external: externalConnected) == .show {
@@ -2679,20 +2795,34 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         if lockPanel.lock(external: externalConnected, visible: panel.isVisible) {
             showPanel()
         }
+        updateSessionUnlockTimer()
     }
 
     @objc private func onScreenUnlocked() {
         screenLocked = false
+        updateSessionUnlockTimer()
         setSecure(false)
         lockPillPanel?.orderOut(nil)
         if lockPanel.unlock() {
             hidePanel()
         }
+        let allowed = AXIsProcessTrusted()
+        trusted = allowed
+        headerBar.refreshTrustState()
+        updateIcon()
+        checkFocus()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         shortcutPress.stop()
         if model.previewText != nil { return }
+        cancelClickFollowUp(clearRetap: true)
+        if let monitor = clickMonitor {
+            NSEvent.removeMonitor(monitor)
+            clickMonitor = nil
+        }
+        sessionUnlockTimer?.invalidate()
+        sessionUnlockTimer = nil
         IOHIDManagerUnscheduleFromRunLoop(keyboards, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
         focusTimer?.invalidate()
         canvas.cleanup()
@@ -2806,6 +2936,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 self.resetFocus()
                 if prefs.auto && !self.screenLocked { self.hidePanel() }
                 hb?.refreshTrustState()
+                self.updateIcon()
             }
             if prefs.board != previous.board { self.model.panel = "" }
             if prefs.board != previous.board || prefs.numberRow != previous.numberRow
@@ -2912,8 +3043,13 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
 
     private func updateIcon() {
         guard let btn = statusItem?.button else { return }
-        btn.toolTip = panel.isVisible ? "收起键盘" : "显示键盘"
-        let name = panel.isVisible ? "keyboard.chevron.compact.down" : "keyboard"
+        let needsTrust = autoEnabled && !trusted && !panel.isVisible
+        btn.toolTip = needsTrust
+            ? "EldenKeyboard（辅助功能未授权，右键打开授权页）"
+            : (panel.isVisible ? "收起键盘" : "显示键盘")
+        let name = panel.isVisible
+            ? "keyboard.chevron.compact.down"
+            : (needsTrust ? "keyboard.badge.exclamationmark" : "keyboard")
         btn.image = NSImage(systemSymbolName: name, accessibilityDescription: "EldenKeyboard")
         btn.image?.isTemplate = true
     }
@@ -2948,6 +3084,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     private func showPanel() {
+        cancelClickFollowUp(clearRetap: true)
         refit()
         if model.previewText == nil {
             canvas.inputSourceChanged()

@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+import CoreGraphics
+import Foundation
+
 // Called only for devices advertising a keyboard HID collection.
 func isExternalKeyboard(transport: String, product: String, vendor: Int, device: Int) -> Bool {
     // The touch injector itself advertises a USB keyboard.
@@ -31,6 +34,12 @@ struct FocusPolicy<Element: Equatable> {
     mutating func manualHide() {
         dismissed = current
         automatic = false
+    }
+    func isDismissed(_ element: Element) -> Bool {
+        dismissed == element
+    }
+    mutating func clearDismissedForRetap() {
+        dismissed = nil
     }
     mutating func suspendAutomatic() -> Action {
         let close = automatic
@@ -66,6 +75,67 @@ struct FocusPolicy<Element: Equatable> {
         guard !visible, dismissed != field else { return .none }
         automatic = true
         return .show
+    }
+}
+
+/// Evaluates whether a screen click point belongs to the focused editor.
+/// Uses the element's AX frame (expanded by `margin`) when available, and otherwise falls back
+/// to an explicit AX hit-test callback. Never treats an unresolvable frame as a hit.
+func matchesRetapPoint(_ pt: CGPoint, frame: CGRect?, margin: CGFloat = 10, fallbackHit: () -> Bool) -> Bool {
+    if let rect = frame {
+        return rect.insetBy(dx: -margin, dy: -margin).contains(pt)
+    }
+    return fallbackHit()
+}
+
+/// Tracks pending clicks on a manually dismissed editor using monotonic sequence numbers
+/// and completion-time expiry validation so stale async AX probes never consume a newer click
+/// or reopen the keyboard after expiry.
+struct RetapTracker<Element: Equatable> {
+    struct Candidate: Equatable, Sendable {
+        let seq: UInt64
+        let point: CGPoint
+        let expiresAt: TimeInterval
+    }
+
+    private(set) var nextSeq: UInt64 = 0
+    private(set) var pending: Candidate?
+
+    @discardableResult
+    mutating func recordClick(at point: CGPoint, now: TimeInterval, ttl: TimeInterval = 0.35) -> Candidate {
+        nextSeq &+= 1
+        let candidate = Candidate(seq: nextSeq, point: point, expiresAt: now + ttl)
+        pending = candidate
+        return candidate
+    }
+
+    mutating func clear() {
+        pending = nil
+    }
+
+    /// Returns the active unexpired candidate to feed into an async AX probe, clearing if expired.
+    mutating func activeCandidate(now: TimeInterval) -> Candidate? {
+        guard let candidate = pending else { return nil }
+        if now > candidate.expiresAt {
+            pending = nil
+            return nil
+        }
+        return candidate
+    }
+
+    /// Validates an async probe result on the main actor before clearing dismissed state.
+    /// Re-verifies sequence match, expiry, hit confirmation, and dismissed element identity.
+    /// Never clears a newer pending click when an older probe completes late.
+    mutating func consumeIfValid(candidate: Candidate, hitEditor: Bool, sampled: Element,
+                                 policy: FocusPolicy<Element>, now: TimeInterval) -> Bool {
+        guard let current = pending, current.seq == candidate.seq else { return false }
+        if now > current.expiresAt {
+            pending = nil
+            return false
+        }
+        guard hitEditor, policy.isDismissed(sampled) else { return false }
+        pending = nil
+        return true
     }
 }
 
