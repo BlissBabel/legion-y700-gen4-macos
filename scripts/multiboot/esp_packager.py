@@ -371,6 +371,7 @@ def stage_multiboot_esp_and_kits(
     ipados_efi_path: Path | None = None,
     windows_efi_path: Path | None = None,
     default_os: str | None = None,
+    remember_last: bool | None = None,
     timeout: int | None = None,
     theme: str | None = None,
     lang: str = "en",
@@ -468,6 +469,7 @@ def stage_multiboot_esp_and_kits(
     toml_text = generate_multiboot_unixnu_toml(
         systems,
         default=default_os,
+        remember_last=remember_last,
         timeout=timeout,
         theme=theme,
         lang=lang,

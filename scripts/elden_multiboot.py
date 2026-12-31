@@ -166,6 +166,7 @@ def cmd_menu(args) -> int:
         text = generate_multiboot_unixnu_toml(
             systems,
             default=args.default or preset_def,
+            remember_last=args.remember_last,
             timeout=args.timeout,
             fallback_timeout=args.fallback_timeout,
             theme=args.theme,
@@ -309,6 +310,7 @@ def cmd_stage(args) -> int:
         ipados_efi_path=args.ipados_efi,
         windows_efi_path=args.windows_efi,
         default_os=args.default or preset_def,
+        remember_last=args.remember_last,
         timeout=args.timeout,
         theme=args.theme,
         lang=args.lang,
@@ -393,8 +395,9 @@ def build_parser() -> argparse.ArgumentParser:
     msub = p_menu.add_subparsers(dest="menu_cmd", required=True)
     mg = msub.add_parser("generate", help="Generate validated multi-OS unixnu.toml")
     _add_os_selection_args(mg)
-    mg.add_argument("--default", help="Default entry ID")
-    mg.add_argument("--timeout", type=int, default=None, help="Menu countdown seconds")
+    mg.add_argument("--default", help="Default fallback entry ID")
+    mg.add_argument("--remember-last", dest="remember_last", action=argparse.BooleanOptionalAction, default=None, help="Remember last started OS in macos_nvram slot 2 (default: enabled for multi-OS)")
+    mg.add_argument("--timeout", type=int, default=None, help="Menu countdown seconds (default: 10 for multi-OS, 0 for single-OS)")
     mg.add_argument("--fallback-timeout", type=int, default=15, help="Idle fallback seconds (1..15)")
     mg.add_argument("--theme", choices=("default", "picker", "minimal", "oc-like"), default=None)
     mg.add_argument("--lang", choices=("en", "zh"), default="en")
@@ -463,7 +466,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_stg.add_argument("--touch-fw", type=Path, default=None, help="Optional local TB322FC novatek_ts_csot_3k_fw.bin -> EFI/UniXNU/touch.bin")
     p_stg.add_argument("--ipados-efi", type=Path, default=None, help="Optional UniXNU-iPadOS.efi")
     p_stg.add_argument("--windows-efi", type=Path, default=None, help="Optional Windows bootmgfw.efi")
-    p_stg.add_argument("--default", default=None, help="Default boot entry ID")
+    p_stg.add_argument("--default", default=None, help="Default fallback boot entry ID")
+    p_stg.add_argument("--remember-last", dest="remember_last", action=argparse.BooleanOptionalAction, default=None, help="Remember last started OS in macos_nvram slot 2 (default: enabled for multi-OS)")
     p_stg.add_argument("--timeout", type=int, default=None)
     p_stg.add_argument("--theme", choices=("picker", "minimal", "default", "oc-like"), default=None, help="UniXNU menu theme (default: picker)")
     p_stg.add_argument("--lang", choices=("en", "zh"), default="en")
