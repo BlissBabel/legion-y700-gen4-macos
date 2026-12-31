@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CFG_PATH = REPO_ROOT / "config/elden_config.toml"
@@ -237,6 +238,47 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             self.assertTrue((utilities / "usr/local/bin/gop-shot").is_file())
             for rel in (*oneplus_files, "Library/LaunchAgents/org.erhai.osk.plist"):
                 self.assertFalse((utilities / rel).exists(), rel)
+
+    def test_install_drops_retired_userland_without_relaxing_release_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, out = _make_clean_synthetic_out(root, self.cfg, self.profile)
+            app = "Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard"
+            agent = "Library/LaunchAgents/org.erhai.touchkeyboard.plist"
+            for rel in (app, agent):
+                path = out / "utilities/install" / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"retired")
+            # Recreate an old packer's output, leaving today's release gate intact.
+            old = tuple(p for p in PREBUILT.ELDEN_SKIP_UTILITIES if "touchkeyboard" not in p.lower())
+            dist = root / "dist"
+            with mock.patch.object(PREBUILT, "ELDEN_SKIP_UTILITIES", old), self.assertRaisesRegex(
+                ValueError, "erhaitouchkeyboard.app"
+            ):
+                PREBUILT.pack_prebuilt(repo=repo, out=out, dist=dist, cfg=self.cfg, profile_name=self.profile)
+            before = {p.name: PREBUILT.sha256_file(p) for p in dist.iterdir()}
+            self.assertEqual(len(PREBUILT.verify_prebuilt_dist(dist, self.cfg)), 2)
+            self.assertEqual(PREBUILT.verify_prebuilt_dist(dist, self.cfg, for_install=True), [])
+            hydrated = root / "hydrated"
+            PREBUILT.hydrate_prebuilt(dist, hydrated, self.cfg)
+            self.assertEqual(before, {p.name: PREBUILT.sha256_file(p) for p in dist.iterdir()})
+            utilities = hydrated / "utilities/install"
+            self.assertFalse((utilities / app).exists())
+            self.assertFalse((utilities / agent).exists())
+            self.assertTrue((utilities / "usr/local/bin/gop-shot").is_file())
+            (dist / PREBUILT.ARCHIVE_NAMES["userland"]).write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                PREBUILT.hydrate_prebuilt(dist, hydrated, self.cfg)
+
+    def test_retired_utility_filter_preserves_other_redlines(self) -> None:
+        app = "utilities/install/Library/Input Methods/ErhaiTouchKeyboard.app"
+        for role, name in (("boot", app + "/file"), ("userland", "other/" + app + "/file"),
+                           ("userland", app + ".copy/file"), ("userland", app + "/identity.bin"),
+                           ("userland", app + "/image.dmg")):
+            with self.subTest(role=role, path=name):
+                errors = []
+                PREBUILT._check_forbidden_path(PREBUILT.ARCHIVE_NAMES[role], name, errors, for_install=True)
+                self.assertTrue(errors)
 
     def test_verify_rejects_incomplete_factory_toolbox(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -847,7 +847,7 @@ def download_and_verify_prebuilt(
         shutil.copyfile(active_sums_path, final_sums)
     (dest_dir / "PREBUILT-SHA256SUMS.remote").unlink(missing_ok=True)
     pack_mod = _load_module("elden_pack_prebuilt", REPO_ROOT / "scripts/builder/elden-pack-prebuilt.py")
-    violations = pack_mod.verify_prebuilt_dist(dest_dir, cfg)
+    violations = pack_mod.verify_prebuilt_dist(dest_dir, cfg, for_install=True)
     if violations:
         raise ValueError("Prebuilt archive compliance audit FAILED: " + "; ".join(violations[:5]))
     return out_files

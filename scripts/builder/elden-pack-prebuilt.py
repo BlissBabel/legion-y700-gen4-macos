@@ -290,10 +290,26 @@ def _collect_dir_items(
     return items
 
 
-def _check_forbidden_path(archive_name: str, member_name: str, violations: list[str]) -> None:
+def _retired_utility(member_name: str) -> str | None:
+    """Exact utility or app subtree already excluded by the current packer."""
+    if not member_name.startswith("utilities/install/"):
+        return None
+    rel = member_name.removeprefix("utilities/install/")
+    for path in ELDEN_SKIP_UTILITIES:
+        if rel == path or (path.endswith(".app") and rel.startswith(path + "/")):
+            return PurePosixPath(path).name.lower()
+    return None
+
+
+def _check_forbidden_path(archive_name: str, member_name: str, violations: list[str], *,
+                          for_install: bool = False) -> None:
+    # Published archives are immutable. An older userland can include a
+    # retired utility, but only at the exact path discarded during hydration.
+    # Still check every other forbidden token, suffix and file content.
+    omitted = _retired_utility(member_name) if for_install and archive_name == ARCHIVE_NAMES["userland"] else None
     lower = member_name.lower()
     for token in FORBIDDEN_SUBSTRINGS:
-        if token in lower:
+        if token in lower and token != omitted:
             violations.append(f"{archive_name}: forbidden member {member_name!r} (matched {token!r})")
             return
     for suffix in FORBIDDEN_SUFFIXES:
@@ -1052,8 +1068,10 @@ def verify_toolkit_release(directory: Path, manifest: dict, userland: tarfile.Ta
 
 
 def verify_prebuilt_dist(dist: Path, cfg: dict, *, require_current_drivers: bool = False,
-                         toolkit_dir: Path | None = None) -> list[str]:
+                         toolkit_dir: Path | None = None, for_install: bool = False) -> list[str]:
     """Mandatory compliance & integrity gate for elden prebuilt release archives. Returns list of violations."""
+    if for_install and (require_current_drivers or toolkit_dir is not None):
+        raise ValueError("Installation filtering cannot be combined with release checks")
     dist = Path(dist).resolve()
     violations: list[str] = []
     manifest_path = dist / MANIFEST_NAME
@@ -1180,7 +1198,7 @@ def verify_prebuilt_dist(dist: Path, cfg: dict, *, require_current_drivers: bool
                         if link.is_absolute() or ".." in link.parts:
                             violations.append(f"{filename}: unsafe symlink {member.name!r} -> {member.linkname!r}")
                         continue
-                    _check_forbidden_path(filename, member.name, violations)
+                    _check_forbidden_path(filename, member.name, violations, for_install=for_install)
                     if role == "kernel":
                         for bmod in banned_mods:
                             if f"/{bmod}/" in f"/{member.name}" or member.name.endswith(f"/{bmod}.json"):
@@ -1319,7 +1337,7 @@ def verify_prebuilt_dist(dist: Path, cfg: dict, *, require_current_drivers: bool
     return violations
 
 
-def _safe_extract_tar(tar_path: Path, dest_root: Path) -> None:
+def _safe_extract_tar(tar_path: Path, dest_root: Path, *, installing_userland: bool = False) -> None:
     dest_root = Path(dest_root).resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
     with tarfile.open(tar_path, "r") as tar:
@@ -1338,6 +1356,8 @@ def _safe_extract_tar(tar_path: Path, dest_root: Path) -> None:
                 if not resolved.is_relative_to(dest_root):
                     raise ValueError(f"Symlink escapes extraction root: {member.name} -> {member.linkname}")
         for member in members:
+            if installing_userland and _retired_utility(member.name):
+                continue
             rel = PurePosixPath(member.name)
             parent = (dest_root / rel.parent).resolve()
             if not parent.is_relative_to(dest_root):
@@ -1362,7 +1382,7 @@ def _safe_extract_tar(tar_path: Path, dest_root: Path) -> None:
 
 def hydrate_prebuilt(dist: Path, out: Path, cfg: dict) -> dict:
     """Verify compliance + SHA-256sums, then safely extract all 3 archives into target $OUT."""
-    violations = verify_prebuilt_dist(dist, cfg)
+    violations = verify_prebuilt_dist(dist, cfg, for_install=True)
     if violations:
         raise ValueError("Refusing to hydrate non-compliant prebuilt dist:\n  - " + "\n  - ".join(violations))
     out = Path(out).resolve()
@@ -1378,7 +1398,7 @@ def hydrate_prebuilt(dist: Path, out: Path, cfg: dict) -> dict:
                 previous = out / "toolbox/EldenToolbox.app"
                 if previous.is_dir() and not previous.parent.is_symlink():
                     shutil.rmtree(previous)
-            _safe_extract_tar(tar_path, out)
+            _safe_extract_tar(tar_path, out, installing_userland=role == "userland")
     # The Project volume travels in BOOT.BIN, including when a previous boot is restored.
     shutil.copyfile(dist / SUMS_NAME, out / SUMS_NAME)
     shutil.copyfile(dist / MANIFEST_NAME, out / MANIFEST_NAME)
@@ -1421,6 +1441,8 @@ def main() -> int:
     p_ver.add_argument("--toolkit-dir", type=Path, help="Compare the toolkit tarball, standalone ZIP and factory app")
     p_ver.add_argument("--require-current-drivers", action="store_true",
                        help="Check v1 display, audio, Bluetooth, Wi-Fi and AirLink objects before release")
+    p_ver.add_argument("--for-install", action="store_true",
+                       help="Check an existing download for installation, excluding utilities discarded during hydration")
 
     p_hyd = sub.add_parser("hydrate", help="Verify and extract prebuilt archives into an assembly output directory")
     p_hyd.add_argument("--dist", type=Path, required=True)
@@ -1462,14 +1484,15 @@ def main() -> int:
 
         if args.cmd == "verify":
             violations = verify_prebuilt_dist(args.dist, cfg, require_current_drivers=args.require_current_drivers,
-                                              toolkit_dir=args.toolkit_dir)
+                                              toolkit_dir=args.toolkit_dir, for_install=args.for_install)
             if violations:
                 print("FAIL ❌ Prebuilt compliance gate failed:", file=sys.stderr)
                 for v in violations:
                     print(f"  - {v}", file=sys.stderr)
                 return 1
             man = json.loads((args.dist / MANIFEST_NAME).read_text())
-            print(f"PASS ✅ Verified compliant elden prebuilt dist ({args.dist}, profile={man['profile']})")
+            check = "Verified installable" if args.for_install else "Verified compliant"
+            print(f"PASS ✅ {check} elden prebuilt dist ({args.dist}, profile={man['profile']})")
             return 0
 
         man = hydrate_prebuilt(args.dist, args.out, cfg)

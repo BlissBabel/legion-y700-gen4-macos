@@ -89,7 +89,7 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
             raise FileNotFoundError(f"本地预编译包 {target_dir} 缺少：{', '.join(missing)}")
         print(c_green(f"  使用本地预编译包目录：{target_dir}"))
         run_cmd(
-            [sys.executable, str(SCRIPTS_DIR / "builder/elden-pack-prebuilt.py"), "verify", "--dist", str(target_dir)],
+            [sys.executable, str(SCRIPTS_DIR / "builder/elden-pack-prebuilt.py"), "verify", "--for-install", "--dist", str(target_dir)],
             dry_run=dry_run,
         )
         if not dry_run:
@@ -160,7 +160,7 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
         )
 
     run_cmd(
-        [sys.executable, str(SCRIPTS_DIR / "builder/elden-pack-prebuilt.py"), "verify", "--dist", str(dest_dir)],
+        [sys.executable, str(SCRIPTS_DIR / "builder/elden-pack-prebuilt.py"), "verify", "--for-install", "--dist", str(dest_dir)],
         dry_run=False,
     )
     manifest = json.loads((dest_dir / "prebuilt-manifest.json").read_bytes())
