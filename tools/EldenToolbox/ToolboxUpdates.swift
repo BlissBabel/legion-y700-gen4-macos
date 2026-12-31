@@ -435,25 +435,45 @@ struct ComponentPackage: Sendable {
         }
     }
 
+    struct ReleaseAsset: Decodable { let name: String; let digest: String? }
+    struct ReleaseInfo: Decodable {
+        let tag_name: String
+        let draft: Bool?
+        let prerelease: Bool?
+        let published_at: String?
+        let assets: [ReleaseAsset]
+
+        // An intervening stable hotfix must not hide the newer preview from
+        // users who opted in. Match the website and the OTA system picker.
+        static func includingPreviews(_ list: [Self]) -> Self? {
+            let published = list.filter {
+                $0.draft != true && $0.tag_name.wholeMatch(of: #/v[0-9]+(?:\.[0-9]+)*-elden/#) != nil
+            }.sorted { ($0.published_at ?? "") > ($1.published_at ?? "") }
+            func version(_ tag: String) -> [Int] {
+                var parts = tag.dropFirst().dropLast(6).split(separator: ".").compactMap { Int($0) }
+                while parts.last == 0 { parts.removeLast() }
+                return parts
+            }
+            let stable = published.first { $0.prerelease != true }
+            return published.first { item in
+                guard item.prerelease == true else { return false }
+                guard let stable else { return true }
+                return version(stable.tag_name).lexicographicallyPrecedes(version(item.tag_name))
+            } ?? stable
+        }
+    }
+
     private static func resolveLatestMultiSource(
         selection: UpdateSource,
         includePrerelease: Bool
     ) async throws -> Self {
-        struct ReleaseAsset: Decodable { let name: String; let digest: String? }
-        struct ReleaseInfo: Decodable {
-            let tag_name: String
-            let draft: Bool?
-            let prerelease: Bool?
-            let assets: [ReleaseAsset]
-        }
-
         // 1. Fetch authoritative release tag + SHA256SUMS.txt digest from GitHub API
         var releaseInfo: ReleaseInfo?
         do {
             if includePrerelease {
                 let api = URL(string: "https://api.github.com/repos/chenyuhao0628/legion-y700-gen4-macos/releases?per_page=10")!
                 let list = try JSONDecoder().decode([ReleaseInfo].self, from: try await readMetadata(api))
-                releaseInfo = list.first(where: { $0.draft != true })
+                releaseInfo = ReleaseInfo.includingPreviews(list)
             } else {
                 let api = URL(string: "https://api.github.com/repos/chenyuhao0628/legion-y700-gen4-macos/releases/latest")!
                 releaseInfo = try JSONDecoder().decode(ReleaseInfo.self, from: try await readMetadata(api))

@@ -55,6 +55,18 @@ struct TestEldenToolbox {
     }
 
     static func testComponentUpdates() async throws {
+        typealias Info = ComponentPackage.ReleaseInfo
+        func release(_ tag: String, _ pre: Bool, draft: Bool = false) -> Info {
+            Info(tag_name: tag, draft: draft, prerelease: pre, published_at: nil, assets: [])
+        }
+        let hotfix = release("v1.9.1-elden", false)
+        let preview = release("v1.10.0-elden", true)
+        let draft = release("v2.0.0-elden", true, draft: true)
+        let old = release("v1.8.0-elden", true)
+        precondition(Info.includingPreviews([draft, hotfix, preview, old])?.tag_name == preview.tag_name)
+        precondition(Info.includingPreviews([old, hotfix])?.tag_name == hotfix.tag_name)
+        precondition(Info.includingPreviews([preview, release("v1.10-elden", false)])?.prerelease == false)
+        precondition(Info.includingPreviews([draft, release("nightly", true)]) == nil)
         let revision = String(repeating: "a", count: 64)
         let digest = String(repeating: "b", count: 64)
         let revisions = Dictionary(uniqueKeysWithValues: ToolCode.allCases.map { ($0.rawValue, revision) })

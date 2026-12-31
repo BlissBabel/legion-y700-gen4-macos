@@ -338,31 +338,58 @@ def migration_blocker(remote: dict, live_disk: dict | None) -> str | None:
     return None
 
 
-def resolve_latest_prerelease_tag(state: WizardState) -> tuple[str, bool]:
-    """Discover the newest non-draft elden release tag (including Pre-releases).
+def newest_channel_release(rows: list, *, official: bool = False) -> tuple[str, bool] | None:
+    """Keep a newer preview eligible during a stable hotfix. Never revive an older preview."""
+    if not isinstance(rows, list):
+        return None
+    candidates = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("draft"):
+            continue
+        tag = row.get("tag" if official else "tag_name")
+        if not isinstance(tag, str) or not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*-elden", tag):
+            continue
+        preview = row.get("prerelease", None if official else False)
+        if type(preview) is bool:
+            candidates.append((str(row.get("published" if official else "published_at") or ""), tag, preview))
+    candidates.sort(key=lambda r: r[0], reverse=True)
+    stable = next((tag for _, tag, pre in candidates if not pre), None)
 
-    Tries the GitHub Releases API first, then falls back to scraping the mirrored
-    /releases HTML page so mainland China users without a proxy can still opt in.
-    """
-    tag_re = re.compile(r"^v[0-9]+(?:\.[0-9]+)*-elden$")
+    def version(tag):
+        parts = [int(x) for x in tag[1:-6].split(".")]
+        while parts and parts[-1] == 0:
+            parts.pop()
+        return parts
+
+    for _, tag, pre in candidates:
+        if pre and (not stable or version(tag) > version(stable)):
+            return tag, True
+    return (stable, False) if stable else None
+
+
+def resolve_latest_prerelease_tag(state: WizardState) -> tuple[str, bool]:
+    """Prefer structured channel metadata over the legacy HTML fallback."""
     opener = network._build_url_opener(state)
     api_url = f"https://api.github.com/repos/{network.GITHUB_REPO}/releases?per_page=10"
-    try:
-        req = urllib.request.Request(
-            api_url,
-            headers={"User-Agent": "elden-self-update/1.0", "Accept": "application/vnd.github+json"},
-        )
-        with opener.open(req, timeout=8) as resp:
-            items = json.loads(resp.read(1 << 20).decode("utf-8"))
-        if isinstance(items, list):
-            for rel in items:
-                if not isinstance(rel, dict) or rel.get("draft"):
-                    continue
-                t = str(rel.get("tag_name") or "")
-                if tag_re.fullmatch(t):
-                    return t, bool(rel.get("prerelease", False))
-    except Exception:
-        pass
+    sources = [api_url]
+    if state.mirror_mode == "official":
+        sources.insert(0, network.OFFICIAL_INDEX)
+    elif tablet_downloads.auto_mirror_enabled() and state.mirror_mode not in ("proxy", "custom", "offline"):
+        sources.append(network.OFFICIAL_INDEX)
+    for url in sources:
+        try:
+            official = url == network.OFFICIAL_INDEX
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "elden-self-update/1.0",
+                "Accept": "application/json" if official else "application/vnd.github+json",
+            })
+            with opener.open(req, timeout=8) as resp:
+                payload = json.loads(resp.read(4 << 20))
+            choice = newest_channel_release(payload.get("releases") if official else payload, official=official)
+            if choice:
+                return choice
+        except (OSError, ValueError, AttributeError):
+            continue
 
     # Fallback: mirrored GitHub releases page HTML (rotates across all mirrors so China users work reliably)
     html_modes = (

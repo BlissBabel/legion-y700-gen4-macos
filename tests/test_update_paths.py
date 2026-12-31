@@ -181,7 +181,6 @@ class UpdatePaths(unittest.TestCase):
         opener.open.side_effect = remote
         with (mock.patch.object(net, "_build_url_opener", return_value=opener),
               mock.patch.object(net, "_OFFICIAL_MANIFEST_CACHE", None),
-              mock.patch.object(su, "resolve_latest_prerelease_tag", return_value=(preview, True)),
               mock.patch.dict(os.environ, ELDEN_OTA_AUTO_MIRROR="1")):
             info = su.check_remote_release(state, include_prerelease=True)
             self.assertTrue(info["is_prerelease"])
@@ -209,6 +208,38 @@ class UpdatePaths(unittest.TestCase):
             with self.assertRaises(ValueError):
                 net.official_release({"releases": [releases[0]]}, "latest")
             self.assertIsNone(su.select_toolkit_archive_entry({archive: digest}, tag=stable))
+
+    def test_release_selection_during_hotfix_promotion_and_old_mirror_fallback(self):
+        su = self.su
+        hotfix = dict(tag_name="v1.0.7-elden", prerelease=False)
+        beta = dict(tag_name="v1.1.0-elden", prerelease=True)
+        old = dict(tag_name="v1.0.3-elden", prerelease=True)
+        draft = dict(tag_name="v3.0.0-elden", prerelease=True, draft=True)
+        self.assertEqual(su.newest_channel_release([draft, hotfix, beta]), (beta["tag_name"], True))
+        promoted = {**beta, "prerelease": False}
+        self.assertEqual(su.newest_channel_release([old, promoted, hotfix]), (beta["tag_name"], False))
+        state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
+        opener = mock.Mock()
+        opener.open.side_effect = [
+            io.BytesIO(json.dumps({"releases": [{"tag": hotfix["tag_name"]}]}).encode()),
+            io.BytesIO(json.dumps([hotfix, beta]).encode()),
+        ]
+        with mock.patch.object(su.network, "_build_url_opener", return_value=opener):
+            self.assertEqual(su.resolve_latest_prerelease_tag(state), (beta["tag_name"], True))
+
+    def test_companion_uses_the_verified_system_version_across_staging(self):
+        su = self.su
+        state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
+        args = mock.Mock(skip_toolkit=False, toolkit_archive=None)
+        tag = "v1.1.0-elden"
+        (self.root / "prebuilt-manifest.json").write_text(json.dumps({"release_tag": tag}))
+        with mock.patch.object(su.tablet_downloads, "TabletDownloads") as transfers:
+            transfers.return_value.download.side_effect = TimeoutError("test")
+            with self.assertRaises(TimeoutError):
+                su.sync_release_toolkit(state, args, prebuilt_dir=self.root, resolved_tag="latest")
+            transfers.assert_called_once_with(tag)
+            with self.assertRaisesRegex(ValueError, "版本不符"):
+                su.sync_release_toolkit(state, args, prebuilt_dir=self.root, resolved_tag="v1.0.6-elden")
 
     def test_official_mirror_rejects_invalid_assets(self):
         net = self.su.network
