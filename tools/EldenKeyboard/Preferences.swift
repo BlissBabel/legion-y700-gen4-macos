@@ -21,9 +21,23 @@ enum Board: String, Codable, CaseIterable {
     case full = "完整键盘"
     case touch = "触屏全拼"
     case nine = "九宫格"
+    case split = "双拇指分体键盘"
     case digits = "数字"
     case symbols = "符号"
 }
+enum KeyboardTransparency {
+    static let key = "Transparency"
+    static let range = 5.0...85.0
+
+    static func clamp(_ percent: Double) -> Double {
+        min(range.upperBound, max(range.lowerBound, percent))
+    }
+
+    static func opacity(_ percent: Double) -> CGFloat {
+        (100 - clamp(percent)) / 100
+    }
+}
+
 struct Shortcut: Codable, Identifiable, Equatable {
     var id = UUID().uuidString
     var name = ""
@@ -53,9 +67,10 @@ struct Shortcut: Codable, Identifiable, Equatable {
 }
 
 struct Preferences: Codable, Equatable {
-    static let tools = [
+    static let legacyTools = [
         "模式", "键盘", "表情", "选择", "复制", "粘贴", "全选", "撤销", "尺寸", "声音", "振动", "Fn", "关闭标签", "剪切", "重做", "简繁", "滑行", "设置",
     ]
+    static let tools = legacyTools.filter { $0 != "键盘" }
     var order = tools
     static let oldHidden: Set<String> = ["剪切", "重做", "简繁", "滑行"]
     var hidden = oldHidden.union(["设置", "声音", "振动", "尺寸", "Fn"])
@@ -67,8 +82,7 @@ struct Preferences: Codable, Equatable {
     var voiceButtonTitle: String { voiceShortcut.isHold ? "按住说" : "语音" }
     private var addedStarters: Bool?
 
-    // Fixed entries share the existing hidden set but never enter the scrollable
-    // order. Both are visible in older preferences without rewriting that order.
+    // Voice is pinned outside the scrollable toolbar.
     subscript(showsTool id: String) -> Bool {
         get { !hidden.contains(id) }
         set {
@@ -76,10 +90,15 @@ struct Preferences: Codable, Equatable {
         }
     }
 
-    func toolbarLayouts(compact: Bool) -> [Board] {
-        // Hiding the tab leaves the current layout and its return path intact.
-        guard self[showsTool: Board.nine.rawValue] else { return board == qwerty ? [] : [qwerty] }
-        return compact ? [board == .nine ? qwerty : .nine] : [qwerty, .nine]
+    mutating func migrateToolbar() {
+        order.removeAll { $0 == "键盘" }
+        hidden.remove("键盘")
+        hidden.remove(Board.nine.rawValue)
+    }
+
+    mutating func selectLayout(_ layout: Board, splitInput: Board? = nil) {
+        board = layout
+        if layout == .split, let splitInput { selectPage(splitInput) }
     }
 
     mutating func addStarterKeys() {
@@ -103,12 +122,33 @@ struct Preferences: Codable, Equatable {
         hidden.remove(id)
         shortcuts.removeAll { $0.id == id }
     }
+    // Split is a layout. Its keys change pages without changing the layout picker.
+    private var splitInput: Board?
+    private var splitPage: Board?
+    var split: Bool { board == .split }
+    var activeLetters: Board { split ? (splitInput == .nine ? .nine : .touch) : letters }
+    var activeBoard: Board { split ? (splitPage ?? activeLetters) : board }
+
+    mutating func selectPage(_ page: Board) {
+        guard split else { board = page; return }
+        switch page {
+        case .touch, .nine:
+            splitInput = page
+            splitPage = nil
+        case .digits, .symbols:
+            splitPage = page
+        case .full, .split:
+            board = page
+        }
+    }
+
     var letters = Board.full
     // Optional so existing Typing.v2 preferences decode without a migration.
     private var lastQwerty: Board?
     var qwerty: Board { (letters == .touch || (letters == .nine && lastQwerty == .touch)) ? .touch : .full }
     var board = Board.full {
         didSet {
+            splitPage = nil
             if board == .nine && (letters == .touch || letters == .full) { lastQwerty = letters }
             if board == .touch || board == .full || board == .nine { letters = board }
         }
@@ -122,14 +162,15 @@ struct Preferences: Codable, Equatable {
     var auto = UserDefaults.standard.object(forKey: "AutoShowOnFocus") as? Bool ?? true
     // Switching temporarily to numbers or symbols should not move the keys.
     var usesNineSize: Bool {
-        board == .nine || ((board == .digits || board == .symbols) && letters == .nine)
+        activeBoard == .nine || ((activeBoard == .digits || activeBoard == .symbols) && activeLetters == .nine)
     }
-    var supportsGlide: Bool { board == .full || board == .touch }
+    var supportsGlide: Bool { activeBoard == .full || activeBoard == .touch }
 }
 
 @MainActor final class KeyboardState: ObservableObject {
     private static func loadPreferences() -> Preferences {
         var p = savedPreferences()
+        p.migrateToolbar()
         p.addStarterKeys()
         return p
     }
@@ -140,7 +181,7 @@ struct Preferences: Codable, Equatable {
         guard let data = defaults.data(forKey: "Typing.v1"),
               var old = try? JSONDecoder().decode(Preferences.self, from: data) else { return Preferences() }
         // Move only the unchanged default toolbar. Preserve a user's pinned actions.
-        if old.order == Preferences.tools && old.hidden == Preferences.oldHidden {
+        if old.order == Preferences.legacyTools && old.hidden == Preferences.oldHidden {
             old.hidden = Preferences().hidden
         }
         return old
@@ -148,6 +189,18 @@ struct Preferences: Codable, Equatable {
     // A preview has its own output and does not persist layout changes.
     @Published var previewText: String?
     @Published var shortcutNotice: String?
+    // A single value follows the keyboard across layouts, including panel rebuilds.
+    @Published var transparency = KeyboardTransparency.clamp(
+        UserDefaults.standard.object(forKey: KeyboardTransparency.key) as? Double ?? 42
+    ) {
+        didSet {
+            if previewText == nil {
+                UserDefaults.standard.set(transparency, forKey: KeyboardTransparency.key)
+            }
+            refreshOpacity?(transparency)
+        }
+    }
+    var refreshOpacity: ((Double) -> Void)?
     @Published var settingsTab = 0
     @Published var editing: Shortcut?
     let shortcutPress = ShortcutPress()
@@ -156,7 +209,7 @@ struct Preferences: Codable, Equatable {
     @Published var spellings = [String]()
     @Published var spelling: String?
     var filterSpelling: ((String?) -> Void)?
-    enum Strip { case normal, layouts, more }
+    enum Strip { case normal, more }
     @Published var strip = Strip.normal
     @Published var prefs = KeyboardState.loadPreferences() {
         didSet {
@@ -196,7 +249,7 @@ struct Preferences: Codable, Equatable {
         return sourceMode
     }
     var usesNineSize: Bool { !secure && prefs.usesNineSize }
-    var showsNumberPad: Bool { board == .digits && prefs.letters == .nine && panel.isEmpty }
+    var showsNumberPad: Bool { board == .digits && prefs.activeLetters == .nine && panel.isEmpty }
     var showsLayoutSwitch: Bool {
         !secure && strip == .normal && raw.isEmpty && panel.isEmpty
     }
@@ -209,7 +262,11 @@ struct Preferences: Codable, Equatable {
         case .system: return String(sourceName.prefix(3))
         }
     }
-    var board: Board { secure ? .full : prefs.board }
+    var board: Board { secure ? .full : prefs.activeBoard }
+    // The single-window T9 preview needs its own output area and exit button.
+    var layouts: [Board] {
+        previewText == nil ? Board.allCases : Board.allCases.filter { $0 != .split }
+    }
     @Published private(set) var pageSize = 5
     func updatePageSize(for width: CGFloat) {
         let count = width < 420 ? 2 : width < 610 ? 3 : width < 710 ? 4 : 5
@@ -256,6 +313,40 @@ struct Preferences: Codable, Equatable {
     }
 }
 
+// Both presentations share one pinned menu. The two split choices still use
+// the same default layout and remember their own input mode.
+struct LayoutMenu: View {
+    @ObservedObject var model: KeyboardState
+
+    private func option(_ title: String, _ board: Board, input: Board? = nil) -> some View {
+        let selected = model.prefs.board == board && (input == nil || input == model.prefs.activeLetters)
+        return Button {
+            model.prefs.selectLayout(board, splitInput: input)
+        } label: {
+            if selected { Label(title, systemImage: "checkmark") }
+            else { Text(title) }
+        }
+    }
+
+    var body: some View {
+        Menu("布局") {
+            ForEach(model.layouts, id: \.self) { board in
+                if board == .split {
+                    option("分体全拼", .split, input: .touch)
+                    option("分体九键", .split, input: .nine)
+                } else {
+                    option(board.rawValue, board)
+                }
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .font(.system(size: 14, weight: .medium))
+        .frame(width: 60, height: 34)
+        .contentShape(Rectangle())
+        .help("切换键盘布局")
+    }
+}
+
 struct TopStrip: View {
     @ObservedObject var model: KeyboardState
     @Environment(\.accessibilityReduceMotion) var reduce
@@ -268,7 +359,7 @@ struct TopStrip: View {
     }
     private var toolBackground: Color { model.usesNineSize ? .clear : .primary.opacity(0.055) }
     let icons = [
-        "键盘": "keyboard", "表情": "face.smiling", "选择": "selection.pin.in.out", "复制": "doc.on.doc",
+        "表情": "face.smiling", "选择": "selection.pin.in.out", "复制": "doc.on.doc",
         "粘贴": "doc.on.clipboard", "全选": "text.badge.checkmark", "撤销": "arrow.uturn.backward",
         "重做": "arrow.uturn.forward", "关闭标签": "xmark.rectangle", "剪切": "scissors", "滑行": "scribble", "设置": "gearshape",
         "收起": "keyboard.chevron.compact.down", "授权": "lock.open", "取消": "xmark.circle", "声音": "speaker.wave.2",
@@ -308,27 +399,6 @@ struct TopStrip: View {
                         || (id == "Fn" && model.board != .full))
         }
     }
-    private func layoutSwitch(_ layouts: [Board]) -> some View {
-        HStack(spacing: 2) {
-            ForEach(layouts, id: \.self) { layout in
-                let selected = model.board == layout || (layout == .nine && model.showsNumberPad)
-                Button {
-                    if model.board != layout { model.action?(layout.rawValue) }
-                } label: {
-                    Text(layout == .touch ? "全拼" : layout == .full ? "全键盘" : "九宫格")
-                        .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                        .frame(width: 58, height: 30)
-                        .foregroundStyle(selected ? Color.accentColor : ink)
-                        .background(selected ? Color.accentColor.opacity(0.16) : .clear,
-                                    in: RoundedRectangle(cornerRadius: 8))
-                        .contentShape(Rectangle())
-                }.help(layout.rawValue)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-        }.padding(2).background(toolBackground, in: RoundedRectangle(cornerRadius: 10))
-            .fixedSize()
-    }
-
     var body: some View {
         HStack(spacing: 4) {
             if !model.secure && model.panel != "快捷键" && model.previewText == nil && !(model.usesNineSize && !model.raw.isEmpty) {
@@ -342,8 +412,7 @@ struct TopStrip: View {
                 Divider().frame(height: 18)
             }
             if model.showsLayoutSwitch {
-                let layouts = model.prefs.toolbarLayouts(compact: model.pageSize == 2 && model.previewText == nil)
-                if !layouts.isEmpty { layoutSwitch(layouts) }
+                LayoutMenu(model: model)
                 if model.prefs[showsTool: Shortcut.voice.id] {
                     ShortcutButton(model: model, shortcut: model.prefs.voiceShortcut) {
                         HStack(spacing: 3) {
@@ -375,21 +444,6 @@ struct TopStrip: View {
                 Spacer(minLength: 2)
                 Button("添加") { model.action?("添加快捷键") }.frame(minWidth: 42, minHeight: 34)
                 Button("配置") { model.action?("配置快捷键") }.frame(minWidth: 42, minHeight: 34)
-            } else if model.strip == .layouts {
-                ForEach(Board.allCases, id: \.self) { layout in
-                    Button {
-                        model.action?(layout.rawValue)
-                    } label: {
-                        Text(model.usesNineSize && layout == .touch ? "全拼" :
-                             model.usesNineSize && layout == .full ? "完整" : layout.rawValue)
-                            .lineLimit(1).minimumScaleFactor(0.8)
-                            .frame(maxWidth: .infinity, minHeight: 34)
-                            .foregroundStyle(layout == model.board ? Color.accentColor : ink)
-                            .background(layout == model.board ? Color.accentColor.opacity(0.15) : .clear,
-                                        in: RoundedRectangle(cornerRadius: 10))
-                            .contentShape(Rectangle())
-                    }
-                }
             } else if model.strip == .more {
                 Button { model.action?("设置") } label: {
                     Label("设置", systemImage: "gearshape").frame(height: 34).padding(.horizontal, 8)
@@ -400,7 +454,6 @@ struct TopStrip: View {
                 tool("声音")
                 tool("振动")
                 if !model.usesNineSize { tool("Fn") }
-                tool("键盘")
                 Spacer(minLength: 0)
             } else if !model.raw.isEmpty {
                 if let hint = model.commitHint {
@@ -493,7 +546,7 @@ struct TopStrip: View {
         if model.showsNumberPad { return model.pageSize == 2 ? "数字" : "数字键盘" }
         if model.board == .nine { return model.pageSize == 2 ? "试打" : "64426 → 你好" }
         if model.board == .full { return "nihao → 你好" }
-        return "点「九宫格」返回"
+        return "点「返回」回到键盘"
     }
 }
 
@@ -525,8 +578,12 @@ struct KeyboardSettings: View {
                             Button(model.sourceName) { model.action?("模式") }.help("切换系统输入源")
                         }
                         Picker("默认布局", selection: $model.prefs.board) {
-                            ForEach(Board.allCases, id: \.self) { Text($0.rawValue) }
+                            ForEach(model.layouts, id: \.self) { Text($0.rawValue) }
                         }
+                        Slider(value: $model.transparency, in: KeyboardTransparency.range, step: 1) {
+                            Text("键盘透明度 \(Int(model.transparency.rounded()))%").monospacedDigit()
+                        }
+                        .accessibilityValue("\(Int(model.transparency.rounded()))%")
                         Toggle("触屏全拼显示数字行", isOn: $model.prefs.numberRow).disabled(model.board != .touch)
                         Toggle("聚焦输入框时自动显示", isOn: $model.prefs.auto)
                         HStack {
@@ -544,6 +601,7 @@ struct KeyboardSettings: View {
                         Toggle("按键音", isOn: $model.prefs.sounds)
                         Toggle("触感反馈", isOn: $model.prefs.haptics)
                     }
+                    if model.prefs.split { SplitSettings() }
                 case 1:
                     Section("手势") {
                         Toggle("滑行输入", isOn: $model.prefs.glide).disabled(!model.canGlide)
@@ -586,9 +644,8 @@ struct KeyboardSettings: View {
                     ShortcutConfiguration(model: model)
                 default:
                     Section("顶栏入口") {
-                        toolbarToggle(Board.nine.rawValue)
                         toolbarToggle(Shortcut.voice.id, title: model.prefs.voiceButtonTitle)
-                        Text("取消勾选只隐藏入口，保留当前布局和语音快捷键。").foregroundStyle(.secondary)
+                        Text("取消勾选只隐藏语音入口，保留语音快捷键。").foregroundStyle(.secondary)
                     }
                     Section {
                         Button("添加组合快捷键…", systemImage: "plus") { model.editing = Shortcut() }

@@ -1,0 +1,343 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Compiled in the canvas file by tests/run.sh to exercise private AppKit views.
+// Use only the local preview buffer. No event posting or external editor needed.
+@main @MainActor
+struct SplitWindowTests {
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        app.finishLaunching()
+        EldenKeyboardAppDelegate().verifyPresentation()
+        let canvas = FullKeyboardCanvasView(frame: CGRect(x: 0, y: 0, width: 800, height: 300), preview: true)
+        canvas.model = KeyboardState()
+        canvas.verifySingleSymbols()
+        canvas.verifyLayout()
+    }
+}
+
+private extension EldenKeyboardAppDelegate {
+    // Synthetic focus metadata exercises the real display code without AX permission.
+    func verifyFocus() {
+        resetFocus()
+        let field = AXUIElementCreateApplication(getpid())
+        let sample = InputFocus<AXUIElement>.editor(field, false)
+        func check(_ visible: Bool) {
+            precondition(panel.isVisible == visible)
+            if let rightPanel {
+                precondition(rightPanel.isVisible == visible)
+                precondition(handles.allSatisfy { $0.bar.isVisible == visible })
+            } else {
+                precondition(gripPanel.isVisible == visible)
+            }
+        }
+        externalConnected = true
+        applyFocus(sample, pid: getpid())
+        check(false)
+        externalConnected = false
+        resetFocus()
+        applyFocus(sample, pid: getpid())
+        check(true)
+        let outside = retap.recordClick(at: .zero, now: ProcessInfo.processInfo.systemUptime)
+        applyFocus(sample, pid: getpid(), retapCandidate: outside, outside: true)
+        check(false)
+        applyFocus(sample, pid: getpid())
+        check(false)
+        let inside = retap.recordClick(at: .zero, now: ProcessInfo.processInfo.systemUptime)
+        applyFocus(sample, pid: getpid(), retapCandidate: inside, hitRetap: true)
+        check(true)
+        applyFocus(.outside, pid: getpid())
+        applyFocus(.outside, pid: getpid())
+        check(false)
+        print("PASS external keyboard pause, focus, retained editor, re-entry and blur, split =", model.prefs.split)
+    }
+
+    func verifyPresentation() {
+        model.previewText = ""
+        model.prefs = Preferences()
+        model.prefs.sounds = false
+        model.prefs.haptics = false
+        model.prefs.auto = true
+        buildPanel()
+        showPanel()
+        precondition(rightPanel == nil && panel.isVisible && gripPanel.isVisible)
+        let initialSize = panel.frame.size
+        let saved = UserDefaults.standard.object(forKey: KeyboardTransparency.key) as? Double
+        func checkAlpha(_ expected: CGFloat) {
+            precondition(abs(panel.alphaValue - expected) < 0.001)
+            if let rightPanel {
+                precondition(abs(rightPanel.alphaValue - expected) < 0.001)
+                precondition(handles.count == 2 && handles.allSatisfy { $0.bar.alphaValue == 1 })
+            } else {
+                precondition(gripPanel.alphaValue == 1)
+            }
+        }
+        model.transparency = 65
+        for layout in Board.allCases {
+            model.prefs.board = layout
+            checkAlpha(0.35)
+            model.transparency = 85
+            checkAlpha(0.15)
+            hidePanel()
+            showPanel()
+            checkAlpha(0.15)
+            model.transparency = 5
+            checkAlpha(0.95)
+            model.transparency = 65
+        }
+        precondition((UserDefaults.standard.object(forKey: KeyboardTransparency.key) as? Double) == saved)
+        model.prefs.board = .full
+        print("PASS shared transparency for all six layouts, hide/show, solid handles and preview isolation")
+        for input in [Board.touch, .nine] {
+            model.prefs.selectLayout(.split, splitInput: input)
+            precondition(model.board == input)
+            precondition(model.prefs.board == .split && model.strip == .normal)
+            precondition(panel.isVisible && rightPanel?.isVisible == true)
+            precondition(panel.frame.maxX < rightPanel!.frame.minX)
+            precondition(abs(panel.alphaValue - 0.35) < 0.001 && abs(rightPanel!.alphaValue - 0.35) < 0.001)
+            precondition(handles.count == 2 && handles.allSatisfy { $0.bar.isVisible && $0.bar.parent === $0.wing })
+            let gap = CGPoint(x: (panel.frame.maxX + rightPanel!.frame.minX)/2, y: panel.frame.midY)
+            precondition(!isPointInsideOwnPanels(gap))
+            model.transparency = 85
+            precondition(abs(panel.alphaValue - 0.15) < 0.001 && abs(rightPanel!.alphaValue - 0.15) < 0.001)
+            precondition(handles.allSatisfy { $0.bar.alphaValue == 1 })
+            hidePanel()
+            precondition(!panel.isVisible && !rightPanel!.isVisible && handles.allSatisfy { !$0.bar.isVisible })
+            model.prefs.board = .full
+            precondition(!panel.isVisible && rightPanel == nil && handles.isEmpty)
+            showPanel()
+            precondition(panel.frame.size == initialSize && gripPanel.isVisible)
+            checkAlpha(0.15)
+            model.transparency = 65
+        }
+        hidePanel()
+        verifyFocus()
+        model.prefs.board = .split
+        verifyFocus()
+        print("PASS live presentation switching, toolbar, nonblocking gap and transparency")
+    }
+}
+
+@MainActor
+private extension FullKeyboardCanvasView {
+    func verifySingleSymbols() {
+        model.previewText = ""
+        model.prefs = Preferences()
+        hapticEnabled = false
+        sound.enabled = false
+        model.sourceMode = .pinyin
+        model.changed = { [weak self] _ in self?.switchPage() }
+        defer { model.changed = nil }
+        func press(_ id: String, dx: CGFloat = 0) {
+            let rect = keyRects.first { $0.0.id == id }!.1
+            let start = CGPoint(x: rect.midX, y: rect.midY)
+            let end = CGPoint(x: start.x + dx, y: start.y)
+            pointerDown(token: 1, point: start)
+            if dx != 0 { pointerMoved(token: 1, point: end) }
+            pointerUp(token: 1, point: end, cancelled: false)
+        }
+        for origin in [Board.full, .touch, .nine] {
+            frame.size = origin == .nine ? CGSize(width: 340, height: 330) : CGSize(width: 720, height: 230)
+            for digits in [false, true] {
+                model.prefs.board = origin
+                if digits { performTool("123") }
+                model.previewText = ""
+                press("符号")
+                precondition(showingSymbols && symbolPage == 0)
+                press("，")
+                press("。", dx: 80)
+                precondition(symbolPage == 0 && model.previewText == "，")
+                press("，", dx: -80)
+                press("#")
+                precondition(symbolPage == 1 && model.previewText == "，#")
+                press("标点滑动", dx: 60)
+                precondition(symbolPage == 0)
+                for page in 0..<SymbolPager.pageCount {
+                    precondition(symbolPage == page)
+                    for mark in SymbolPager.page(page) {
+                        precondition(keyRects.contains { $0.0.id == mark && bounds.contains($0.1) })
+                    }
+                    press("标点滑动", dx: -60)
+                }
+                precondition(symbolPage == 5 && model.previewText == "，#")
+                press("返回")
+                precondition(model.board == (digits ? .digits : origin))
+            }
+        }
+        model.prefs.board = .symbols
+        press("，", dx: -60)
+        precondition(symbolPage == 1)
+        model.secure = true
+        switchPage()
+        precondition(!keyRects.contains { $0.0.id == "符号" })
+        model.secure = false
+        print("PASS full, touch, nine, both number pads, direct symbols, six pages and return")
+    }
+
+    func verifyLayout() {
+        model.previewText = ""
+        model.prefs = Preferences()
+        model.prefs.board = .split
+        model.sourceMode = .pinyin
+        model.prefs.sounds = false
+        model.prefs.haptics = false
+        hapticEnabled = false
+        sound.enabled = false
+        lexicon = try! Lexicon(url: URL(fileURLWithPath:"Pinyin.txt"))
+        model.loading = false
+        precondition(SymbolPager.marks.count == 180 && SymbolPager.pageCount == 6)
+        precondition(Set(SymbolPager.marks).count == SymbolPager.marks.count)
+        precondition(SymbolPager.page(-1).isEmpty && SymbolPager.page(SymbolPager.pageCount).isEmpty)
+        precondition(Array(SymbolPager.page(0).prefix(4)) == ["，", "。", ",", "."])
+        for mark in ["!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/",
+                     ":", ";", "<", "=", ">", "?", "@", "[", "\\", "]", "^", "_", "`", "{", "|", "}", "~"] {
+            precondition(SymbolPager.marks.contains(mark))
+        }
+        precondition(SymbolPager.direction(from:.zero,to:CGPoint(x:-40,y:4)) == 1)
+        precondition(SymbolPager.direction(from:.zero,to:CGPoint(x:40,y:4)) == -1)
+        precondition(SymbolPager.direction(from:.zero,to:CGPoint(x:8,y:4)) == 0)
+        precondition(SymbolPager.direction(from:.zero,to:CGPoint(x:20,y:40)) == 0)
+        precondition(SymbolPager.destination(current:0,from:.zero,to:CGPoint(x:40,y:0)) == 0)
+        precondition(SymbolPager.destination(current:0,from:.zero,to:CGPoint(x:-40,y:0)) == 1)
+        precondition(SymbolPager.destination(current:5,from:.zero,to:CGPoint(x:-40,y:0)) == 5)
+        precondition(SymbolPager.destination(current:5,from:.zero,to:CGPoint(x:40,y:0)) == 4)
+        print("PASS 180 unique marks, ASCII coverage, frequency pages and swipe direction")
+        for f in [CGSize(width:1216,height:712),CGSize(width:760,height:1160)] {
+            let size = WingGeometry(screen: CGRect(origin:.zero, size:f), right:false).restored().size
+            model.prefs.selectPage(.touch)
+            let w = size.width
+            frame = CGRect(x:0,y:0,width:w,height:size.height-44)
+            let rv = RightKeyboardView(frame:frame.insetBy(dx:17,dy:19))
+            let left = NSPanel(contentRect:frame,styleMask:.borderless,backing:.buffered,defer:false)
+            let right = NSPanel(contentRect:rv.frame,styleMask:.borderless,backing:.buffered,defer:false)
+            left.contentView = self
+            right.contentView = rv
+            attachRight(rv)
+            updateWings(offset:f.width-8-w)
+            switchPage()
+            precondition(keyRects.count==36)
+            for (k,r) in keyRects {
+                precondition(bounds.contains(r) || rv.bounds.offsetBy(dx:rightOffset,dy:0).contains(r))
+                precondition(hitKeyAndRect(at:CGPoint(x:r.midX,y:r.midY))?.0.id==k.id)
+            }
+            func tap(_ id:String,_ last:Bool=false) {
+                let hits=keyRects.filter{$0.0.id==id}
+                let r=(last ? hits.last! : hits.first!).1
+                let point=CGPoint(x:r.midX,y:r.midY)
+                let rightSide = point.x >= rightOffset
+                let view: NSView = rightSide ? rv : self
+                let local = CGPoint(x:point.x - (rightSide ? rightOffset : 0),y:point.y)
+                precondition(view.bounds.contains(local))
+                for type in [NSEvent.EventType.leftMouseDown,.leftMouseUp] {
+                    let e = NSEvent.mouseEvent(with:type,location:view.convert(local,to:nil),modifierFlags:[],timestamp:0,windowNumber:view.window!.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
+                    if type == .leftMouseDown { view.mouseDown(with:e) } else {view.mouseUp(with:e)}
+                }
+            }
+            func swipe(_ id:String,by dx:CGFloat) {
+                let r=keyRects.first{$0.0.id==id}!.1
+                let point=CGPoint(x:r.midX,y:r.midY)
+                let rightSide = point.x >= rightOffset
+                let view: NSView = rightSide ? rv : self
+                let local = CGPoint(x:point.x - (rightSide ? rightOffset : 0),y:point.y)
+                for type in [NSEvent.EventType.leftMouseDown,.leftMouseDragged,.leftMouseUp] {
+                    let at = type == .leftMouseDown ? local : CGPoint(x:local.x+dx,y:local.y+2)
+                    let e = NSEvent.mouseEvent(with:type,location:view.convert(at,to:nil),modifierFlags:[],timestamp:0,windowNumber:view.window!.windowNumber,context:nil,eventNumber:1,clickCount:1,pressure:1)!
+                    if type == .leftMouseDown {view.mouseDown(with:e)}
+                    else if type == .leftMouseDragged {view.mouseDragged(with:e)}
+                    else {view.mouseUp(with:e)}
+                }
+            }
+            model.previewText = ""
+            for ch in "nihao" {tap(String(ch))}
+            precondition(model.choices.first?.text=="你好")
+            tap("space")
+            for ch in "shijie" {tap(String(ch))}
+            tap("space",true)
+            precondition(model.previewText=="你好世界")
+            func checkDelete() {
+                let d=keyRects.first{$0.0.id=="bs"}!.1
+                let ret=keyRects.first{$0.0.id=="ret"}!.1
+                precondition(abs(d.maxX-ret.maxX)<2 && d.maxY<ret.minY && ret.minY-d.maxY<10)
+            }
+            checkDelete()
+            tap("bs")
+            precondition(model.previewText=="你好世")
+            performTool(Board.nine.rawValue)
+            switchPage()
+            precondition(model.board == .nine && keyRects.count==16)
+            let delete = keyRects.first{$0.0.id=="bs"}!.1
+            let three = keyRects.first{$0.0.id=="t9-3"}!.1
+            let numbers = keyRects.first{$0.0.id=="123"}!.1
+            let nine = keyRects.first{$0.0.id=="t9-9"}!.1
+            precondition(delete.minX > three.maxX && delete.midY == three.midY)
+            precondition(numbers.minX > nine.maxX && numbers.midY == nine.midY)
+            model.previewText=""
+            for digit in "64426" {tap("t9-"+String(digit))}
+            precondition(model.choices.first?.text=="你好")
+            tap("bs")
+            precondition(model.raw=="6442")
+            tap("t9-6")
+            tap("space")
+            precondition(model.previewText=="你好")
+            tap("bs")
+            precondition(model.previewText=="你")
+            performTool("123")
+            precondition(model.prefs.board == .split && model.showsNumberPad)
+            switchPage()
+            for (_,r) in keyRects {
+                precondition(bounds.contains(r) || rv.bounds.offsetBy(dx:rightOffset,dy:0).contains(r))
+            }
+            performTool(Board.nine.rawValue)
+            precondition(model.prefs.board == .split && model.board == .nine)
+            performTool(Board.touch.rawValue)
+            switchPage()
+            precondition(model.board == .touch && keyRects.count==36)
+            for layout in [Board.touch,Board.nine] {
+                performTool(layout.rawValue)
+                switchPage()
+                model.previewText = ""
+                if layout == .touch {
+                    for ch in "nihao" {tap(String(ch))}
+                } else {
+                    for digit in "64426" {tap("t9-"+String(digit))}
+                }
+                tap("符号")
+                switchPage()
+                precondition(model.board == .symbols && model.previewText == "你好")
+                checkDelete()
+                for symbol in ["，","。","？","！","、","……","“","”"] {tap(symbol)}
+                precondition(model.previewText=="你好，。？！、……“”")
+                swipe("，",by:-90)
+                precondition(symbolPage==1 && model.previewText=="你好，。？！、……“”")
+                tap("#")
+                swipe("#",by:-90)
+                precondition(symbolPage==2 && model.previewText=="你好，。？！、……“”#")
+                tap("℃")
+                swipe("￥",by:90)
+                precondition(symbolPage==1 && model.previewText=="你好，。？！、……“”#℃")
+                tap("——")
+                precondition(model.previewText=="你好，。？！、……“”#℃——")
+                for page in 0..<SymbolPager.pageCount {
+                    symbolPage = page
+                    switchPage()
+                    precondition(model.board == .symbols && keyRects.count == 36)
+                    precondition(keyRects.filter { SymbolPager.page(page).contains($0.0.id) }.count == 30)
+                    for (key, rect) in keyRects {
+                        precondition(bounds.contains(rect) || rv.bounds.offsetBy(dx: rightOffset, dy: 0).contains(rect))
+                        precondition(rect.width > 8 && rect.height > 8)
+                        precondition(hitKeyAndRect(at: CGPoint(x: rect.midX, y: rect.midY))?.0.id == key.id)
+                    }
+                    for i in keyRects.indices {
+                        for j in keyRects.indices where j > i {
+                            precondition(!keyRects[i].1.intersects(keyRects[j].1))
+                        }
+                    }
+                    precondition(model.previewText == "你好，。？！、……“”#℃——")
+                }
+                tap("返回")
+                switchPage()
+                precondition(model.prefs.board == .split && model.board == layout)
+            }
+            print("PASS", f, "split typing, nine-key deletion, punctuation paging and return")
+        }
+    }
+}

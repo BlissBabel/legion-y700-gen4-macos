@@ -60,7 +60,7 @@ struct FocusPolicy<Element: Equatable> {
         automatic = false
         return .hide
     }
-    mutating func update(_ field: Element?, visible: Bool) -> Action {
+    mutating func update(_ field: Element?, visible: Bool, followVisible: Bool = false) -> Action {
         timeouts = 0
         guard let field else {
             // Debounce closing a visible panel, not re-entering a dismissed field.
@@ -72,9 +72,28 @@ struct FocusPolicy<Element: Equatable> {
         missed = 0
         if current != field { dismissed = nil }
         current = field
+        if visible && followVisible {
+            automatic = true
+            dismissed = nil
+        }
         guard !visible, dismissed != field else { return .none }
         automatic = true
         return .show
+    }
+}
+
+// Only a short press followed by release can dismiss a retained chat editor.
+struct EditorTap {
+    private var down: CGPoint?
+    mutating func start(_ point: CGPoint) { down = point }
+    mutating func cancel() { down = nil }
+    mutating func moved(_ point: CGPoint) {
+        if let down, hypot(point.x-down.x, point.y-down.y) > 12 { cancel() }
+    }
+    mutating func finish(_ point: CGPoint) -> Bool {
+        moved(point)
+        defer { cancel() }
+        return down != nil
     }
 }
 
@@ -121,6 +140,13 @@ struct RetapTracker<Element: Equatable> {
             return nil
         }
         return candidate
+    }
+
+    // A missing frame and a failed hit test do not prove an outside tap.
+    mutating func consumeOutside(_ candidate: Candidate, now: TimeInterval) -> Bool {
+        guard activeCandidate(now: now)?.seq == candidate.seq else { return false }
+        clear()
+        return true
     }
 
     /// Validates an async probe result on the main actor before clearing dismissed state.

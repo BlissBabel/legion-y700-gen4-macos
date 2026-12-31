@@ -4,6 +4,80 @@ import Foundation
 
 @main
 struct TypingTests {
+    static func checkSplit() throws {
+        var prefs = Preferences()
+        precondition(Board.allCases == [.full, .touch, .nine, .split, .digits, .symbols])
+        precondition(Board(rawValue: "双拇指分体键盘") == .split)
+        let legacy = try JSONEncoder().encode(prefs)
+        prefs = try JSONDecoder().decode(Preferences.self, from: legacy)
+        precondition(!prefs.split && prefs.board == .full)
+        prefs.board = .split
+        precondition(prefs.activeBoard == .touch && prefs.supportsGlide)
+        for input in [Board.touch, .nine] {
+            prefs.selectPage(input)
+            for page in [Board.digits, .symbols] {
+                prefs.selectPage(page)
+                precondition(prefs.board == .split && prefs.activeBoard == page)
+                precondition(prefs.usesNineSize == (input == .nine))
+                prefs.selectPage(prefs.activeLetters)
+                precondition(prefs.activeBoard == input && prefs.board == .split)
+            }
+            prefs = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(prefs))
+            precondition(prefs.board == .split && prefs.activeBoard == input)
+            for layout in Board.allCases where layout != .split {
+                prefs.board = layout
+                precondition(!prefs.split && prefs.activeBoard == layout)
+                prefs.board = .split
+                precondition(prefs.activeBoard == input)
+            }
+        }
+        print("PASS default layout, split page return, layout persistence and native layouts")
+        precondition(KeyboardTransparency.opacity(5) == 0.95 && KeyboardTransparency.opacity(100) == 0.15)
+        let suite = "org.elden.split.tests." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        defer { defaults.removePersistentDomain(forName:suite) }
+        let screens = [CGRect(x:0,y:50,width:1520,height:844),CGRect(x:0,y:48,width:952,height:1420)]
+        var saved = [String:CGRect]()
+        for screen in screens {
+            for right in [false,true] {
+                let g = WingGeometry(screen:screen,right:right)
+                var rect = g.restored(defaults)
+                for corner in KeyboardGeometry.Corner.allCases {
+                    let before = rect
+                    rect = g.drag(before,corner,by:CGPoint(x:corner.left ? 4 : -5,y:corner.top ? -6 : 7))
+                    precondition(before.width > rect.width && before.height > rect.height)
+                    precondition(corner.left ? before.maxX==rect.maxX : before.minX==rect.minX)
+                    precondition(corner.top ? before.minY==rect.minY : before.maxY==rect.maxY)
+                    g.save(rect,to:defaults)
+                    precondition(g.restored(defaults)==rect)
+                    for extreme in [-10000.0,10000.0] {
+                        let r = g.drag(rect,corner,by:CGPoint(x:extreme,y:extreme))
+                        precondition(screen.contains(r) && r.width>=g.minWidth && r.height>=g.minHeight)
+                        precondition(right ? r.minX>screen.midX : r.maxX<screen.midX)
+                    }
+                }
+                if right {rect = g.drag(rect,.topLeft,by:CGPoint(x:11,y:20))}
+                g.save(rect,to:defaults)
+                let moved = g.moved(rect,by:CGPoint(x:right ? -8 : 9,y:right ? 46 : 71))
+                precondition(moved.size == rect.size && moved.minY > rect.minY)
+                for amount in [-10000.0,10000.0] {
+                    let limit = g.moved(moved,by:CGPoint(x:amount,y:amount))
+                    precondition(screen.contains(limit) && screen.contains(WingGeometry.handleFrame(limit)))
+                    precondition(right ? limit.minX > screen.midX : limit.maxX < screen.midX)
+                }
+                g.save(moved,to:defaults)
+                saved[g.prefix]=moved
+            }
+        }
+        for screen in screens.reversed() {
+            for right in [true,false] {
+                let g = WingGeometry(screen:screen,right:right)
+                precondition(g.restored(UserDefaults(suiteName:suite)!)==saved[g.prefix])
+            }
+        }
+        print("OK: independent geometry for 8 corners x 2 orientations, restore and extreme drags")
+    }
+
     static func checkFocus() {
         for args in [[], ["--background"], ["--input-status"], ["--background", "--input-status"]] {
             var f = FocusPolicy<String>()
@@ -40,6 +114,21 @@ struct TypingTests {
         precondition(dismissed.update(1, visible: false) == .none)
         precondition(dismissed.update(2, visible: false) == .show)
 
+        var tap = EditorTap()
+        tap.start(.zero)
+        tap.moved(CGPoint(x: 30, y: 2))
+        precondition(!tap.finish(.zero))
+        tap.start(.zero)
+        tap.cancel()
+        precondition(!tap.finish(.zero))
+        tap.start(.zero)
+        precondition(tap.finish(CGPoint(x: 2, y: 4)))
+        var outside = RetapTracker<Int>()
+        let first = outside.recordClick(at: .zero, now: 1)
+        let next = outside.recordClick(at: .zero, now: 1.1)
+        precondition(!outside.consumeOutside(first, now: 1.15))
+        precondition(outside.consumeOutside(next, now: 1.16))
+        precondition(!outside.consumeOutside(next, now: 1.17))
         var pinned = FocusPolicy<Int>()
         precondition(pinned.launch(auto: true, trusted: true, arguments: ["--show"], external: true) == .show)
         precondition(pinned.update(1, visible: true) == .none)
@@ -141,6 +230,7 @@ struct TypingTests {
         try await checkShortcuts()
         checkCandidateInsertion()
         checkPanelSizes()
+        try checkSplit()
         checkNumberPad()
         let panel = KeyboardState()
         panel.previewText = ""
