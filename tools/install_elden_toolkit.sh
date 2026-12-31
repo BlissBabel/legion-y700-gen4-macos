@@ -27,6 +27,9 @@ DRY_RUN=0
 ASSUME_YES=0
 KEEP_LEGACY_APPS=0
 CENTER_INSTALLED_IN_RUN=0
+CENTER_FIRST_INSTALL=0
+LEGACY_TOOLBOX_WAS_RUNNING=0
+LEGACY_AUTOSTART_PRESENT=0
 STATUS_INSTALLED_IN_RUN=0
 UNLOCK_INSTALLED_IN_RUN=0
 TCC_REFRESH_APPS=()
@@ -411,7 +414,13 @@ install_tool() {
           return 1
         }
       fi
+      if [ ! -d "$APPS_DIR/EldenCenter.app" ] && [ ! -f "$RECEIPTS/center.json" ]; then
+        CENTER_FIRST_INSTALL=1
+      fi
       if [ "$KEEP_LEGACY_APPS" -eq 0 ] && [ "$(uname -s)" = Darwin ]; then
+        if [ -f "$USER_AGENTS_DIR/org.elden.EldenStatus.plist" ] || [ -f "$USER_AGENTS_DIR/org.elden.EldenKeyboard.plist" ]; then
+          LEGACY_AUTOSTART_PRESENT=1
+        fi
         local legacy_apps=(
           "EldenStatus.app:org.elden.EldenStatus"
           "EldenToolbox.app:org.elden.EldenToolbox"
@@ -435,6 +444,9 @@ install_tool() {
         disable_user_app_agent "org.erhai.osk"
         disable_user_app_agent "org.erhai.status"
         if [ "$DRY_RUN" -eq 0 ]; then
+          if run_as_user pgrep -x EldenToolbox >/dev/null 2>&1; then
+            LEGACY_TOOLBOX_WAS_RUNNING=1
+          fi
           run_as_user pkill -x EldenStatus 2>/dev/null || true
           run_as_user pkill -x EldenToolbox 2>/dev/null || true
           run_as_user pkill -x EldenKeyboard 2>/dev/null || true
@@ -1277,12 +1289,17 @@ if [ "$CENTER_INSTALLED_IN_RUN" -eq 1 ]; then
     fi
   elif [ "$ACTION" = update ]; then
     if [ "$AUTOSTART_MODE" != "off" ] && [ ! -f "$USER_AGENTS_DIR/org.elden.EldenCenter.plist" ] && \
-       { [ "$AUTOSTART_MODE" = "on" ] || [ -f "$USER_AGENTS_DIR/org.elden.EldenStatus.plist" ] || [ -f "$USER_AGENTS_DIR/org.elden.EldenKeyboard.plist" ]; }; then
+       { [ "$AUTOSTART_MODE" = "on" ] || [ "$CENTER_FIRST_INSTALL" -eq 1 ] || [ "$LEGACY_AUTOSTART_PRESENT" -eq 1 ] || \
+         [ -f "$USER_AGENTS_DIR/org.elden.EldenStatus.plist" ] || [ -f "$USER_AGENTS_DIR/org.elden.EldenKeyboard.plist" ]; }; then
       write_user_app_agent "org.elden.EldenCenter" "$APPS_DIR/EldenCenter.app/Contents/MacOS/EldenCenter" "--background"
       echo "    [提示] 已平滑迁移登录自启至 EldenCenter（后台驻留菜单栏）。"
     elif [ -f "$USER_AGENTS_DIR/org.elden.EldenCenter.plist" ] && [ "$DRY_RUN" -eq 0 ]; then
       run_as_user launchctl kickstart -k "gui/${TARGET_UID}/org.elden.EldenCenter" 2>/dev/null || true
     fi
+  fi
+  if [ "$LEGACY_TOOLBOX_WAS_RUNNING" -eq 1 ] && [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -d "$APPS_DIR/EldenCenter.app" ]; then
+    echo "    [窗口切换] 正在拉起全新的 EldenCenter 管理中心窗口..."
+    run_as_user /usr/bin/open -a "$APPS_DIR/EldenCenter.app" >/dev/null 2>&1 || true
   fi
 elif [ "$ACTION" = install ] && { [ "$STATUS_INSTALLED_IN_RUN" -eq 1 ] || [ "$UNLOCK_INSTALLED_IN_RUN" -eq 1 ]; }; then
   if [ "$AUTOSTART_MODE" = "off" ]; then

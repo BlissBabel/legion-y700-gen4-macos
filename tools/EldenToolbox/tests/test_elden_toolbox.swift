@@ -211,6 +211,12 @@ struct TestEldenToolbox {
             hostedByCenter: false, centerZipDigest: nil, codes: [.status, .ota], uninstall: false, aligning: true))
         precondition(!ComponentPackage.shouldUseUnifiedCenter(
             hostedByCenter: true, centerZipDigest: fakeDigest, codes: [.status], uninstall: true, aligning: false))
+        precondition(!ComponentPackage.isUpdateAction(
+            aligning: true, firstInstalled: true, migratingFromLegacy: true, centerInstalledOnDisk: false))
+        precondition(ComponentPackage.isUpdateAction(
+            aligning: true, firstInstalled: true, migratingFromLegacy: true, centerInstalledOnDisk: true))
+        precondition(ComponentPackage.isUpdateAction(
+            aligning: true, firstInstalled: false, migratingFromLegacy: false, centerInstalledOnDisk: false))
         records[1].catalog = target
         let retry = AlignmentPlan(records, target: target)
         precondition(retry.changes.map(\.code) == [.keyboard, .ota, .toolbox])

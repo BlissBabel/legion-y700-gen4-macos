@@ -822,21 +822,22 @@ def run_checks(repo_root: Path, workspace_root: Path | None = None) -> tuple[lis
                 errors.append(f"KNOWN_GOOD.BOOT.BIN symlink ({target_name}) != experiments.jsonl latest KNOWN_GOOD ({latest_kg})")
 
         # Dual-repo patch & tool parity (subsystem patch series vs monolithic z2 snapshot)
-        ws_patch = ws_root / "elden-9008/patches/z2_elden_v1.0.0.patch"
-        pub_patch_dir = repo_root / "patches/v1.0.0-elden"
-        if ws_patch.is_file() and pub_patch_dir.is_dir():
-            import importlib.util
-            _sp_path = repo_root / "scripts/split_elden_patch.py"
-            _sp_spec = importlib.util.spec_from_file_location("split_elden_patch", _sp_path)
-            assert _sp_spec and _sp_spec.loader
-            _sp = importlib.util.module_from_spec(_sp_spec)
-            _sp_spec.loader.exec_module(_sp)
-            try:
-                _sp.check_parity(ws_patch, pub_patch_dir)
-            except (AssertionError, ValueError, FileNotFoundError) as exc:
-                errors.append(f"DRIFT: elden-9008/patches/z2_elden_v1.0.0.patch != public patches/v1.0.0-elden/: {exc}")
-        elif ws_patch.is_file():
-            errors.append("DRIFT: missing public subsystem patch directory patches/v1.0.0-elden/")
+        import importlib.util
+        _sp_path = repo_root / "scripts/split_elden_patch.py"
+        _sp_spec = importlib.util.spec_from_file_location("split_elden_patch", _sp_path)
+        assert _sp_spec and _sp_spec.loader
+        _sp = importlib.util.module_from_spec(_sp_spec)
+        _sp_spec.loader.exec_module(_sp)
+        for ver in ("v1.0.0", "v1.1.0"):
+            ws_patch = ws_root / f"elden-9008/patches/z2_elden_{ver}.patch"
+            pub_patch_dir = repo_root / f"patches/{ver}-elden"
+            if ws_patch.is_file() and pub_patch_dir.is_dir():
+                try:
+                    _sp.check_parity(ws_patch, pub_patch_dir)
+                except (AssertionError, ValueError, FileNotFoundError) as exc:
+                    errors.append(f"DRIFT: elden-9008/patches/z2_elden_{ver}.patch != public patches/{ver}-elden/: {exc}")
+            elif ws_patch.is_file():
+                errors.append(f"DRIFT: missing public subsystem patch directory patches/{ver}-elden/")
 
         for rel_ws, rel_pub in (
             ("elden-9008/scripts/patch_invariants.py", "scripts/patch_invariants.py"),

@@ -663,6 +663,16 @@ struct ComponentPackage: Sendable {
         return aligning || codes.contains(where: { centerHosted.contains($0) })
     }
 
+    static func isUpdateAction(
+        aligning: Bool,
+        firstInstalled: Bool,
+        migratingFromLegacy: Bool,
+        centerInstalledOnDisk: Bool
+    ) -> Bool {
+        if migratingFromLegacy && !centerInstalledOnDisk { return false }
+        return aligning || firstInstalled
+    }
+
     func apply(_ tools: [ToolRecord], uninstall: Bool = false, aligning: Bool = false) async throws {
         guard let first = tools.first else { return }
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -687,8 +697,15 @@ struct ComponentPackage: Sendable {
         guard FileManager.default.fileExists(atPath: script.path) else {
             throw UpdateError("找不到工具箱内置安装脚本。")
         }
+        let centerInstalledOnDisk = FileManager.default.fileExists(atPath: "/Applications/EldenCenter.app")
+        let installed = Self.isUpdateAction(
+            aligning: aligning,
+            firstInstalled: first.installed,
+            migratingFromLegacy: migratingFromLegacy,
+            centerInstalledOnDisk: centerInstalledOnDisk
+        )
         let command = Self.command(script: script.path, codes: codes,
-                                   installed: aligning || first.installed, uninstall: uninstall,
+                                   installed: installed, uninstall: uninstall,
                                    unifiedCenter: unifiedCenter)
         let (ok, message) = ToolboxScanner.runAdminScript(shellCommand: command)
         if !ok { throw UpdateError(message) }
