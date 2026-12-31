@@ -348,6 +348,7 @@ private final class LockedLineBuffer: @unchecked Sendable {
 @MainActor
 private final class OtaUpdateViewModel: ObservableObject {
     enum Phase: Equatable {
+        case idle
         case checking
         case upToDate
         case pendingRestart
@@ -358,7 +359,7 @@ private final class OtaUpdateViewModel: ObservableObject {
         case failed(OtaErrorDiagnosis)
     }
 
-    @Published var phase: Phase = .checking
+    @Published var phase: Phase = .idle
     @Published var release: SystemRelease?
     @Published var selectedSource: UpdateSource = UpdateSource.selected
     @Published var activeMirrorLabel: String = ""
@@ -431,7 +432,10 @@ private final class OtaUpdateViewModel: ObservableObject {
     }
 
     func startCheck(expectedUpdater: String?, finished: @escaping (SystemRelease?) -> Void) {
-        if isBusy { return }
+        if isBusy {
+            finished(nil)
+            return
+        }
         self.expectedUpdater = expectedUpdater
         self.completionHandler = finished
         self.selectedSource = UpdateSource.selected
@@ -630,6 +634,14 @@ private final class OtaUpdateViewModel: ObservableObject {
         }
     }
 
+    func resetIfIdleOrChecking() {
+        if phase == .checking {
+            activeTask?.cancel()
+            activeTask = nil
+            SystemUpdate.setChecking(false)
+            phase = .idle
+        }
+    }
     func copyLogsToClipboard() {
         var text = logs.joined(separator: "\n")
         if case let .failed(diag) = phase {
@@ -1193,7 +1205,7 @@ private struct OtaUpdateSheetView: View {
 
             Group {
                 switch vm.phase {
-                case .checking:
+                case .idle, .checking:
                     checkingBody
                 case .upToDate:
                     upToDateBody
@@ -1263,7 +1275,7 @@ private struct OtaUpdateSheetView: View {
 
     private var emblemStyle: AnimatedEmblem.Style {
         switch vm.phase {
-        case .checking, .running: return .working
+        case .idle, .checking, .running: return .working
         case .awaitingAuth: return .awaitingAuth
         case .ready: return .ready
         case .upToDate, .pendingRestart, .succeeded: return .success
@@ -1273,7 +1285,7 @@ private struct OtaUpdateSheetView: View {
 
     private var headerTitle: String {
         switch vm.phase {
-        case .checking: return "正在检查系统更新"
+        case .idle, .checking: return "正在检查系统更新"
         case .upToDate: return "当前系统已是最新版本"
         case .pendingRestart: return "新系统已写入，重启生效"
         case .ready: return vm.release?.installedSumsSha256 == nil ? "发现系统更新（缺少本机版本记录）" : "发现新的系统更新"
@@ -1802,6 +1814,8 @@ private final class OtaUpdateWindowController: NSObject, NSWindowDelegate {
         }
         if viewModel.canCancel {
             viewModel.cancelActiveOperation()
+        } else {
+            viewModel.resetIfIdleOrChecking()
         }
         return true
     }
