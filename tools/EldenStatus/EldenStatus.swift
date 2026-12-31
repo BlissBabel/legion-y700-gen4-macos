@@ -3897,10 +3897,21 @@ final class EldenLockManager: NSObject {
             let shouldRetry = self.state.onSwitchVerifyTimeout(onConsole: onConsole, screenLocked: locked,
                 soleDesktop: onConsole && Self.isSoleDesktop())
             if shouldRetry, self.switchGate != nil {
-                Self.sacSwitchToLoginWindowFn?()
+                let request = Self.sacSwitchToLoginWindowFn
+                DispatchQueue.global(qos: .userInitiated).async {
+                    request?()
+                }
                 self.armSwitchVerifyTimeout()
-            } else if onConsole && !locked && !self.switchedForCurrentLock {
-                DesktopController.shared.resume()
+            } else {
+                // Never leak the shared login-switch gate after retries exhaust; otherwise
+                // wake rescue (`elden-unlock-ctl rescue-native-lock`) stays blocked with BUSY forever.
+                if let gate = self.switchGate {
+                    eldenFinishSwitch(gate.fileDescriptor)
+                    self.switchGate = nil
+                }
+                if onConsole && !locked && !self.switchedForCurrentLock {
+                    DesktopController.shared.resume()
+                }
             }
         }
         switchVerifyWork = work
@@ -3929,7 +3940,11 @@ final class EldenLockManager: NSObject {
                     switchGate = gate
                     cancelWakeChecks()
                     DesktopController.shared.restore()
-                    request()
+                    // Dispatch off MainActor: SACSwitchToLoginWindow() can block up to 30s if logind stalls,
+                    // which would freeze EldenStatus and delay writing PRELOCK ack to elden-powerkey-sleep.
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        request()
+                    }
                     armSwitchVerifyTimeout()
                     return true
                 }
