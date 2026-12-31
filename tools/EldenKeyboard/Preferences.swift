@@ -7,11 +7,16 @@ enum TypingMode: String, Codable, CaseIterable {
     case pinyin = "中文"
     case english = "英文"
 
+    // Language alone does not identify the physical ANSI punctuation keys.
+    static func usesUSKeys(_ id: String) -> Bool {
+        ["com.apple.keylayout.abc", "com.apple.keylayout.us"].contains(id.lowercased())
+    }
+
     static func resolve(id: String, language: String) -> Self {
         let name = id.lowercased()
         if name.contains("pinyin") || name.hasSuffix(".itabc") { return .pinyin }
         if name.hasPrefix("com.apple.keylayout.") &&
-            (language.hasPrefix("en") || ["com.apple.keylayout.abc", "com.apple.keylayout.us"].contains(name)) {
+            (language.hasPrefix("en") || usesUSKeys(name)) {
             return .english
         }
         return .system
@@ -211,8 +216,14 @@ struct Preferences: Codable, Equatable {
     var filterSpelling: ((String?) -> Void)?
     enum Strip { case normal, more }
     @Published var strip = Strip.normal
+    @Published var manuallyShown = false
+    private(set) var symbolsFromDigits = false
     @Published var prefs = KeyboardState.loadPreferences() {
         didSet {
+            // Capture both layout-menu and key transitions before rebuilding the canvas.
+            if prefs.activeBoard != oldValue.activeBoard {
+                symbolsFromDigits = oldValue.activeBoard == .digits && prefs.activeBoard == .symbols
+            }
             defer { changed?(oldValue) }
             guard previewText == nil else { return }
             let defaults = UserDefaults.standard

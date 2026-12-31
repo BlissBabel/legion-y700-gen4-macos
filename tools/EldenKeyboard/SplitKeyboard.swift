@@ -95,6 +95,10 @@ struct SplitStrip: View {
                 }
             } else if !right, model.board == .symbols, let hint = model.commitHint {
                 Text(hint).font(.system(size:16,weight:.medium))
+            } else if right, let notice = model.shortcutNotice {
+                Text(notice).font(.system(size: 14, weight: .medium))
+                    .lineLimit(2).minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity)
             } else if right {
                 Spacer(minLength: 0)
                 if model.needsAccess { strip.tool("授权") }
@@ -114,48 +118,52 @@ struct SplitStrip: View {
     }
     var body:some View {
         GeometryReader { proxy in
-            let width = proxy.size.width - 10
+            let dismiss = right && (model.manuallyShown || model.secure || !model.prefs.auto || model.needsAccess)
+            let width = max(0, proxy.size.width - 10 - (dismiss ? 40 : 0))
             let strip = TopStrip(model:model)
-            Group {
-                if model.secure {
-                    HStack {
-                        Label("安全输入", systemImage:"lock.fill")
-                    }
-                } else if !model.panel.isEmpty {
-                    HStack {
-                        if !right {
-                            Button("返回") { model.action?("返回") }.frame(width:62,height:40)
-                            Text(model.shortcutNotice ?? model.panel).lineLimit(1)
-                        } else {
-                            if model.panel == "快捷键" {
-                                Button("添加"){model.action?("添加快捷键")}
-                                Button("配置"){model.action?("配置快捷键")}
-                            }
-                            strip.tool("设置")
+            HStack(spacing: 4) {
+                Group {
+                    if model.secure {
+                        HStack {
+                            Label("安全输入", systemImage:"lock.fill")
                         }
-                    }
-                } else if !right && toolbar && model.raw.isEmpty {
-                    HStack {
-                        Button {toolbar=false} label:{Image(systemName:"chevron.backward").frame(width:36,height:40).contentShape(Rectangle())}
-                        ScrollView(.horizontal,showsIndicators:false) {
-                            HStack {
-                                Button("快捷键"){toolbar=false;model.action?("快捷键")}
-                                if model.prefs[showsTool: Shortcut.voice.id] {
-                                    ShortcutButton(model:model,shortcut:model.prefs.voiceShortcut) {
-                                        Text(model.prefs.voiceButtonTitle).frame(height:38)
+                    } else if !model.panel.isEmpty {
+                        HStack {
+                            if !right {
+                                Button("返回") { model.action?("返回") }.frame(width:62,height:40)
+                                Text(model.shortcutNotice ?? model.panel).lineLimit(1)
+                            } else {
+                                if model.panel == "快捷键" {
+                                    Button("添加"){model.action?("添加快捷键")}
+                                    Button("配置"){model.action?("配置快捷键")}
+                                }
+                                strip.tool("设置")
+                            }
+                        }
+                    } else if !right && toolbar && model.raw.isEmpty {
+                        HStack {
+                            Button {toolbar=false} label:{Image(systemName:"chevron.backward").frame(width:36,height:40).contentShape(Rectangle())}
+                            ScrollView(.horizontal,showsIndicators:false) {
+                                HStack {
+                                    Button("快捷键"){toolbar=false;model.action?("快捷键")}
+                                    if model.prefs[showsTool: Shortcut.voice.id] {
+                                        ShortcutButton(model:model,shortcut:model.prefs.voiceShortcut) {
+                                            Text(model.prefs.voiceButtonTitle).frame(height:38)
+                                        }
+                                    }
+                                    ForEach(model.prefs.order.filter {model.prefs[showsTool:$0]},id:\.self){id in
+                                        strip.tool(id)
                                     }
                                 }
-                                ForEach(model.prefs.order.filter {model.prefs[showsTool:$0]},id:\.self){id in
-                                    strip.tool(id)
-                                }
                             }
                         }
+                    } else {
+                        side(right,width:width)
                     }
-                } else {
-                    side(right,width:width)
-                }
-            }.frame(width:width,height:44)
-             .background(model.secure || !model.panel.isEmpty || (!right && toolbar && model.raw.isEmpty) ? fill : .clear,in:RoundedRectangle(cornerRadius:13))
+                }.frame(width:width,height:44)
+                 .background(model.secure || !model.panel.isEmpty || (!right && toolbar && model.raw.isEmpty) ? fill : .clear,in:RoundedRectangle(cornerRadius:13))
+                if dismiss { strip.tool("收起") }
+            }
              .padding(.horizontal,5).buttonStyle(.plain).font(.system(size:17,weight:.medium))
         }
     }

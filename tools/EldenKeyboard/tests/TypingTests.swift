@@ -79,6 +79,11 @@ struct TypingTests {
     }
 
     static func checkFocus() {
+        for name in ["ABC", "US", "Dvorak", "Colemak", "British"] {
+            let id = "com.apple.keylayout." + name
+            precondition(TypingMode.resolve(id: id, language: "en") == .english)
+            precondition(TypingMode.usesUSKeys(id) == (name == "ABC" || name == "US"))
+        }
         for args in [[], ["--background"], ["--input-status"], ["--background", "--input-status"]] {
             var f = FocusPolicy<String>()
             precondition(f.launch(auto: true, trusted: true, arguments: args) == .none)

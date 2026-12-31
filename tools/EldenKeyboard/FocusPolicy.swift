@@ -17,7 +17,7 @@ struct FocusPolicy<Element: Equatable> {
     enum Action { case show, hide, none }
     private var current: Element?
     private var dismissed: Element?
-    private var automatic = false
+    private(set) var automatic = false
     private var missed = 0
     private var timeouts = 0
 
@@ -60,7 +60,7 @@ struct FocusPolicy<Element: Equatable> {
         automatic = false
         return .hide
     }
-    mutating func update(_ field: Element?, visible: Bool, followVisible: Bool = false) -> Action {
+    mutating func update(_ field: Element?, visible: Bool) -> Action {
         timeouts = 0
         guard let field else {
             // Debounce closing a visible panel, not re-entering a dismissed field.
@@ -72,10 +72,6 @@ struct FocusPolicy<Element: Equatable> {
         missed = 0
         if current != field { dismissed = nil }
         current = field
-        if visible && followVisible {
-            automatic = true
-            dismissed = nil
-        }
         guard !visible, dismissed != field else { return .none }
         automatic = true
         return .show

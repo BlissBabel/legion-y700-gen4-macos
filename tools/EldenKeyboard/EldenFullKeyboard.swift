@@ -569,7 +569,10 @@ private final class KeyInjector {
     }
 
     // Only use a physical key when the active layout can produce this mark.
-    func typeMark(_ value: String, mode: TypingMode) -> Bool {
+    func typeMark(_ value: String) -> Bool {
+        let source = InputSourceHelper.current()
+        let mode = source.mode
+        guard mode == .pinyin || (mode == .english && TypingMode.usesUSKeys(source.id)) else { return false }
         let plain = [",":kVK_ANSI_Comma, ".":kVK_ANSI_Period, "/":kVK_ANSI_Slash,
                      ";":kVK_ANSI_Semicolon, "'":kVK_ANSI_Quote, "[":kVK_ANSI_LeftBracket,
                      "]":kVK_ANSI_RightBracket, "\\":kVK_ANSI_Backslash, "-":kVK_ANSI_Minus,
@@ -999,7 +1002,6 @@ private final class FullKeyboardCanvasView: NSView {
     var external:((String)->Void)?
     private var group = 0, selecting = false
     private var symbolPage = 0
-    private var symbolsFromDigits = false
     private var showingSymbols: Bool { model.board == .symbols && model.panel.isEmpty }
     private let trail = CAShapeLayer()
     private let injector: KeyInjector?
@@ -1875,11 +1877,11 @@ private extension FullKeyboardCanvasView {
             let page = KeyDef("标点页码", "\(symbolPage + 1) / \(SymbolPager.pageCount)",
                               action:.tool("标点页码"),style:.function)
             let hint = KeyDef("标点滑动", "← 左右滑动 →", w:1.4,action:.tool("标点滑动"),style:.function)
-            let backToSource = KeyDef("返回", "返回", action: .tool(symbolsFromDigits ? "123" : "ABC"), style: .function)
+            let backToSource = KeyDef("返回", "返回", action: .tool(model.symbolsFromDigits ? "123" : "ABC"), style: .function)
             let blank = KeyDef("space","空格",w:1.25,action:.vk(CGKeyCode(kVK_Space)),style:.space,repeat:true)
             let enter = KeyDef("ret",symbol:"return",action:.vk(CGKeyCode(kVK_Return)),style:.accent)
             var footer = [page, hint, backToSource, blank, enter]
-            if !model.prefs.split && !symbolsFromDigits { footer.insert(button("123"), at: 2) }
+            if !model.prefs.split && !model.symbolsFromDigits { footer.insert(button("123"), at: 2) }
             result.append(footer)
             return result
         }
@@ -1888,7 +1890,6 @@ private extension FullKeyboardCanvasView {
     func switchPage(symbolSlide direction: Int = 0) {
         if model.board != .symbols {
             symbolPage = 0
-            symbolsFromDigits = false
         }
         if model.strip != .normal { model.strip = .normal }
         for slot in activeSlots.values { slot.stopRepeat() }
@@ -1936,7 +1937,6 @@ private extension FullKeyboardCanvasView {
             model.panel = ""
             if layout == .symbols {
                 guard resolveComposition() else { return }
-                symbolsFromDigits = model.board == .digits
                 symbolPage = 0
             }
             if layout == model.board { switchPage() } else { model.prefs.selectPage(layout) }
@@ -2021,7 +2021,7 @@ private extension FullKeyboardCanvasView {
             model.commitHint = "请点输入框"
             return false
         }
-        if symbol, injector?.typeMark(value, mode: InputSourceHelper.current().mode) == true {
+        if symbol, injector?.typeMark(value) == true {
             return true
         }
         guard CGPreflightPostEventAccess() else {
@@ -2952,7 +2952,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             lastEditor = editor
         }
         guard autoEnabled, !externalConnected else { return }
-        if retained, outside, panel.isVisible, let candidate = retapCandidate,
+        if focus.automatic, retained, outside, panel.isVisible, let candidate = retapCandidate,
            retap.consumeOutside(candidate, now: ProcessInfo.processInfo.systemUptime) {
             dismissManually()
             return
@@ -2962,7 +2962,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                                      policy: focus, now: ProcessInfo.processInfo.systemUptime) {
             focus.clearDismissedForRetap()
         }
-        switch focus.update(editor, visible: panel.isVisible, followVisible: model.prefs.split) {
+        switch focus.update(editor, visible: panel.isVisible) {
         case .show: showPanel()
         case .hide: hidePanel()
         case .none: break
@@ -3530,6 +3530,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     private func showPanel() {
+        model.manuallyShown = !focus.automatic
         cancelClickFollowUp(clearRetap: true)
         refit()
         if model.previewText == nil {
