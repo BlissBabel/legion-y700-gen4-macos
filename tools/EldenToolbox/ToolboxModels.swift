@@ -305,10 +305,12 @@ struct ToolboxSnapshot: Sendable {
 
 struct PermissionEvaluationInput: Sendable {
     var keyboardInstalled: Bool = false
+    var keyboardHostedByStatus: Bool = false
     var keyboardProbe: AppPermissionProbe?
     var statusInstalled: Bool = false
     var statusProbe: AppPermissionProbe?
     var padInstalled: Bool = false
+    var padHostedByStatus: Bool = false
     var padProbe: AppPermissionProbe?
     var unlockInstalled: Bool = false
     var unlockPluginInstalled: Bool = false
@@ -348,7 +350,47 @@ enum PermissionEvaluator {
     static func evaluate(_ input: PermissionEvaluationInput) -> [PermissionItem] {
         var items: [PermissionItem] = []
 
-        // 1. EldenKeyboard Accessibility & PostEvent
+        // 0. Unified Microkernel Host Accessibility (when EldenStatus hosts pad/keyboard workers)
+        if input.statusInstalled && (input.padHostedByStatus || input.keyboardHostedByStatus) {
+            var hostedNames: [String] = []
+            if input.keyboardHostedByStatus { hostedNames.append("悬浮键盘") }
+            if input.padHostedByStatus { hostedNames.append("触控板") }
+            let impactText = "一次授权即可驱动状态栏、" + hostedNames.joined(separator: "与")
+            if let p = input.statusProbe, let ax = p.axTrusted, let post = p.postEvent {
+                items.append(PermissionItem(
+                    id: "status_accessibility",
+                    category: .privacy,
+                    toolName: "状态中心（统一宿主）",
+                    title: "辅助功能",
+                    status: (ax && post) ? .granted : .missing,
+                    required: true,
+                    impact: impactText,
+                    howToFix: "隐私与安全性 → 辅助功能（仅需开启 EldenStatus）",
+                    target: .accessibility,
+                    revealPath: "/Applications/EldenStatus.app",
+                    tccResetService: "Accessibility",
+                    tccResetBundleId: "org.elden.EldenStatus"
+                ))
+            } else {
+                items.append(PermissionItem(
+                    id: "status_accessibility",
+                    category: .privacy,
+                    toolName: "状态中心（统一宿主）",
+                    title: "辅助功能",
+                    status: .unknown,
+                    required: true,
+                    impact: impactText,
+                    howToFix: "隐私与安全性 → 辅助功能（仅需开启 EldenStatus）",
+                    target: .accessibility,
+                    revealPath: "/Applications/EldenStatus.app",
+                    tccResetService: "Accessibility",
+                    tccResetBundleId: "org.elden.EldenStatus"
+                ))
+            }
+        }
+
+        // 1. Standalone EldenKeyboard Accessibility & PostEvent (legacy layout only)
+        if !input.keyboardHostedByStatus {
         if !input.keyboardInstalled {
             items.append(PermissionItem(
                 id: "kb_accessibility",
@@ -394,8 +436,10 @@ enum PermissionEvaluator {
                 tccResetBundleId: "org.elden.EldenKeyboard"
             ))
         }
+        }
 
-        // 2. EldenPad (embedded inside EldenStatus) Accessibility / PostEvent
+        // 2. Standalone EldenPad Accessibility / PostEvent (legacy nested .app layout only)
+        if !input.padHostedByStatus {
         let padPath = "/Applications/EldenStatus.app/Contents/PlugIns/EldenPad.app"
         if !input.padInstalled {
             items.append(PermissionItem(
@@ -440,6 +484,7 @@ enum PermissionEvaluator {
                 tccResetService: "Accessibility",
                 tccResetBundleId: "org.elden.EldenPad"
             ))
+        }
         }
 
         // 3. EldenStatus Input Monitoring (global Ctrl+Cmd+Q lock monitor)

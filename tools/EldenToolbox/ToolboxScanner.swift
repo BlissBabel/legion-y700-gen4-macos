@@ -179,8 +179,12 @@ enum ToolboxScanner {
         let toolboxInstalled = isExecutable("/Applications/EldenToolbox.app/Contents/MacOS/EldenToolbox")
         let statusInstalled = fileExists("/Applications/EldenStatus.app")
         let padPath = "/Applications/EldenStatus.app/Contents/PlugIns/EldenPad.app"
-        let padInstalled = fileExists(padPath)
-        let keyboardInstalled = fileExists("/Applications/EldenKeyboard.app")
+        let padWorkerPath = "/Applications/EldenStatus.app/Contents/Helpers/elden-pad-worker"
+        let kbdWorkerPath = "/Applications/EldenStatus.app/Contents/Helpers/elden-kbd-worker"
+        let padHostedByStatus = isExecutable(padWorkerPath)
+        let keyboardHostedByStatus = isExecutable(kbdWorkerPath)
+        let padInstalled = padHostedByStatus || fileExists(padPath)
+        let keyboardInstalled = keyboardHostedByStatus || fileExists("/Applications/EldenKeyboard.app")
         let unlockAppInstalled = fileExists("/Applications/EldenUnlock.app")
         let unlockPluginInstalled = fileExists("/Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle")
         let adminBundleInstalled = fileExists("/Library/Security/SecurityAgentPlugins/EldenAdmin.bundle")
@@ -194,7 +198,7 @@ enum ToolboxScanner {
 
         let statusRunning = isProcessRunning(exactName: "EldenStatus")
         let refreshdRunning = isProcessRunning(exactName: "elden-refreshd")
-        let keyboardRunning = isProcessRunning(exactName: "EldenKeyboard")
+        let keyboardRunning = isProcessRunning(exactName: "elden-kbd-worker") || isProcessRunning(exactName: "EldenKeyboard")
         let unlockdRunning = isProcessRunning(exactName: "elden-unlockd")
         let powerkeyRunning = isProcessRunning(exactName: "elden-powerkey-sleep")
 
@@ -220,7 +224,7 @@ enum ToolboxScanner {
         let unlockSnap = unlockdRunning ? queryUnlockDaemonStatus() : nil
         // The Face directory is readable only by the daemon.
         let faceInstalled = unlockSnap?.faceAvailable == true
-        let kbProbe = keyboardInstalled
+        let kbProbe = (!keyboardHostedByStatus && keyboardInstalled)
             ? probeAppPermissions(
                 appBundlePath: "/Applications/EldenKeyboard.app",
                 executablePath: "/Applications/EldenKeyboard.app/Contents/MacOS/EldenKeyboard"
@@ -232,7 +236,7 @@ enum ToolboxScanner {
                 executablePath: "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus"
             )
             : nil
-        let padProbe = padInstalled
+        let padProbe = (!padHostedByStatus && fileExists(padPath))
             ? probeAppPermissions(
                 appBundlePath: padPath,
                 executablePath: "\(padPath)/Contents/MacOS/EldenPad"
@@ -244,10 +248,12 @@ enum ToolboxScanner {
 
         let evalInput = PermissionEvaluationInput(
             keyboardInstalled: keyboardInstalled,
+            keyboardHostedByStatus: keyboardHostedByStatus,
             keyboardProbe: kbProbe,
             statusInstalled: statusInstalled,
             statusProbe: stProbe,
             padInstalled: padInstalled,
+            padHostedByStatus: padHostedByStatus,
             padProbe: padProbe,
             unlockInstalled: unlockAppInstalled,
             unlockPluginInstalled: unlockPluginInstalled,

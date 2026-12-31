@@ -149,7 +149,12 @@ class TestEldenWizardCore(unittest.TestCase):
                 exe.parent.mkdir(parents=True)
                 exe.touch()
                 toolkit.sync_status("tablet.local", run=run, dry_run=False)
-                self.assertEqual(run.call_args.args[0][-2:], [f"{app}/", "tablet.local:/Applications/EldenStatus.app/"])
+                self.assertEqual(run.call_count, 2)
+                rsync_cmd, ssh_cmd = [call.args[0] for call in run.call_args_list]
+                self.assertEqual(rsync_cmd[-2:], [f"{app}/", "tablet.local:/Applications/EldenStatus.app/"])
+                self.assertEqual(ssh_cmd[:2], ["ssh", "tablet.local"])
+                self.assertIn("Elden Local Code Signing", ssh_cmd[2])
+                run.reset_mock()
 
     def test_full_toolkit_sync_is_independent_of_status_app(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.object(wiz, "REPO_ROOT", Path(td)):

@@ -2205,11 +2205,28 @@ private struct PreviewResult: View {
 }
 
 @MainActor
+private func resolveLexiconURL() -> URL? {
+    let args = CommandLine.arguments
+    if let idx = args.firstIndex(of: "--resource-dir"), idx + 1 < args.count {
+        let candidate = URL(fileURLWithPath: args[idx + 1]).appendingPathComponent("Pinyin.txt")
+        if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+    }
+    if let url = Bundle.main.url(forResource: "Pinyin", withExtension: "txt") {
+        return url
+    }
+    let sibling = URL(fileURLWithPath: CommandLine.arguments[0])
+        .resolvingSymlinksInPath()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("Resources/Pinyin.txt")
+    return FileManager.default.fileExists(atPath: sibling.path) ? sibling : nil
+}
+
+@MainActor
 private func loadLexicon(for cv: FullKeyboardCanvasView) {
+    let lexiconURL = resolveLexiconURL()
     DispatchQueue.global(qos: .userInitiated).async { [weak cv] in
-        let lexicon = Bundle.main.url(forResource: "Pinyin", withExtension: "txt").flatMap {
-            try? Lexicon(url: $0)
-        }
+        let lexicon = lexiconURL.flatMap { try? Lexicon(url: $0) }
         DispatchQueue.main.async { [weak cv] in
             cv?.lexicon = lexicon
             if CommandLine.arguments.contains("--input-status"), let cv, cv.model.previewText == nil {
@@ -2217,7 +2234,7 @@ private func loadLexicon(for cv: FullKeyboardCanvasView) {
                     "autoShow": cv.model.prefs.auto, "axTrusted": AXIsProcessTrusted(),
                     "postAccess": CGPreflightPostEventAccess(), "glide": cv.model.prefs.glide,
                     "layout": cv.model.board.rawValue, "secure": cv.model.secure]
-                UserDefaults.standard.set(status, forKey: "LastInputStatus")
+                kEldenKeyboardDefaults.set(status, forKey: "LastInputStatus")
             }
             cv?.model.loading = false
             cv?.refreshChoices()
@@ -2293,9 +2310,25 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
            message: { [weak self] in self?.shortcutNotice($0) })
     }
 
+    private var managedByHost: Bool { CommandLine.arguments.contains("--managed-by-host") }
+
     private func restartKeyboard() {
         guard !model.restarting, !screenLocked else { return }
         model.restarting = true
+        if managedByHost {
+            // Hosted bare helper under EldenStatus.app/Contents/Helpers/: ask parent host to respawn
+            // via Process() so TCC responsible-process attribution stays intact.
+            DistributedNotificationCenter.default().postNotificationName(
+                NSNotification.Name("org.elden.EldenKeyboard.requestRestart"),
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                NSApp.terminate(nil)
+            }
+            return
+        }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
         configuration.activates = false
@@ -2388,7 +2421,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         guard connected != externalConnected else { return }
         externalConnected = connected
         if CommandLine.arguments.contains("--input-status") {
-            UserDefaults.standard.set(connected, forKey: "ExternalKeyboardConnected")
+            kEldenKeyboardDefaults.set(connected, forKey: "ExternalKeyboardConnected")
         }
         if connected {
             let hideAuto = focus.suspendAutomatic() == .hide
@@ -2514,7 +2547,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         IOHIDManagerSetDeviceMatching(keyboards, ["DeviceUsagePage": 1, "DeviceUsage": 6] as CFDictionary)
         IOHIDManagerScheduleWithRunLoop(keyboards, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
         if CommandLine.arguments.contains("--input-status") {
-            UserDefaults.standard.set(false, forKey: "ExternalKeyboardConnected")
+            kEldenKeyboardDefaults.set(false, forKey: "ExternalKeyboardConnected")
         }
         refreshKeyboards()
         let center = NSWorkspace.shared.notificationCenter
@@ -2570,10 +2603,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             updateIcon()
             if !allowed { resetFocus() }
             if CommandLine.arguments.contains("--input-status"),
-               var status = UserDefaults.standard.dictionary(forKey: "LastInputStatus") {
+               var status = kEldenKeyboardDefaults.dictionary(forKey: "LastInputStatus") {
                 status["axTrusted"] = allowed
                 status["postAccess"] = CGPreflightPostEventAccess()
-                UserDefaults.standard.set(status, forKey: "LastInputStatus")
+                kEldenKeyboardDefaults.set(status, forKey: "LastInputStatus")
             }
             NSLog("[EldenKeyboard] AutoShow AX=%d", allowed ? 1 : 0)
         }
@@ -2710,6 +2743,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         dnc.addObserver(
             self, selector: #selector(menuToggle),
             name: NSNotification.Name("org.elden.EldenKeyboard.toggle"), object: nil
+        )
+        dnc.addObserver(
+            self, selector: #selector(handleExternalAutoShow(_:)),
+            name: NSNotification.Name("org.elden.EldenKeyboard.setAutoShow"), object: nil
         )
         dnc.addObserver(
             self, selector: #selector(onScreenLocked),
@@ -3041,11 +3078,25 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         statusItem = item
     }
 
+    @objc private func handleExternalAutoShow(_ notification: Notification) {
+        let enabled: Bool
+        if let val = notification.userInfo?["enabled"] as? Bool {
+            enabled = val
+        } else {
+            kEldenKeyboardDefaults.synchronize()
+            enabled = kEldenKeyboardDefaults.object(forKey: "AutoShowOnFocus") as? Bool ?? true
+        }
+        if model.prefs.auto != enabled {
+            model.prefs.auto = enabled
+        }
+    }
+
     private func updateIcon() {
         guard let btn = statusItem?.button else { return }
         let needsTrust = autoEnabled && !trusted && !panel.isVisible
+        let ownerLabel = managedByHost ? "EldenStatus" : "EldenKeyboard"
         btn.toolTip = needsTrust
-            ? "EldenKeyboard（辅助功能未授权，右键打开授权页）"
+            ? "EldenKeyboard（请在辅助功能中授权 \(ownerLabel)，右键打开授权页）"
             : (panel.isVisible ? "收起键盘" : "显示键盘")
         let name = panel.isVisible
             ? "keyboard.chevron.compact.down"

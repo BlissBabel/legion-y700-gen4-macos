@@ -413,8 +413,30 @@ install_tool() {
       plist_src="$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
 
       install_user_app_bundle "$app_src" "$APPS_DIR/EldenStatus.app"
+      if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -f "$SCRIPT_DIR/elden_codesign.sh" ]; then
+        # Stage 2: anchor EldenStatus.app + Contents/Helpers/* to a stable local certificate when
+        # available (or create one on-device) so future updates never invalidate TCC grants.
+        # shellcheck source=/dev/null
+        source "$SCRIPT_DIR/elden_codesign.sh"
+        local local_sign_id
+        local_sign_id="$(run_root bash -c "cd /tmp && source '$SCRIPT_DIR/elden_codesign.sh' && elden_ensure_local_signing_cert" 2>/dev/null | tail -n 1 || true)"
+        if [ -n "$local_sign_id" ] && [ "$local_sign_id" != "-" ]; then
+          run_root bash -c "cd /tmp && source '$SCRIPT_DIR/elden_codesign.sh' && elden_seal_sign_status_app '$APPS_DIR/EldenStatus.app' '$local_sign_id'" >/dev/null 2>&1 || true
+          echo "    [固定签名] 已使用本机证书 ($ELDEN_LOCAL_CERT_CN) 密封签名 EldenStatus.app 及其内置 Worker"
+        fi
+      fi
       queue_tcc_refresh_app "$APPS_DIR/EldenStatus.app"
-      queue_tcc_refresh_app "$APPS_DIR/EldenStatus.app/Contents/PlugIns/EldenPad.app"
+      if [ -d "$APPS_DIR/EldenStatus.app/Contents/PlugIns/EldenPad.app" ]; then
+        queue_tcc_refresh_app "$APPS_DIR/EldenStatus.app/Contents/PlugIns/EldenPad.app"
+      fi
+      if [ -x "$APPS_DIR/EldenStatus.app/Contents/Helpers/elden-kbd-worker" ]; then
+        # Avoid duplicate keyboard instances when EldenStatus hosts elden-kbd-worker directly.
+        if [ "$DRY_RUN" -eq 0 ]; then
+          run_as_user launchctl bootout "gui/${TARGET_UID}/org.elden.EldenKeyboard" 2>/dev/null || true
+          run_as_user pkill -x EldenKeyboard 2>/dev/null || true
+        fi
+        echo "    [单权限宿主] 触控板与悬浮键盘已内置托管于 EldenStatus.app，仅需为 EldenStatus 开启一次辅助功能权限"
+      fi
       run_root install -d -m 755 /usr/local/bin
       run_root install -o root -g wheel -m 755 "$daemon_src" /usr/local/bin/elden-refreshd
       local warmup_src

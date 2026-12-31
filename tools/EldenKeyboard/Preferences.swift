@@ -2,6 +2,11 @@ import Carbon
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 import SwiftUI
 
+/// Explicit preference suite so standalone `.app` and bare `Contents/Helpers/elden-kbd-worker`
+/// share identical user settings (layout, T9, shortcuts, AutoShowOnFocus) without loss.
+let kEldenKeyboardSuiteName = "org.elden.EldenKeyboard"
+let kEldenKeyboardDefaults: UserDefaults = UserDefaults(suiteName: kEldenKeyboardSuiteName) ?? .standard
+
 enum TypingMode: String, Codable, CaseIterable {
     case system = "系统"
     case pinyin = "中文"
@@ -117,9 +122,9 @@ struct Preferences: Codable, Equatable {
     var numberRow = false, spaceCursor = true, alternate = true
     var delay = 0.38
     var fuzzy = Set<String>()
-    var sounds = UserDefaults.standard.object(forKey: "KeySounds") as? Bool ?? true
-    var haptics = UserDefaults.standard.object(forKey: "KeyHaptics") as? Bool ?? true
-    var auto = UserDefaults.standard.object(forKey: "AutoShowOnFocus") as? Bool ?? true
+    var sounds = kEldenKeyboardDefaults.object(forKey: "KeySounds") as? Bool ?? true
+    var haptics = kEldenKeyboardDefaults.object(forKey: "KeyHaptics") as? Bool ?? true
+    var auto = kEldenKeyboardDefaults.object(forKey: "AutoShowOnFocus") as? Bool ?? true
     // Switching temporarily to numbers or symbols should not move the keys.
     var usesNineSize: Bool {
         board == .nine || ((board == .digits || board == .symbols) && letters == .nine)
@@ -134,7 +139,7 @@ struct Preferences: Codable, Equatable {
         return p
     }
     private static func savedPreferences() -> Preferences {
-        let defaults = UserDefaults.standard
+        let defaults = kEldenKeyboardDefaults
         if let data = defaults.data(forKey: "Typing.v2"),
            let prefs = try? JSONDecoder().decode(Preferences.self, from: data) { return prefs }
         guard let data = defaults.data(forKey: "Typing.v1"),
@@ -162,7 +167,7 @@ struct Preferences: Codable, Equatable {
         didSet {
             defer { changed?(oldValue) }
             guard previewText == nil else { return }
-            let defaults = UserDefaults.standard
+            let defaults = kEldenKeyboardDefaults
             defaults.set(try? JSONEncoder().encode(prefs), forKey: "Typing.v2")
             defaults.set(prefs.auto, forKey: "AutoShowOnFocus")
             defaults.set(prefs.sounds, forKey: "KeySounds")
@@ -727,14 +732,14 @@ struct PanelSizing {
     var usingCustom: Bool
     var title: String { usingCustom && custom != nil ? "自定" : preset.title }
 
-    init(nine: Bool, defaults: UserDefaults = .standard) {
+    init(nine: Bool, defaults: UserDefaults = kEldenKeyboardDefaults) {
         let prefix = nine ? "NineKey" : ""
         preset = PanelSizePreset(rawValue: defaults.object(forKey: prefix + "PanelSize") as? Int ?? 1) ?? .standard
         custom = defaults.string(forKey: prefix + "CustomPanelSize").map(NSSizeFromString)
         usingCustom = defaults.bool(forKey: prefix + "UsesCustomSize") && custom != nil
     }
 
-    func save(nine: Bool, defaults: UserDefaults = .standard) {
+    func save(nine: Bool, defaults: UserDefaults = kEldenKeyboardDefaults) {
         let prefix = nine ? "NineKey" : ""
         defaults.set(preset.rawValue, forKey: prefix + "PanelSize")
         defaults.set(usingCustom, forKey: prefix + "UsesCustomSize")

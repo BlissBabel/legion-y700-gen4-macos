@@ -1172,6 +1172,198 @@ private enum PermissionGuide {
     }
 }
 
+/// Manages bare Mach-O worker processes under `Contents/Helpers/` spawned via `Process()`
+/// (never LaunchServices) so workers inherit EldenStatus's single TCC Accessibility/PostEvent grant
+/// while keeping full OS process isolation (kernel releases HID Seize & display leases on worker exit).
+@MainActor
+private final class HelperSupervisor: NSObject {
+    static let shared = HelperSupervisor()
+
+    private var padProc: Process?
+    private var padOnExit: (() -> Void)?
+    private var kbdProc: Process?
+    private var kbdCrashTimes: [TimeInterval] = []
+    private var kbdSuppressedByUser = false
+    private(set) var kbdFaulted = false
+
+    private var helpersDir: URL {
+        Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers", isDirectory: true)
+    }
+    private var resourcesDir: URL {
+        Bundle.main.bundleURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+    }
+
+    var padWorkerURL: URL? {
+        let u = helpersDir.appendingPathComponent("elden-pad-worker")
+        return FileManager.default.isExecutableFile(atPath: u.path) ? u : nil
+    }
+    var kbdWorkerURL: URL? {
+        let u = helpersDir.appendingPathComponent("elden-kbd-worker")
+        return FileManager.default.isExecutableFile(atPath: u.path) ? u : nil
+    }
+
+    var isPadRunning: Bool {
+        if let p = padProc, p.isRunning { return true }
+        return !NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenPad").isEmpty
+    }
+
+    var isStandaloneKeyboardRunning: Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenKeyboard").isEmpty
+    }
+
+    var isKeyboardRunning: Bool {
+        if let p = kbdProc, p.isRunning { return true }
+        return isStandaloneKeyboardRunning
+    }
+
+    @discardableResult
+    func startPad(arguments: [String] = [], onExit: (() -> Void)? = nil) -> Bool {
+        stopPad()
+        if let worker = padWorkerURL {
+            let proc = Process()
+            proc.executableURL = worker
+            proc.arguments = arguments
+            proc.terminationHandler = { [weak self] terminated in
+                Task { @MainActor in
+                    guard let self, self.padProc === terminated else { return }
+                    self.padProc = nil
+                    let cb = self.padOnExit
+                    self.padOnExit = nil
+                    cb?()
+                }
+            }
+            do {
+                try proc.run()
+                padProc = proc
+                padOnExit = onExit
+                return true
+            } catch {
+                NSLog("[HelperSupervisor] failed to spawn elden-pad-worker: %@", error.localizedDescription)
+                return false
+            }
+        }
+        // Fallback for legacy bundle layout with nested PlugIns/EldenPad.app
+        if let url = Bundle.main.builtInPlugInsURL?.appendingPathComponent("EldenPad.app"),
+           FileManager.default.fileExists(atPath: url.path) {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = false
+            cfg.arguments = arguments
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, err in
+                if let err { NSLog("[HelperSupervisor] legacy EldenPad launch failed: %@", err.localizedDescription) }
+            }
+            return true
+        }
+        return false
+    }
+
+    func stopPad() {
+        padOnExit = nil
+        if let p = padProc {
+            padProc = nil
+            if p.isRunning { p.terminate() }
+        }
+        for legacy in NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenPad") {
+            legacy.terminate()
+        }
+    }
+
+    func startManagedKeyboardIfEligible(show: Bool = false) {
+        guard let worker = kbdWorkerURL else { return }
+        if isStandaloneKeyboardRunning { return }
+        if let p = kbdProc, p.isRunning {
+            if show {
+                DistributedNotificationCenter.default().postNotificationName(
+                    NSNotification.Name("org.elden.EldenKeyboard.toggle"), object: nil)
+            }
+            return
+        }
+        kbdSuppressedByUser = false
+        kbdFaulted = false
+        spawnKeyboardWorker(worker: worker, show: show)
+    }
+
+    func toggleKeyboard() {
+        if let worker = kbdWorkerURL {
+            if isKeyboardRunning {
+                DistributedNotificationCenter.default().postNotificationName(
+                    NSNotification.Name("org.elden.EldenKeyboard.toggle"), object: nil)
+            } else {
+                kbdSuppressedByUser = false
+                kbdFaulted = false
+                spawnKeyboardWorker(worker: worker, show: true)
+            }
+            return
+        }
+        // Fallback for standalone /Applications/EldenKeyboard.app
+        if isStandaloneKeyboardRunning {
+            DistributedNotificationCenter.default().postNotificationName(
+                NSNotification.Name("org.elden.EldenKeyboard.toggle"), object: nil)
+        } else {
+            let url = URL(fileURLWithPath: "/Applications/EldenKeyboard.app")
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.arguments = ["--show"]
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+        }
+    }
+
+    @objc func handleKeyboardRestartRequest(_ note: Notification) {
+        guard let worker = kbdWorkerURL else { return }
+        kbdSuppressedByUser = false
+        kbdFaulted = false
+        if let p = kbdProc, p.isRunning {
+            p.terminate()
+        }
+        kbdProc = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, !self.isStandaloneKeyboardRunning else { return }
+            self.spawnKeyboardWorker(worker: worker, show: false)
+        }
+    }
+
+    private func spawnKeyboardWorker(worker: URL, show: Bool) {
+        let proc = Process()
+        proc.executableURL = worker
+        var args = ["--managed-by-host", "--resource-dir", resourcesDir.path]
+        args.append(show ? "--show" : "--background")
+        proc.arguments = args
+        proc.terminationHandler = { [weak self] terminated in
+            Task { @MainActor in
+                guard let self, self.kbdProc === terminated else { return }
+                self.kbdProc = nil
+                guard !self.kbdSuppressedByUser, terminated.terminationStatus != 0 else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                self.kbdCrashTimes = self.kbdCrashTimes.filter { now - $0 < 60.0 }
+                self.kbdCrashTimes.append(now)
+                if self.kbdCrashTimes.count <= 3 {
+                    NSLog("[HelperSupervisor] elden-kbd-worker exited (%d); respawning (%d/3)",
+                          terminated.terminationStatus, self.kbdCrashTimes.count)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                        self?.startManagedKeyboardIfEligible(show: false)
+                    }
+                } else {
+                    self.kbdFaulted = true
+                    NSLog("[HelperSupervisor] elden-kbd-worker faulted (>=3 crashes in 60s); circuit breaker tripped")
+                }
+            }
+        }
+        do {
+            try proc.run()
+            kbdProc = proc
+        } catch {
+            NSLog("[HelperSupervisor] failed to spawn elden-kbd-worker: %@", error.localizedDescription)
+        }
+    }
+
+    func stopAll() {
+        kbdSuppressedByUser = true
+        stopPad()
+        if let p = kbdProc {
+            kbdProc = nil
+            if p.isRunning { p.terminate() }
+        }
+    }
+}
+
 // MARK: - Status popover
 
 @MainActor
@@ -1320,24 +1512,15 @@ final class StatusPopoverController: NSViewController {
 
     private var caffeinateProc: Process?
 
-    private var padApp: NSRunningApplication? {
-        NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenPad").first
-    }
-
     @objc private func pointerChanged(_ sender:NSSegmentedControl) {
         guard !DesktopController.shared.ownsPointer else { return }
         if sender.selectedSegment == 0 {
-            padApp?.terminate()
-        } else if padApp == nil, let root=Bundle.main.builtInPlugInsURL {
-            let url=root.appendingPathComponent("EldenPad.app")
-            let config=NSWorkspace.OpenConfiguration()
-            config.activates=false
+            HelperSupervisor.shared.stopPad()
+        } else if !HelperSupervisor.shared.isPadRunning {
             dismiss?()
             DispatchQueue.main.asyncAfter(deadline:.now()+0.25) {
                 guard !DesktopController.shared.ownsPointer else { return }
-                NSWorkspace.shared.openApplication(at:url,configuration:config) { _,error in
-                    if error != nil { NSLog("EldenPad did not launch") }
-                }
+                _ = HelperSupervisor.shared.startPad()
             }
         }
     }
@@ -1737,10 +1920,11 @@ final class StatusPopoverController: NSViewController {
         let dispCard = PanelSection(rows: [makeGroupHeading("显示与外接屏"), vigBlock, yuvBlock, hdmi120Block], spacing: 10)
 
         // Group 3: Peripherals & Input
+        let kbAuthTarget = HelperSupervisor.shared.kbdWorkerURL != nil ? "EldenStatus" : "EldenKeyboard"
         let kbAutoBlock = makeSwitchBlock(
             "点击输入框自动弹出键盘", symbol: "keyboard",
             toggle: kbAutoShowSwitch,
-            note: Theme.label("需在“辅助功能”中允许 EldenKeyboard，外接物理键盘时自动避让。", size: 11.5, color: .secondaryLabelColor),
+            note: Theme.label("仅需在“辅助功能”中授权 \(kbAuthTarget)，外接物理键盘时自动避让。", size: 11.5, color: .secondaryLabelColor),
             action: #selector(kbAutoShowChanged(_:))
         )
         let kbAuthBtn = NSButton(title: "前往授权辅助功能 ›", target: self, action: #selector(openKeyboardAccessibilityGuide))
@@ -2034,8 +2218,9 @@ final class StatusPopoverController: NSViewController {
 
     @objc private func openKeyboardAccessibilityGuide() {
         dismiss?()
+        let ownerName = HelperSupervisor.shared.kbdWorkerURL != nil ? "EldenStatus" : "EldenKeyboard"
         DispatchQueue.main.async {
-            PermissionGuide.showAccessibilityGuide(feature: "点击输入框自动弹出键盘", appName: "EldenKeyboard")
+            PermissionGuide.showAccessibilityGuide(feature: "点击输入框自动弹出键盘", appName: ownerName)
         }
     }
 
@@ -2528,9 +2713,13 @@ final class StatusPopoverController: NSViewController {
         usbMuxBlock.isHidden = !s.usbMuxAvailable
         if s.usbMuxAvailable {
             usbMuxSeg.selectedSegment = max(0, min(2, s.usbMuxPolicyCode))
-            usbMuxNote.stringValue = s.usbMuxPort == 2
-                ? "当前由短边口连接 U 盘/扩展坞，长边口可专供充电。"
-                : "当前由长边口连接 U 盘/扩展坞（默认长边优先）。"
+            if s.usbMuxPort == 2 {
+                usbMuxNote.stringValue = s.usbHostRole == "host"
+                    ? "当前由短边口连接 U 盘/扩展坞，长边口可专供充电。"
+                    : "当前由短边口连接电脑，长边口可独立 PD 快充。"
+            } else {
+                usbMuxNote.stringValue = "当前由长边口连接 U 盘/扩展坞（默认长边优先）。"
+            }
         }
 
         kbAutoShowSwitch.state = KeyboardAutoShowBridge.isEnabled() ? .on : .off
@@ -2619,7 +2808,7 @@ final class StatusPopoverController: NSViewController {
 
         let desktop = DesktopController.shared
         pointerSeg.isEnabled = !desktop.ownsPointer
-        pointerSeg.selectedSegment = desktop.ownsPointer ? (desktop.mode == .pad ? 1 : -1) : (padApp == nil ? 0 : 1)
+        pointerSeg.selectedSegment = desktop.ownsPointer ? (desktop.mode == .pad ? 1 : -1) : (HelperSupervisor.shared.isPadRunning ? 1 : 0)
         chargeRow.isHidden = !s.chargeCtrlEnabled
         if s.chargeCtrlEnabled {
             // Segment order: 0=Stock(0), 1=Limit80(2), 2=Window4060(3), 3=Bypass(1)
@@ -2706,16 +2895,7 @@ final class StatusPopoverController: NSViewController {
 
     @objc private func toggleKeyboard() {
         dismiss?()
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenKeyboard")
-        if running.isEmpty {
-            let url = URL(fileURLWithPath: "/Applications/EldenKeyboard.app")
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.arguments = ["--show"]
-            NSWorkspace.shared.openApplication(at: url, configuration: configuration)
-        } else {
-            DistributedNotificationCenter.default().postNotificationName(
-                NSNotification.Name("org.elden.EldenKeyboard.toggle"), object: nil)
-        }
+        HelperSupervisor.shared.toggleKeyboard()
     }
 
     private func isRotationLocked() -> Bool {
@@ -3761,17 +3941,17 @@ private final class DesktopController: NSObject {
     }
 
     private(set) var mode = Mode(rawValue: UserDefaults.standard.integer(forKey: "ExternalDisplayMode")) ?? .extended
-    private var helper: NSRunningApplication?
+    private var helperActive = false
     private var launching = false
     private var requested: Mode?
     private var transition = false
     private var failed = false
     private var retried = false
     private var suspended = false
-    private var running: Bool { launching || helper?.isTerminated == false }
+    private var running: Bool { launching || (helperActive && HelperSupervisor.shared.isPadRunning) }
     var ownsPointer: Bool { running || (!failed && !suspended && mode != .extended && connected && supported) }
     private var blanked: Bool {
-        helper?.isTerminated == false && requested == mode &&
+        helperActive && HelperSupervisor.shared.isPadRunning && requested == mode &&
             IOKitReader.property(ofClass: "ErhaiBacklight", key: "elden-panel-blanked") as? Bool == true
     }
     var supported: Bool {
@@ -3814,7 +3994,8 @@ private final class DesktopController: NSObject {
         retried = false
         if running {
             IOKitReader.setProperty(ofClass: "ErhaiBacklight", key: "elden-panel-blank", value: false)
-            helper?.terminate()
+            helperActive = false
+            HelperSupervisor.shared.stopPad()
         }
         requested = nil
     }
@@ -3825,55 +4006,52 @@ private final class DesktopController: NSObject {
     }
 
     func reconcile() {
-        if mode == .extended && helper == nil && !launching { return }
+        if mode == .extended && !helperActive && !launching { return }
         let online = connected
         if !online || blanked { failed = false; retried = false }
-        if let app = helper, app.isTerminated {
+        if helperActive && !HelperSupervisor.shared.isPadRunning {
             if requested != nil && online {
                 failed = retried
                 retried = true
                 displayChanged()
             }
-            helper = nil
+            helperActive = false
             requested = nil
         }
         let desired = !suspended && mode != .extended && online && supported ? mode : nil
         if launching || transition { return }
-        if requested != desired, let app = helper {
+        if requested != desired, helperActive {
             requested = nil
-            app.terminate()
+            helperActive = false
+            HelperSupervisor.shared.stopPad()
             return
         }
-        guard let desired, !failed, helper == nil, !suspended,
+        guard let desired, !failed, !helperActive, !suspended,
               let session = CGSessionCopyCurrentDictionary() as? [String: Any],
               session[kCGSessionOnConsoleKey as String] as? Bool == true,
-              session["CGSSessionScreenIsLocked"] as? Bool != true,
-              let url = Bundle.main.builtInPlugInsURL?.appendingPathComponent("EldenPad.app") else { return }
-        if let pad = NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenPad").first {
-            pad.terminate()
+              session["CGSSessionScreenIsLocked"] as? Bool != true else { return }
+        if HelperSupervisor.shared.isPadRunning {
+            HelperSupervisor.shared.stopPad()
             return
         }
-        let cfg = NSWorkspace.OpenConfiguration()
-        cfg.activates = false
-        cfg.arguments = [desired == .pad ? "--external-pad" : "--external-only"]
         launching = true
         requested = desired
-        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { [weak self] app, error in
-            Task { @MainActor in
-                guard let self else { return }
-                self.launching = false
-                self.helper = app
-                if error != nil || app == nil {
-                    self.failed = self.requested == self.mode && !self.suspended && self.connected
-                    self.requested = nil
-                }
-                if self.suspended || self.requested != self.mode || !self.connected {
-                    self.requested = nil
-                    app?.terminate()
-                }
-                self.displayChanged()
-            }
+        let args = [desired == .pad ? "--external-pad" : "--external-only"]
+        let ok = HelperSupervisor.shared.startPad(arguments: args) { [weak self] in
+            self?.displayChanged()
         }
+        launching = false
+        helperActive = ok
+        if !ok {
+            failed = requested == mode && !suspended && connected
+            requested = nil
+        }
+        if suspended || requested != mode || !connected {
+            requested = nil
+            helperActive = false
+            HelperSupervisor.shared.stopPad()
+        }
+        displayChanged()
     }
 
     @objc func displayChanged() {
@@ -4519,9 +4697,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         defer { showingPadAlert = false }
         closePanel()
         let alert = NSAlert()
+        let ownerApp = HelperSupervisor.shared.padWorkerURL != nil ? "EldenStatus" : "EldenPad"
         alert.messageText = "触控板模式需要授权"
         alert.informativeText = """
-        已回到直接触控。请前往“系统设置”→“隐私与安全性”→“系统与App保护覆盖”，允许 EldenPad 控制指针。
+        已回到直接触控。请前往“系统设置 → 隐私与安全性 → 辅助功能”，允许「\(ownerApp)」控制指针。
 
         开启权限后，请回到状态中心重新选择“触控板”，或在“显示与休眠”里重新选择“黑屏触控板”。
         """
@@ -4582,6 +4761,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self, selector: #selector(padAccessDenied(_:)),
             name: .init("org.elden.EldenPad.postAccessDenied"), object: nil
         )
+        DistributedNotificationCenter.default().addObserver(
+            HelperSupervisor.shared, selector: #selector(HelperSupervisor.handleKeyboardRestartRequest(_:)),
+            name: .init("org.elden.EldenKeyboard.requestRestart"), object: nil
+        )
+        HelperSupervisor.shared.startManagedKeyboardIfEligible(show: false)
         let wsnc = NSWorkspace.shared.notificationCenter
         lifecycleObservers.append(wsnc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
             object: nil, queue: .main) { [weak self] _ in
@@ -4647,7 +4831,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         lifecycleObservers.removeAll()
         removePanelMonitors()
         DesktopController.shared.restore()
-        NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenPad").first?.terminate()
+        HelperSupervisor.shared.stopAll()
         powerHold.stop()
         EldenLockManager.shared.stop()
     }
