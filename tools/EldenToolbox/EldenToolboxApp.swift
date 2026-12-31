@@ -1300,7 +1300,9 @@ private struct ToolsPage: View {
                 Toggle("接收测试版（Pre-release）更新", isOn: $includePrerelease)
                     .toggleStyle(.checkbox)
                     .disabled(vm.busy)
-                    .onChange(of: includePrerelease) { vm.checkComponents() }
+                    .onChange(of: includePrerelease) {
+                        if !SystemUpdate.isWindowOpen { vm.checkComponents() }
+                    }
                 if !vm.componentMessage.isEmpty {
                     Text(vm.componentMessage).font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

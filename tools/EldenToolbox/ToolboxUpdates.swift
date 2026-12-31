@@ -421,8 +421,17 @@ struct ComponentPackage: Sendable {
     }
 
     static func latest(selection: UpdateSource, includePrerelease: Bool = UpdateSource.includePrerelease) async throws -> Self {
-        try await DownloadSlot.transfer(selection) {
-            try await resolveLatestMultiSource(selection: selection, includePrerelease: includePrerelease)
+        // Metadata check only reads remote manifests into memory and writes nothing to
+        // ~/Library/Caches/EldenSelfUpdate, so it must not acquire the exclusive download lock
+        // (otherwise toggling Pre-release collides with elden-self-update --check-only).
+        do {
+            return try await resolveLatestMultiSource(selection: selection, includePrerelease: includePrerelease)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            throw UpdateSource.Failure(selection, error.localizedDescription)
         }
     }
 

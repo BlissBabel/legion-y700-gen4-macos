@@ -1792,6 +1792,7 @@ private final class OtaUpdateWindowController: NSObject, NSWindowDelegate {
 
     private let viewModel = OtaUpdateViewModel()
     private var window: NSWindow?
+    var isVisible: Bool { window?.isVisible == true }
 
     func presentAndCheck(expectedUpdater: String?, finished: @escaping (SystemRelease?) -> Void) {
         let win = ensureWindow()
@@ -1845,6 +1846,7 @@ private final class OtaUpdateWindowController: NSObject, NSWindowDelegate {
 @MainActor
 enum SystemUpdate {
     private(set) static var checking = false
+    static var isWindowOpen: Bool { OtaUpdateWindowController.shared.isVisible }
 
     fileprivate static func setChecking(_ value: Bool) {
         checking = value
