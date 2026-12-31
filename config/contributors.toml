@@ -110,7 +110,7 @@ highlights = [
 ]
 
 [[contributors]]
-name = "17691065702.love@gmail.com"
+name = "17691065702.love"
 roles = ["hw-test", "docs"]
 highlights = [
   { summary = "完成 TB322FC 机内安装器 Apple ID 登录失败根因定位与真机修复验证（Pitfall #158），并完成两轮 Apple 生态（iCloud、钥匙串、AirDrop、IDS/BAA 边界）真机联调取证", ref = "" },
