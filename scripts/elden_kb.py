@@ -330,7 +330,7 @@ def render_troubleshooting_toc(index_data: dict) -> str:
         AUTO_INDEX_START,
         "## 快速排障索引（症状 / 报错签名速查）",
         "",
-        f"> **AI Agent / 命令行毫秒级检索**（零外部依赖，同时覆盖本文、全部 {pf_count} 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`）：  ",
+        f"> **命令行检索**覆盖本文、全部 {pf_count} 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>",
         "> `python3 scripts/elden_kb.py search \"<报错码或症状>\" --json` · `python3 scripts/elden_kb.py diagnose <黑匣子日志.txt>`",
         "",
         "| 章节 | 症状 / 排障主题 | 关联 Pitfall | 跳转 |",

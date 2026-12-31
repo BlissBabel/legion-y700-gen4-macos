@@ -5,7 +5,7 @@
 <!-- AUTO-INDEX:START -->
 ## 快速排障索引（症状 / 报错签名速查）
 
-> **AI Agent / 命令行毫秒级检索**（零外部依赖，同时覆盖本文、全部 158 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`）：  
+> **命令行检索**覆盖本文、全部 159 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
 > `python3 scripts/elden_kb.py search "<报错码或症状>" --json` · `python3 scripts/elden_kb.py diagnose <黑匣子日志.txt>`
 
 | 章节 | 症状 / 排障主题 | 关联 Pitfall | 跳转 |
@@ -17,14 +17,14 @@
 | §4 | 休眠硬重启、电源键不息屏与蓝牙外设排查（Issue #3） | `#19`, `#63`, `#64`, `#66`, `#113`, `#114` … | [直达](#sleep-powerkey-bt) |
 | §5 | 禁装模块与 `boot-args` 拼写门禁 | — | [直达](#banned-modules) |
 | §6 | 进 9008、快速重启脱困与无损还原原厂安卓 | — | [直达](#recovery) |
-| §6.1 | 刷机中途出现「快速无限重启、无法长按关机、进不去 9008」怎么脱困？（Pitfall #78） | `#7`, `#71`, `#77`, `#78` | L186 |
-| §6.2 | 进 9008 后一键无损还原原厂安卓 | — | L206 |
+| §6.1 | 刷机中途出现「快速无限重启、无法长按关机、进不去 9008」怎么脱困？（Pitfall #78） | `#7`, `#71`, `#77`, `#78` | L187 |
+| §6.2 | 进 9008 后一键无损还原原厂安卓 | — | L207 |
 | §6.3 | 电脑端向导与 9008 握手常见报错（Pitfall #124 / #131 / #139 / #148） | `#124`, `#131`, `#139`, `#148` | [直达](#wizard-and-9008-errors) |
 | §7 | 首次装机黑屏拒挂系统盘与条纹花屏滚代码排查 | — | [直达](#stage2b-store-and-uefi-fb) |
-| §7.1 | 内核串口报 `NativeRamBlock: persistent store refused: the macos partition is sma`… | `#74`, `#118` | L234 |
-| §7.2 | 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75） | `#75` | L247 |
-| §7.3 | 进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfa… | `#76`, `#130` | L254 |
-| §7.4 | 登录后修改密码失败，日志报 `Access token exists and is already bound` / `Failed to add/u`… | `#79` | L262 |
+| §7.1 | 内核串口报 `NativeRamBlock: persistent store refused: the macos partition is sma`… | `#74`, `#118` | L235 |
+| §7.2 | 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75） | `#75` | L248 |
+| §7.3 | 进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfa… | `#76`, `#130` | L255 |
+| §7.4 | 登录后修改密码失败，日志报 `Access token exists and is already bound` / `Failed to add/u`… | `#79` | L263 |
 | §7.5 | 新装机后自动旋转与自动亮度不工作（`sm8750-sensors-pack = no pack`，Pitfall #82） | `#82` | [直达](#fresh-install-sensors-pack) |
 | §7.6 | 多系统切回原厂安卓触发 `188101c.remoteproc-spss` CrashDump（Issue #31 / Pitfall #115） | `#115` | [直达](#multiboot-spss-0700) |
 | §7.6.1 | 双系统缩容后卡拯救者安卓动画、或进 Recovery 被弹回双系统菜单怎么办？（Pitfall #156） | `#156` | [直达](#android-recovery-via-fastboot) |
@@ -37,6 +37,7 @@
 | §10 | Wi-Fi 连不上特定路由器或连上后假死断流（Pitfall #140 / #154 / #155） | `#140`, `#154`, `#155` | [直达](#wifi-compat) |
 | §11 | 外接显示器（DP / HDMI）分辨率、高刷与音频排障（Pitfall #112 / #125 / #126） | `#112`, `#125`, `#126` | [直达](#external-display) |
 | §12 | 机内 OTA 回滚、触控锁屏（`EldenUnlock`）与更新后权限失效（Pitfall #116 / #120 / #123） | `#116`, `#120`, `#123` | [直达](#ota-unlock-tcc) |
+| §12.1 | 正式版旧键盘文件被拒绝，或系统和配套工具版本不一致（Pitfall #159） | `#159` | [直达](#ota-release-pairing) |
 | §13 | 近期社区上报、尚在排查中的已知现象与临时规避 | — | [直达](#known-investigating) |
 <!-- AUTO-INDEX:END -->
 
@@ -491,6 +492,11 @@ fi
   - **安全红线**：**切勿在「未启用 `EldenUnlock` 且开启了锁屏密码」时关闭系统无障碍键盘**，否则锁屏时无法弹出任何软键盘输入密码。
 - **更新工具箱组件后，辅助功能 / 输入监控等权限突然失效**：
   - 组件重新编译签名后若身份标识（`csreq`）变化，macOS 会认为其与原 TCC 授权记录不匹配。新版 `EldenToolbox` 与 `tools/install_elden_toolkit.sh` 已支持在更新时保留既有 TCC 签名标识并主动拉起系统原生权限弹窗；如遇旧版升级遗留权限异常，打开 `EldenToolbox` 自检权限，或在「系统设置 → 隐私与安全性 → 辅助功能 / 输入监控」中移除旧项后重新添加勾选即可。
+
+### 12.1 正式版旧键盘文件被拒绝，或系统和配套工具版本不一致（Pitfall #159） {#ota-release-pairing}
+
+- 正式版 `v1.0.6-elden` 的用户态包包含旧输入法 `ErhaiTouchKeyboard.app`。若校验只报这个旧组件，使用包含本修复的向导或机内更新工具重新检查。安装时会核对原始摘要，在解包时丢弃已停用的工具。新包发布检查仍拒绝这些文件。不要改写已发布的归档或校验文件。
+- 机内更新提示先对齐 OTA 工具时，在工具箱或 EldenCenter 中选择目标渠道，完成组件对齐后重新检查。切换版本后应重新暂存系统。离线安装时使用同一版本的预编译包、配套工具和校验清单。若组件清单摘要不符，重新获取匹配版本的工具包。
 
 ---
 
