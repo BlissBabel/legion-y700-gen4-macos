@@ -32,6 +32,7 @@ for _p in (str(THIS_DIR), str(SCRIPTS_DIR)):
         sys.path.insert(0, _p)
 
 import elden_gpt_carve as gpt  # noqa: E402
+import elden_identity as ei  # noqa: E402
 import elden_tablet_install as ti  # noqa: E402
 from elden_gpt_carve import boot_slot_status, check_install_slot, read_lun4_entries, scan_disk_bytes, set_scan_disk_size
 from elden_boot_source import (
@@ -46,6 +47,8 @@ from elden_tablet_install import _load_module as _load_mod
 DEFAULT_PROFILE = "gpu_touch_wifi_usb_v017_dpuflip"
 SCAN_REL = Path("EFI/DARWIN/scan")
 BACKUP_REL = Path("EFI/elden-installer/backup")
+IDENTITY_REL = Path("EFI/DARWIN/IDENTITY.BIN")
+IDENTITY_BACKUP_REL = BACKUP_REL / "IDENTITY.BIN"
 DEFAULT_AOSP_TESTKEY = Path("/opt/erhai/keys/aosp_testkey_rsa4096.pem")
 # Upstream boot_slot.py reserves /run/installer-hold for a damaged GPT.
 DEFAULT_INSTALLER_HOLD = Path("/run/elden-installer-busy")
@@ -762,6 +765,80 @@ class DeviceOps:
         }
 
 
+def _atomic_write_bytes(dst: Path, data: bytes) -> None:
+    """Atomically write bytes to dst with fsync and POSIX rename."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    with tmp.open("wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, dst)
+
+
+def _read_valid_identity(path: Path) -> bytes | None:
+    """Return validated 64-byte DRID v2 IDENTITY.BIN bytes if path exists and is valid, else None."""
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_bytes()
+        ei.unpack_identity(raw)
+        return raw
+    except (OSError, ValueError):
+        return None
+
+
+def _ensure_esp_identity(esp_root: Path, staged_identity: Path | None = None) -> tuple[str, str]:
+    """Ensure a valid DRID v2 EFI/DARWIN/IDENTITY.BIN exists on macos_esp without ever rotating an existing ECID.
+
+    Strict anti-rotation precedence:
+      1. Existing valid EFI/DARWIN/IDENTITY.BIN on esp_root
+      2. Staged valid IDENTITY.BIN rescued before ESP reformat (reinstall-macos)
+      3. Existing valid backup at EFI/elden-installer/backup/IDENTITY.BIN
+      4. Newly generated 64-byte DRID v2 record (fresh install or legacy installer self-heal)
+
+    Returns (action, sha256_prefix_12) and never logs or returns raw ECID/MAC/Serial/MLB.
+    """
+    esp_path = esp_root / IDENTITY_REL
+    bak_path = esp_root / IDENTITY_BACKUP_REL
+
+    esp_data = _read_valid_identity(esp_path)
+    staged_data = _read_valid_identity(staged_identity) if staged_identity is not None else None
+    bak_data = _read_valid_identity(bak_path)
+
+    if esp_data is not None and staged_data is not None and esp_data != staged_data:
+        raise ValueError(
+            f"IDENTITY MISMATCH: {esp_path} ({ei.fingerprint(esp_data)}) != "
+            f"{staged_identity} ({ei.fingerprint(staged_data)}). Refusing to overwrite ECID."
+        )
+
+    if esp_data is not None:
+        action, data = "preserved", esp_data
+    elif staged_data is not None:
+        action, data = "restored_from_staged", staged_data
+    elif bak_data is not None:
+        action, data = "restored_from_backup", bak_data
+    else:
+        if esp_path.is_file() and esp_path.stat().st_size > 0:
+            raise ValueError(
+                f"Existing {esp_path} is non-empty ({esp_path.stat().st_size} B) but not a valid DRID v2 record, "
+                "and no valid backup exists. Refusing to silently rotate ECID."
+            )
+        action, data = "generated", ei.generate_identity()
+
+    if esp_data != data:
+        _atomic_write_bytes(esp_path, data)
+        readback = esp_path.read_bytes()
+        ei.unpack_identity(readback)
+        if readback != data:
+            raise RuntimeError("IDENTITY.BIN readback mismatch after write")
+
+    if bak_data != data:
+        _atomic_write_bytes(bak_path, data)
+
+    return action, ei.fingerprint(data)
+
+
 def _atomic_write_esp_payload(esp_root: Path, assembled: dict) -> None:
     """Install UniXNU.efi, BOOT.BIN, BOOT.PREV.BIN, VERSION, optional touch.bin/unixnu.toml/Ext4Dxe.efi/erhai-sensors.pack, and scan/* onto macos_esp with backup & rollback on failure."""
     new_boot = Path(assembled["boot_bin"])
@@ -1006,6 +1083,7 @@ def run_on_device_install(
         esp_scan_copy = None
         saved_bak = cfg.work_root / "saved-esp-backup"
         saved_sensors_pack = cfg.work_root / "saved-erhai-sensors.pack"
+        saved_identity = cfg.work_root / "saved-IDENTITY.BIN"
         partitions = plan_check["existing_partitions"]
         if not repartition:
             if not plan_check["already_carved"]:
@@ -1017,11 +1095,15 @@ def run_on_device_install(
                     if saved_bak.exists():
                         shutil.rmtree(saved_bak)
                     saved_sensors_pack.unlink(missing_ok=True)
+                    saved_identity.unlink(missing_ok=True)
                     if backup.is_dir():
                         shutil.copytree(backup, saved_bak)
                         backup = saved_bak
                     if (esp_ro / "EFI/DARWIN/erhai-sensors.pack").is_file():
                         shutil.copyfile(esp_ro / "EFI/DARWIN/erhai-sensors.pack", saved_sensors_pack)
+                    rescued_id = _read_valid_identity(esp_ro / IDENTITY_REL) or _read_valid_identity(esp_ro / IDENTITY_BACKUP_REL)
+                    if rescued_id is not None:
+                        saved_identity.write_bytes(rescued_id)
                 saved_state = ti.load_resumable_state(esp_ro)
                 esp_backup_ref = saved_android_reference(backup, active_slot, saved_state)
                 if esp_backup_ref and backup != saved_bak:
@@ -1355,6 +1437,8 @@ def run_on_device_install(
             )
         emit(steps_map["boot"], 94, 10)
 
+        identity_action = "dry_run"
+        identity_fp: str | None = None
         if not cfg.dry_run:
             if cfg.mode == "reinstall-macos":
                 ops.format_esp_fat32()
@@ -1367,6 +1451,10 @@ def run_on_device_install(
                     shutil.copytree(saved_bak, bdir, dirs_exist_ok=True)
                 bdir.mkdir(parents=True, exist_ok=True)
                 ref_sha = save_android_reference(bdir, active_slot, best_ref) if best_ref else None
+                identity_action, identity_fp = _ensure_esp_identity(
+                    esp_rw,
+                    staged_identity=saved_identity if (cfg.mode == "reinstall-macos" and saved_identity.is_file()) else None,
+                )
                 _atomic_write_esp_payload(esp_rw, assembled)
             if cfg.mode == "update":
                 # Pitfall #151: clear stale Boot Guard counters after committing updated BOOT.BIN/BOOT.PREV.BIN.
@@ -1401,6 +1489,7 @@ def run_on_device_install(
                         "slot_marked": slot_marked,
                         "android_boot_source": android_boot_source,
                         "android_ref_sha256": ref_sha,
+                        "identity_sha256_prefix": identity_fp,
                     },
                 )
         emit(steps_map["boot"], 100, 0)
@@ -1418,6 +1507,8 @@ def run_on_device_install(
             "slot_marked": slot_marked,
             "sensors_pack_installed": bool(sensors_pack_sha),
             "sensors_pack_sha256": sensors_pack_sha,
+            "identity_action": identity_action,
+            "identity_fingerprint": identity_fp,
             "multiboot_stage0_used": multiboot_stage0_used,
             "android_boot_source": android_boot_source,
             "linux_installed": bool(linux_result and linux_result.get("ok")),
@@ -1456,6 +1547,7 @@ def main(argv: list[str] | None = None) -> int:
         assert userdata_gib_for_layout("macos", 512) == 1
         assert userdata_gib_for_layout("android-macos", 512) >= 300
         assert userdata_gib_for_layout("android-macos", 256) >= 150
+        ei.unpack_identity(ei.generate_identity())
         print("ELDEN_ON_DEVICE_ENGINE_SELF_TEST_OK")
         return 0
 

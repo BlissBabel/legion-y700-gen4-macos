@@ -334,6 +334,36 @@ class UpdatePaths(unittest.TestCase):
             self.assertEqual(su.main(args), 1)
             run.assert_not_called()
 
+    def test_self_update_runs_ensure_identity_before_apply_when_supported(self):
+        su = self.su
+        pb = self.root / "pb"
+        pb.mkdir()
+        (pb / "PREBUILT-SHA256SUMS").write_text(self.sums)
+        (pb / "prebuilt-manifest.json").write_bytes(self.manifest)
+        output = self.work / "assemble/release/BOOT.BIN"
+        output.parent.mkdir(parents=True)
+        output.write_bytes(b"test")
+        args = ["--work-dir", str(self.work), "--upstream-dir", str(self.root), "--force-battery"]
+        with (
+            mock.patch.object(su, "collect_local_tablet_firmware", return_value={}),
+            mock.patch.object(su, "resolve_scan_anchor_dir", return_value=self.root),
+            mock.patch.object(su, "probe_live_tablet_root_disk", return_value={"root_uuid": "A", "seed": "1", "total_bytes": 1, "size_mib": 1}),
+            mock.patch.object(su, "calibrate_scan_dir_for_live_tablet", return_value=self.root),
+            mock.patch.object(su, "extract_boot_bin_data_seed_bytes", return_value=1),
+            mock.patch.object(su, "migration_blocker", return_value=None),
+            mock.patch.object(su, "ota_supports_ensure_identity", return_value=True),
+            mock.patch.object(su.releases, "ensure_prebuilt_archives", return_value=pb),
+            mock.patch.object(su.console, "run_cmd") as run,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(su.main(args), 0)
+            cmds = [c.args[0] for c in run.call_args_list]
+            id_idx = next(i for i, c in enumerate(cmds) if "ensure-identity" in c)
+            apply_idx = next(i for i, c in enumerate(cmds) if "apply" in c)
+            self.assertLess(id_idx, apply_idx)
+            self.assertIn("--force-battery", cmds[id_idx])
+
     def test_menu_repair_matches_running_release_and_only_applies_uefi(self):
         su = self.su
         dist = self.root / "dist"

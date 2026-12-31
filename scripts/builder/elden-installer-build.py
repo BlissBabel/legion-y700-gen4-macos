@@ -125,8 +125,9 @@ ctypes.CDLL('liblzfse.so.1')
 assert Path('/opt/erhai/keys/aosp_testkey_rsa4096.pem').is_file(), 'missing /opt/erhai/keys/aosp_testkey_rsa4096.pem'
 sys.path.insert(0, '/opt/erhai/elden/scripts/installer')
 sys.path.insert(0, '/opt/erhai/elden/scripts')
-import elden_fw_extract, elden_tablet_install, elden_on_device_engine, elden_setup_server, elden_gpt_carve, elden_sensor_pack
+import elden_fw_extract, elden_tablet_install, elden_on_device_engine, elden_setup_server, elden_gpt_carve, elden_identity, elden_sensor_pack
 from multiboot import gpt_planner, menu_builder, boot_hook_elden, linux_packager
+elden_identity.unpack_identity(elden_identity.generate_identity())
 elden_on_device_engine.DeviceOps(elden_on_device_engine.EngineConfig()).check_assembly()
 assert elden_on_device_engine.main(['--self-test']) == 0
 assert elden_setup_server.main(['--self-test']) == 0
@@ -677,7 +678,8 @@ def stage_installer_modules(root: Path, elden_repo: Path) -> None:
     """Copy the installer entry points with their sibling Python modules."""
     dest = root / "opt/erhai/elden/scripts/installer"
     dest.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(elden_repo / "scripts/elden_boot_image.py", dest.parent / "elden_boot_image.py")
+    for shared in ("elden_boot_image.py", "elden_identity.py"):
+        shutil.copy2(elden_repo / "scripts" / shared, dest.parent / shared)
     for path in (elden_repo / "scripts/installer").glob("elden_*.py"):
         shutil.copy2(path, dest / path.name)
 
@@ -1032,6 +1034,7 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
         "scripts/builder/elden-pack-linux-prebuilt.py",
         "scripts/elden-assemble-macos.py",
         "scripts/elden_gpt_carve.py",
+        "scripts/elden_identity.py",
         "scripts/elden_multiboot.py",
         "scripts/elden_sensor_pack.py",
         "scripts/elden-sign-boot.py",

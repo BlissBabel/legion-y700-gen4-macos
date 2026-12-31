@@ -314,6 +314,39 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
   - **根因**：WCN7851 默认开启 802.11 节电休眠（DTIM doze，`machdep.sm8750_wifi_ps=1`），在远程桌面串流或低延迟局域网场景下会引入周期性 RTT 尖峰。
   - **解决**：在菜单栏 `EldenStatus` 中打开「**Wi-Fi 低延迟**」开关（由 `elden-refreshd` 持久化向内核下发 `machdep.sm8750_wifi_ps=0`，驱动异步切换固件节电并保留 `awdl0` 隔空投送）；也可在终端临时测试 `sudo sysctl -w machdep.sm8750_wifi_ps=0`。
 
+### 7.10 机内安装器装机后 Apple ID 登录报「验证失败 发生未知错误」（缺 `EFI/DARWIN/IDENTITY.BIN`，Pitfall #158） {#apple-id-missing-identity}
+- **症状**：通过旧版机内 3K 触控安装器（`v1.0.4`～`v1.0.6`）安装 macOS 后，在系统设置登录 Apple ID 报错「验证失败 发生未知错误」。
+- **一条命令诊断**（在平板 macOS 终端执行）：
+  ```bash
+  system_profiler SPHardwareDataType | grep -E 'Serial Number|Hardware UUID'
+  ioreg -rd1 -c IOPlatformExpertDevice | grep -E 'IOPlatformSerialNumber|mlb-serial-number'
+  sudo /usr/local/bin/elden-ota status
+  ```
+  若看到 `Serial Number (system): Unavailable`、`ioreg` 缺少 `mlb-serial-number`，或 `elden-ota status` 提示 `IDENTITY.BIN : MISSING`，即可确认 `macos_esp` 缺少设备身份文件。
+- **根因**：`DarwinLoader` 启动时从 `macos_esp` 读取 64 字节 DRID v2 身份文件 `EFI/DARWIN/IDENTITY.BIN` 并注入 `unique-chip-id`（ECID）、`serial-number`、`mlb-serial-number` 与 NVRAM `MLB`/`ROM`。旧版机内安装器（`elden_on_device_engine.py`）未生成或写入该文件，导致 `akd` 无法完成 Anisette/IDMS 设备身份签发。（注：无 SEP 硬件产生的 BAA 证书日志错误属于预期且**非阻断**，补齐 `IDENTITY.BIN` 后 Apple ID 登录、App Store、Find My、APNs 推送与 iCloud Drive 均可正常工作。）
+- **已装机用户的免重装无损修复（三种方式任选，均不动系统盘 `sda19`）**：
+  1. **方式 A（推荐：最新版 `elden-ota` 一键安全补齐）**：升级到包含 Pitfall #158 的 `elden-ota` 后直接执行（内部自动申请 `EldenEspDisk` 读写租约、防轮换校验、原子写入、`fsck_msdos -n` 并在退出时恢复只读）：
+     ```bash
+     sudo /usr/local/bin/elden-ota ensure-identity
+     sudo reboot
+     ```
+     （执行新版 `elden-self-update` 在线更新时也会自动检测并补齐缺失的 `IDENTITY.BIN`，已有合法文件时严格保留绝不覆写。）
+  2. **方式 B（尚未升级 `elden-ota` 时的机内手动补写）**：macOS 下 `macos_esp`（`EldenEspDisk`）默认只读挂载，写入前必须先通过 `machdep.elden_esp_rw_lease` 申请临时读写租约（到期自动回只读）：
+     ```bash
+     python3 scripts/elden_identity.py ensure --file "$HOME/.elden-identity-backup/IDENTITY.BIN"
+     ESP_DEV="/dev/$(ioreg -rc EldenEspDisk -d 4 | awk -F'\"' '/\"BSD Name\"/{print $4; exit}')"
+     echo "ESP_DEV=$ESP_DEV"   # 确认输出类似 /dev/disk2（非空再继续）
+     diskutil unmount "$ESP_DEV" || true
+     sudo sysctl -w machdep.elden_esp_rw_lease=120
+     sudo mkdir -p /tmp/elden-esp-mnt && sudo mount_msdos "$ESP_DEV" /tmp/elden-esp-mnt
+     sudo cp "$HOME/.elden-identity-backup/IDENTITY.BIN" /tmp/elden-esp-mnt/EFI/DARWIN/IDENTITY.BIN
+     sync && sudo umount /tmp/elden-esp-mnt && sudo fsck_msdos -n "$ESP_DEV"
+     sudo sysctl -w machdep.elden_esp_rw_lease=0
+     sudo reboot
+     ```
+  3. **方式 C（新版 3K 触控安装器）**：使用包含 Pitfall #158 修复的新版 `elden-installer-gki-v4.img` 执行一次「更新 macOS」，会自动检测并补生成 `EFI/DARWIN/IDENTITY.BIN`（同时保留已有身份绝不轮换）。
+- **防轮换提醒**：一旦设备已经生成并登录过 Apple ID，**绝不要删除或替换有效的 `IDENTITY.BIN`**（更换 ECID 会使 `IOPlatformUUID`、数据保护钥匙串与蓝牙配对键失效）；建议将该 64 字节文件做个人离线备份，切勿提交到公开仓库。
+
 ---
 
 ## 8. 双 USB-C 口（长边 / 短边）同时连电脑与充电行为说明 {#dual-usbc-charging}
