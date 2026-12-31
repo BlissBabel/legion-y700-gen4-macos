@@ -97,6 +97,7 @@ highlights = [
   { summary = "feat(picker): add opt-in minimal B&W theme, persistent settings sheet, and SCM EDL action", ref = "#58" },
   { summary = "feat(pad): fix four-way rotation gestures, drag release, and multi-display isolation (#36)", ref = "#71" },
   { summary = "fix(keyboard): add dismissed-input re-tap, dual-stage focus probe, and cold-boot unlock recovery", ref = "#81" },
+  { summary = "feat(dpu): add external VIG2/VIG3 QSEED4 scaling and optional NV12 scanout (#38)", ref = "#94" },
 ]
 
 [[contributors]]
