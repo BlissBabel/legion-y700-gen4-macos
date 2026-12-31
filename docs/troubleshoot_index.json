@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "scripts/elden_kb.py",
   "counts": {
-    "total": 222,
+    "total": 223,
     "troubleshooting": 37,
-    "pitfalls": 162,
+    "pitfalls": 163,
     "playbook": 23
   },
   "entries": [
@@ -4705,7 +4705,7 @@
       "section": "#162",
       "anchor": "",
       "start_line": 2223,
-      "end_line": 2234,
+      "end_line": 2235,
       "title": "Pitfall #162 [P1] fus_loginwindow_tccd_zombie_storm",
       "display_title": "fus_loginwindow_tccd_zombie_storm",
       "severity": "P1",
@@ -4720,6 +4720,28 @@
         "fus_loginwindow_tccd_zombie_storm"
       ],
       "excerpt": "Each Fast User Switching lock/unlock (SACSwitchToLoginWindow) spawns a dynamic MultipleInstances system/com.apple.loginwindow.<UUID> copy that registers a com.apple.tccd.events trigger (Accessibility/ListenEvent/PostEvent) and remains in l…"
+    },
+    {
+      "id": "pitfall:163",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#163",
+      "anchor": "",
+      "start_line": 2237,
+      "end_line": 2246,
+      "title": "Pitfall #163 [P1] elden_touch_display_wake",
+      "display_title": "elden_touch_display_wake",
+      "severity": "P1",
+      "subsystem": "elden_touch_display_wake",
+      "pitfalls": [
+        163
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "elden_touch_display_wake"
+      ],
+      "excerpt": "Display off and system sleep are distinct. Listening for double taps requires a live IRQ and must never keep SPI running through system sleep or send dark contacts to HID. A helper-only kernel cannot service a pre-login wake request."
     },
     {
       "id": "playbook:playbook",
