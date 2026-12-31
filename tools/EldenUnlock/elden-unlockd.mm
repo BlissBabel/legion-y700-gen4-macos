@@ -1351,6 +1351,15 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
 
         std::string plainPass;
         bool decOk = decryptSlot(*slot, canonical, env.username, hwUuid, env.version, slotName, plainPass);
+        bool migratedFromPrevUuid = false;
+        std::string prevUuid;
+        if (!decOk) {
+            prevUuid = loadPrevHardwareUuid();
+            if (!prevUuid.empty() && prevUuid != hwUuid) {
+                decOk = decryptSlot(*slot, canonical, env.username, prevUuid, env.version, slotName, plainPass);
+                if (decOk) migratedFromPrevUuid = true;
+            }
+        }
         if (!decOk) {
             secureZeroString(canonical);
             LockoutDecision after = recordFailedAttempt(lst, now);
@@ -1366,6 +1375,50 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             secureZeroString(canonical);
             secureZeroString(plainPass);
             return "{\"ok\":false,\"error\":\"system_password_changed\",\"forceNativePassword\":true}";
+        }
+        if (migratedFromPrevUuid) {
+            // Seamlessly re-encrypt the verified slot (and enrolled face template if bound to patternSlot)
+            // under the new permanent IOPlatformUUID after an IDENTITY.BIN upgrade.
+            VaultSlot *mutSlot = (slot == &env.pinSlot) ? &env.pinSlot : &env.patternSlot;
+            std::string migratedFaceVec;
+            bool hadMigratedFace = false;
+            if (mutSlot == &env.patternSlot && access(kFacePath, R_OK) == 0) {
+                std::string fRec;
+                VaultSlot fSlot;
+                if (readTextFile(kFacePath, fRec) && json_detail::parseSlot(fRec, fSlot) &&
+                    decryptSlot(fSlot, plainPass, bindingFor(env), prevUuid, env.version, "face-template", migratedFaceVec) &&
+                    migratedFaceVec.size() == 512u) {
+                    hadMigratedFace = true;
+                } else {
+                    secureZeroString(migratedFaceVec);
+                }
+            }
+            uint8_t newSalt[kSaltLen] = {}, newIv[kIvLen] = {};
+            VaultSlot reencrypted;
+            if (randomBytes(newSalt, sizeof(newSalt)) && randomBytes(newIv, sizeof(newIv)) &&
+                encryptSlot(canonical, plainPass, env.username, hwUuid, slotName,
+                            newSalt, newIv, mutSlot->iterations, reencrypted)) {
+                reencrypted.pinLength = mutSlot->pinLength;
+                *mutSlot = reencrypted;
+                if (saveVault(env)) {
+                    os_log(OS_LOG_DEFAULT,
+                           "[elden-unlockd] Auto-migrated %{public}s vault slot across IOPlatformUUID transition",
+                           slotName);
+                    if (hadMigratedFace) {
+                        uint8_t fSalt[kSaltLen] = {}, fIv[kIvLen] = {};
+                        VaultSlot fRe;
+                        if (randomBytes(fSalt, sizeof(fSalt)) && randomBytes(fIv, sizeof(fIv)) &&
+                            encryptSlot(plainPass, migratedFaceVec, bindingFor(env), hwUuid,
+                                        "face-template", fSalt, fIv, kDefaultPbkdf2Iters, fRe)) {
+                            (void)writeTextFileAtomic(kFacePath, json_detail::serializeSlot(fRe), 0600);
+                        }
+                    }
+                    if (!(env.pinSlot.enabled && env.patternSlot.enabled)) {
+                        clearPrevHardwareUuid();
+                    }
+                }
+            }
+            secureZeroString(migratedFaceVec);
         }
         if(management && (env.username!=user || settingsUser(peer)!=user)){
             secureZeroString(canonical);

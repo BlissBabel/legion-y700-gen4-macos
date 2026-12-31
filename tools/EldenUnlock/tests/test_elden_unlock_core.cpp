@@ -231,6 +231,20 @@ static void testSettings() {
     const auto pin = env.pinSlot.ciphertext;
     assert(set(false, false, "unit", "0-1-4-7"));
     assert(pin == env.pinSlot.ciphertext && env.defaultMode == "pattern");
+
+    // Verify IOPlatformUUID transition (e.g. IDENTITY.BIN first activation):
+    // slot encrypted under oldUuid fails under newUuid, recovers under oldUuid, and re-encrypts to newUuid.
+    VaultSlot migrated;
+    uint8_t s1[kSaltLen] = {1}, i1[kIvLen] = {2}, s2[kSaltLen] = {3}, i2[kIvLen] = {4};
+    assert(encryptSlot("0-1-2-5", "syspass", "unit", "OLD-UUID-1111", "pattern", s1, i1, kMinPbkdf2Iters, migrated));
+    std::string plain;
+    assert(!decryptSlot(migrated, "0-1-2-5", "unit", "NEW-UUID-2222", kVaultVersion, "pattern", plain));
+    assert(decryptSlot(migrated, "0-1-2-5", "unit", "OLD-UUID-1111", kVaultVersion, "pattern", plain));
+    assert(plain == "syspass");
+    VaultSlot upgraded;
+    assert(encryptSlot("0-1-2-5", plain, "unit", "NEW-UUID-2222", "pattern", s2, i2, kMinPbkdf2Iters, upgraded));
+    assert(decryptSlot(upgraded, "0-1-2-5", "unit", "NEW-UUID-2222", kVaultVersion, "pattern", plain) && plain == "syspass");
+    assert(!decryptSlot(upgraded, "0-1-2-5", "unit", "OLD-UUID-1111", kVaultVersion, "pattern", plain));
 }
 
 int main() {

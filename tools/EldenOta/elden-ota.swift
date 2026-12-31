@@ -1634,7 +1634,51 @@ func cmdEnsureIdentity(fromFile: String?, forceBattery: Bool) throws {
     if resultAction == "preserved" {
         print("PASS: EFI/DARWIN/IDENTITY.BIN already present and valid (preserved, sha256=\(resultSha.prefix(12))).")
     } else {
+        preservePrevHardwareUuidForEldenUnlock()
         print("PASS: EFI/DARWIN/IDENTITY.BIN written (\(resultAction), sha256=\(resultSha.prefix(12)), fsck_msdos -n OK). Reboot for DarwinLoader to apply Serial/MLB/ECID.")
+    }
+}
+
+func readCurrentPlatformUuid() -> String? {
+    let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+    guard svc != 0 else { return nil }
+    defer { IOObjectRelease(svc) }
+    guard let prop = IORegistryEntryCreateCFProperty(svc, "IOPlatformUUID" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue(),
+          let uuid = prop as? String else {
+        return nil
+    }
+    let trimmed = uuid.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+}
+
+/// Before activating a brand-new DRID v2 IDENTITY.BIN (which changes ECID / IOPlatformUUID on next boot),
+/// record the pre-migration IOPlatformUUID in EldenUnlock's root-only directory so elden-unlockd can
+/// transparently re-encrypt existing PIN/Gesture/Face vaults on first login without locking out the user.
+func preservePrevHardwareUuidForEldenUnlock() {
+    let unlockDir = "/Library/Application Support/org.elden.EldenUnlock"
+    let vaultPath = "\(unlockDir)/vault.json"
+    let prevPath = "\(unlockDir)/prev_hw_uuid"
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: vaultPath), !fm.fileExists(atPath: prevPath) else { return }
+    guard let uuid = readCurrentPlatformUuid() else { return }
+    let tmpPath = "\(prevPath).tmp.\(getpid())"
+    let data = Data((uuid + "\n").utf8)
+    let fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+    guard fd >= 0 else { return }
+    fchmod(fd, 0o600)
+    fchown(fd, 0, 0)
+    let ok = data.withUnsafeBytes { raw -> Bool in
+        guard let base = raw.baseAddress else { return false }
+        return write(fd, base, raw.count) == raw.count
+    }
+    let synced = fsync(fd) == 0
+    close(fd)
+    if ok && synced && rename(tmpPath, prevPath) == 0 {
+        chmod(prevPath, 0o600)
+        chown(prevPath, 0, 0)
+        print("INFO: Saved pre-migration IOPlatformUUID for seamless EldenUnlock vault transition.")
+    } else {
+        unlink(tmpPath)
     }
 }
 
