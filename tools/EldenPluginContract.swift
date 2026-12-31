@@ -17,12 +17,20 @@ enum EldenPluginPaths {
     static let adminPluginsDir = URL(fileURLWithPath: "/Library/Application Support/Elden/Plugins", isDirectory: true)
 
     static var builtinPluginsDir: URL {
-        // Resolve relative to EldenStatus.app when running as either EldenStatus or EldenToolbox.
+        // Prefer unified EldenCenter.app, then current bundle, then legacy EldenStatus.app.
+        let centerBuiltin = URL(fileURLWithPath: "/Applications/EldenCenter.app/Contents/Resources/BuiltinPlugins", isDirectory: true)
+        if FileManager.default.fileExists(atPath: centerBuiltin.path) {
+            return centerBuiltin
+        }
+        let bundleBuiltin = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/BuiltinPlugins", isDirectory: true)
+        if FileManager.default.fileExists(atPath: bundleBuiltin.path) {
+            return bundleBuiltin
+        }
         let statusBuiltin = URL(fileURLWithPath: "/Applications/EldenStatus.app/Contents/Resources/BuiltinPlugins", isDirectory: true)
         if FileManager.default.fileExists(atPath: statusBuiltin.path) {
             return statusBuiltin
         }
-        return Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/BuiltinPlugins", isDirectory: true)
+        return centerBuiltin
     }
 
     static var trustStateFile: URL {

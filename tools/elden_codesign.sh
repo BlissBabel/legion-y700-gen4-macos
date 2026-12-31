@@ -122,6 +122,12 @@ elden_seal_sign_status_app() {
       codesign --force --sign "$sign_id" "$helper"
     done
   fi
+  if [ -d "$app_path/Contents/Resources/BuiltinPlugins" ]; then
+    local pbin
+    while IFS= read -r -d '' pbin; do
+      codesign --force --sign "$sign_id" "$pbin"
+    done < <(find "$app_path/Contents/Resources/BuiltinPlugins" -type f -perm +111 -print0 2>/dev/null)
+  fi
   if [ -d "$app_path/Contents/PlugIns/EldenPad.app" ]; then
     codesign --force --sign "$sign_id" "$app_path/Contents/PlugIns/EldenPad.app"
   fi

@@ -3,13 +3,92 @@
 import AppKit
 import SwiftUI
 
+private final class CenterUIAppDelegate: NSObject, NSApplicationDelegate {
+    static let hostedByCenter = CommandLine.arguments.contains("--hosted-by-center")
+    private var mainWindow: NSWindow?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+    }
+
+    private func installMainMenu(appTitle: String) {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu(title: appTitle)
+        appMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出 \(appTitle)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        if let idx = CommandLine.arguments.firstIndex(of: "--bundle-path"),
+           idx + 1 < CommandLine.arguments.count {
+            let icns = CommandLine.arguments[idx + 1] + "/Contents/Resources/AppIcon.icns"
+            if let img = NSImage(contentsOfFile: icns) {
+                NSApp.applicationIconImage = img
+            }
+        }
+        if Self.hostedByCenter {
+            installMainMenu(appTitle: "EldenCenter")
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 920, height: 620),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.title = "EldenCenter"
+            win.minSize = NSSize(width: 780, height: 520)
+            win.isReleasedWhenClosed = false
+            win.contentView = NSHostingView(rootView: ToolboxRootView())
+            win.center()
+            win.makeKeyAndOrderFront(nil)
+            mainWindow = win
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        // When hosted as EldenCenter.app/Contents/Helpers/elden-center-ui, exit cleanly on close (0 MB idle RAM).
+        Self.hostedByCenter
+    }
+}
+
 @main
 struct EldenToolboxApp: App {
+    @NSApplicationDelegateAdaptor(CenterUIAppDelegate.self) private var delegate
+
     init() {
         if CommandLine.arguments.contains("--probe-status") {
             let snap = ToolboxScanner.scan()
             let missing = snap.actionRequiredPermissions.map(\.id).joined(separator: ",")
             print("TOOLS=\(snap.installedCount)/\(snap.tools.count) MISSING_PERMS=\(snap.actionRequiredPermissions.count) [\(missing)] IDENTITY=\(snap.system.deviceIdentity.rawValue)")
+            exit(0)
+        }
+        if CenterUIAppDelegate.hostedByCenter {
+            // Bare Mach-O helpers check in with foreground=0, where SwiftUI Window scenes do not auto-open.
+            // Run AppKit directly with an explicit NSWindow + NSHostingView so the window always opens in front.
+            let app = NSApplication.shared
+            let del = CenterUIAppDelegate()
+            app.delegate = del
+            app.setActivationPolicy(.regular)
+            withExtendedLifetime(del) { app.run() }
             exit(0)
         }
     }
@@ -45,8 +124,41 @@ final class ToolboxViewModel: ObservableObject {
 
     struct ManualTccGuideContext: Identifiable, Sendable {
         let id = UUID()
+        let keepHostName: String
         let bundleNames: [String]
         let reason: String
+    }
+
+    private var activateObserver: NSObjectProtocol?
+
+    init() {
+        if let idx = CommandLine.arguments.firstIndex(of: "--section"),
+           idx + 1 < CommandLine.arguments.count {
+            applySectionName(CommandLine.arguments[idx + 1])
+        }
+        activateObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("org.elden.EldenCenter.activateUI"),
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let sec = note.object as? String
+            Task { @MainActor in
+                if let sec, !sec.isEmpty { self?.applySectionName(sec) }
+                NSApp.activate(ignoringOtherApps: true)
+                for w in NSApp.windows { w.makeKeyAndOrderFront(nil) }
+            }
+        }
+    }
+
+    private func applySectionName(_ raw: String) {
+        switch raw.lowercased() {
+        case "overview": selectedSection = .overview
+        case "permissions": selectedSection = .permissions
+        case "plugins": selectedSection = .plugins
+        case "tools": selectedSection = .tools
+        case "diagnostics": selectedSection = .diagnostics
+        default: break
+        }
     }
 
     var pendingOrFaultedPluginCount: Int {
@@ -364,7 +476,9 @@ final class ToolboxViewModel: ObservableObject {
             showBanner(msg, isError: !ok)
             if !ok && (msg.contains("-10814") || msg.contains("No such bundle") || msg.contains("Could not find")) {
                 let shortName = bundleId.split(separator: ".").last.map(String.init) ?? bundleId
+                let keepName = snapshot?.legacyResidue.primaryHostName ?? "EldenCenter"
                 manualTccGuideContext = ManualTccGuideContext(
+                    keepHostName: keepName,
                     bundleNames: [shortName],
                     reason: "旧应用文件已不在磁盘上，macOS 系统限制程序自动移除该条目，请按下方 3 步手动点「-」清理。"
                 )
@@ -383,7 +497,9 @@ final class ToolboxViewModel: ObservableObject {
             }.value
             showBanner(result.message, isError: !result.ok)
             if !result.manualTccRemovals.isEmpty {
+                let keepName = snapshot?.legacyResidue.primaryHostName ?? "EldenCenter"
                 manualTccGuideContext = ManualTccGuideContext(
+                    keepHostName: keepName,
                     bundleNames: result.manualTccRemovals,
                     reason: "旧组件文件已卸载完成，但以下旧权限记录因历史包缺失无法由系统自动抹除，请按下方 3 步在系统设置中点「-」彻底清理。"
                 )
@@ -393,9 +509,15 @@ final class ToolboxViewModel: ObservableObject {
     }
 
     func openManualTccCleanupGuide() {
+        let isCenter = snapshot?.legacyResidue.unifiedCenterInstalled == true
+        let keepName = isCenter ? "EldenCenter" : "EldenStatus"
+        let oldNames = isCenter
+            ? ["EldenStatus", "EldenToolbox", "EldenKeyboard", "EldenPad", "EldenUnlock"]
+            : ["EldenKeyboard", "EldenPad"]
         manualTccGuideContext = ManualTccGuideContext(
-            bundleNames: ["EldenKeyboard", "EldenPad"],
-            reason: "新版已将悬浮键盘与触控板整合进单权限宿主 EldenStatus，系统设置里只需保留 EldenStatus 一条授权，其余旧项均可手动移除。"
+            keepHostName: keepName,
+            bundleNames: oldNames,
+            reason: "新版已将全部模块整合进唯一主应用 \(keepName)，系统设置里只需保留 \(keepName) 一条授权，其余旧项均可手动移除。"
         )
     }
 
@@ -836,7 +958,7 @@ private struct PermissionsPage: View {
                             }
                         }
                         HStack(spacing: 8) {
-                            Text("授权完成后切回本窗口自动刷新；仅需保留 EldenStatus 唯一授权。")
+                            Text("授权完成后切回本窗口自动刷新；仅需保留 \(snap.legacyResidue.primaryHostName) 唯一授权。")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -876,7 +998,7 @@ private struct LegacyResidueBanner: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("检测到旧版独立组件残留（可能导致键盘不自动弹出或重复授权）")
                     .font(.subheadline.weight(.semibold))
-                Text("发现：\(residue.residueItems.joined(separator: "、"))。新版已整合进单权限宿主 EldenStatus，建议一键清理（会自动保留你的键盘布局与快捷键配置）。")
+                Text("发现：\(residue.residueItems.joined(separator: "、"))。新版已整合进唯一主应用 \(residue.primaryHostName)，建议一键清理（会自动保留你的键盘布局、休眠与插件配置）。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -935,14 +1057,14 @@ private struct LegacyTccManualGuideSheet: View {
                 Divider()
                 guideStep(
                     number: "2",
-                    title: "仅保留 EldenStatus，选中旧条目",
-                    detail: "确保列表中只保留并开启 EldenStatus；如果看到旧版 \(context.bundleNames.joined(separator: "、")) 或灰白失效图标，单击选中该行。"
+                    title: "仅保留 \(context.keepHostName)，选中旧条目",
+                    detail: "确保列表中只保留并开启 \(context.keepHostName)；如果看到旧版 \(context.bundleNames.joined(separator: "、")) 或灰白失效图标，单击选中该行。"
                 )
                 Divider()
                 guideStep(
                     number: "3",
                     title: "点击列表左下角「-」号彻底删除",
-                    detail: "移除后旧僵尸项会立刻消失（不会影响键盘和触控板，它们已由 EldenStatus 托管）。"
+                    detail: "移除后旧僵尸项会立刻消失（不会影响键盘、触控板与锁屏设置，它们已统一由 \(context.keepHostName) 托管）。"
                 )
             }
             .padding(14)

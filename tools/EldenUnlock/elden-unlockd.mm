@@ -368,10 +368,17 @@ static bool faceVisible(uid_t owner=0) {
 // change login methods. The daemon derives the account from kernel credentials.
 static std::string settingsUser(const PeerInfo &peer,const char **error=nullptr) {
     if(error)*error="unauthorized";
-    constexpr char path[]="/Applications/EldenUnlock.app/Contents/MacOS/EldenUnlock";
+    constexpr const char *kAllowedPaths[]={
+        "/Applications/EldenCenter.app/Contents/Helpers/EldenUnlock",
+        "/Applications/EldenUnlock.app/Contents/MacOS/EldenUnlock",
+    };
+    const char *matched=nullptr;
+    for(const char *candidate : kAllowedPaths) {
+        if(peer.path == candidate) { matched=candidate; break; }
+    }
     struct stat binary{};
-    if (peer.uid < 501 || peer.uid == 65534 || peer.path != path ||
-        lstat(path,&binary) || !S_ISREG(binary.st_mode) || binary.st_uid != 0 ||
+    if (peer.uid < 501 || peer.uid == 65534 || !matched ||
+        lstat(matched,&binary) || !S_ISREG(binary.st_mode) || binary.st_uid != 0 ||
         (binary.st_mode & 0022)) return {};
     if(!faceVisible(peer.uid)){
         if(error)*error="desktop_unavailable";

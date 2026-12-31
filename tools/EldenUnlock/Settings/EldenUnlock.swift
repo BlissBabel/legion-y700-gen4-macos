@@ -1,17 +1,103 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+import AppKit
 import SwiftUI
+
+private final class UnlockWindowDelegate: NSObject, NSApplicationDelegate {
+    static let hostedBareHelper = CommandLine.arguments.contains("--hosted-by-center") ||
+        !Bundle.main.bundlePath.hasSuffix(".app")
+    private var mainWindow: NSWindow?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+    }
+
+    private func installMainMenu() {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu(title: "EldenCenter")
+        appMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出解锁设置", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        mainMenu.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = editMenu
+        mainMenu.addItem(editItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        if let idx = CommandLine.arguments.firstIndex(of: "--bundle-path"),
+           idx + 1 < CommandLine.arguments.count {
+            let icns = CommandLine.arguments[idx + 1] + "/Contents/Resources/AppIcon.icns"
+            if let img = NSImage(contentsOfFile: icns) {
+                NSApp.applicationIconImage = img
+            }
+        }
+        if Self.hostedBareHelper {
+            installMainMenu()
+            let isSudo = CommandLine.arguments.contains("--sudo")
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: isSudo ? 420 : 500, height: isSudo ? 240 : 560),
+                styleMask: [.titled, .closable, .miniaturizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.title = isSudo ? "EldenUnlock · sudo" : "锁屏与人脸解锁设置"
+            win.isReleasedWhenClosed = false
+            win.contentView = isSudo
+                ? NSHostingView(rootView: TerminalPrompt())
+                : NSHostingView(rootView: UnlockHome())
+            win.center()
+            win.makeKeyAndOrderFront(nil)
+            mainWindow = win
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("org.elden.EldenCenter.activateUnlockUI"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            NSApp.activate(ignoringOtherApps: true)
+            self?.mainWindow?.makeKeyAndOrderFront(nil)
+            for w in NSApp.windows { w.makeKeyAndOrderFront(nil) }
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+}
 
 @main
 struct UnlockApp: App {
+    @NSApplicationDelegateAdaptor(UnlockWindowDelegate.self) private var delegate
+
     init() {
         if CommandLine.arguments.contains("--check-service") {
             let status = UnlockService.send("settings_status")
             print(status.ok ? "EldenUnlock service ready" : status.message)
             exit(status.ok ? 0 : 1)
         }
+        if UnlockWindowDelegate.hostedBareHelper {
+            let app = NSApplication.shared
+            let del = UnlockWindowDelegate()
+            app.delegate = del
+            app.setActivationPolicy(.regular)
+            withExtendedLifetime(del) { app.run() }
+            exit(0)
+        }
     }
     var body: some Scene {
-        Window(CommandLine.arguments.contains("--sudo") ? "EldenUnlock · sudo" : "解锁设置", id: "unlock") {
+        Window(CommandLine.arguments.contains("--sudo") ? "EldenUnlock · sudo" : "锁屏与人脸解锁设置", id: "unlock") {
             if CommandLine.arguments.contains("--sudo") { TerminalPrompt() }
             else { UnlockHome() }
         }.windowResizability(.contentSize)

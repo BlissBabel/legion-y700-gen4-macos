@@ -1182,6 +1182,10 @@ private enum PermissionGuide {
         }
     }
 
+    static var hostAppName: String {
+        (Bundle.main.infoDictionary?["CFBundleName"] as? String) ?? "EldenCenter"
+    }
+
     static func showAccessibilityGuide(feature: String, appName: String) {
         let alert = NSAlert()
         alert.alertStyle = .informational
@@ -1195,7 +1199,7 @@ private enum PermissionGuide {
         alert.addButton(withTitle: "稍后")
         NSApp.activate()
         if alert.runModal() == .alertFirstButtonReturn {
-            openAccessibility(promptSystemDialog: appName == "EldenStatus")
+            openAccessibility(promptSystemDialog: appName == hostAppName || appName == "EldenStatus" || appName == "EldenCenter")
         }
     }
 
@@ -1251,6 +1255,8 @@ private final class HelperSupervisor: NSObject {
     private var padProc: Process?
     private var padOnExit: (() -> Void)?
     private var kbdProc: Process?
+    private var centerUIProc: Process?
+    private var unlockUIProc: Process?
     private var kbdCrashTimes: [TimeInterval] = []
     private var kbdSuppressedByUser = false
     private(set) var kbdFaulted = false
@@ -1269,6 +1275,95 @@ private final class HelperSupervisor: NSObject {
     var kbdWorkerURL: URL? {
         let u = helpersDir.appendingPathComponent("elden-kbd-worker")
         return FileManager.default.isExecutableFile(atPath: u.path) ? u : nil
+    }
+    var centerUIURL: URL? {
+        let u = helpersDir.appendingPathComponent("EldenCenter")
+        return FileManager.default.isExecutableFile(atPath: u.path) ? u : nil
+    }
+    var unlockUIURL: URL? {
+        let u = helpersDir.appendingPathComponent("EldenUnlock")
+        return FileManager.default.isExecutableFile(atPath: u.path) ? u : nil
+    }
+
+    func openCenterUI(section: String? = nil) {
+        if let worker = centerUIURL {
+            if let existing = centerUIProc, existing.isRunning {
+                DistributedNotificationCenter.default().postNotificationName(
+                    NSNotification.Name("org.elden.EldenCenter.activateUI"),
+                    object: section,
+                    userInfo: nil,
+                    deliverImmediately: true
+                )
+                NSRunningApplication(processIdentifier: existing.processIdentifier)?
+                    .activate(options: [.activateAllWindows])
+                return
+            }
+            let proc = Process()
+            proc.executableURL = worker
+            var args = ["--hosted-by-center", "--bundle-path", Bundle.main.bundlePath]
+            if let section, !section.isEmpty {
+                args.append(contentsOf: ["--section", section])
+            }
+            proc.arguments = args
+            proc.terminationHandler = { [weak self] terminated in
+                Task { @MainActor in
+                    guard let self, self.centerUIProc === terminated else { return }
+                    self.centerUIProc = nil
+                }
+            }
+            do {
+                try proc.run()
+                centerUIProc = proc
+            } catch {
+                NSLog("[HelperSupervisor] failed to spawn elden-center-ui: %@", error.localizedDescription)
+            }
+            return
+        }
+        // Fallback when running as legacy standalone EldenStatus.app
+        let url = URL(fileURLWithPath: "/Applications/EldenToolbox.app")
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    func openUnlockUI() {
+        if let worker = unlockUIURL {
+            if let existing = unlockUIProc, existing.isRunning {
+                DistributedNotificationCenter.default().postNotificationName(
+                    NSNotification.Name("org.elden.EldenCenter.activateUnlockUI"),
+                    object: nil,
+                    userInfo: nil,
+                    deliverImmediately: true
+                )
+                NSRunningApplication(processIdentifier: existing.processIdentifier)?
+                    .activate(options: [.activateAllWindows])
+                return
+            }
+            let proc = Process()
+            proc.executableURL = worker
+            proc.arguments = ["--hosted-by-center", "--bundle-path", Bundle.main.bundlePath]
+            proc.terminationHandler = { [weak self] terminated in
+                Task { @MainActor in
+                    guard let self, self.unlockUIProc === terminated else { return }
+                    self.unlockUIProc = nil
+                }
+            }
+            do {
+                try proc.run()
+                unlockUIProc = proc
+            } catch {
+                NSLog("[HelperSupervisor] failed to spawn elden-unlock-ui: %@", error.localizedDescription)
+            }
+            return
+        }
+        let url = URL(fileURLWithPath: "/Applications/EldenUnlock.app")
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    @objc func handleOpenCenterUINotification(_ note: Notification) {
+        openCenterUI(section: note.object as? String)
+    }
+
+    @objc func handleOpenUnlockUINotification(_ note: Notification) {
+        openUnlockUI()
     }
 
     var isPadRunning: Bool {
@@ -1958,16 +2053,27 @@ final class StatusPopoverController: NSViewController {
     private func makeHeader() -> NSStackView {
         let title = Theme.label("Legion Y700", size: 16, weight: .semibold)
         let time = Theme.row([Theme.label("已运行", size: 12, color: .secondaryLabelColor), uptime], spacing: 4)
-        let gear = NSButton(title: "", target: self, action: #selector(openAppearancePage))
+        let gear = NSButton(title: "", target: self, action: #selector(openMainCenterSettings))
         gear.image = Theme.symbol("gearshape", size: 16)
         gear.isBordered = false
-        gear.setAccessibilityLabel("外观与系统更新")
-        gear.toolTip = "菜单栏显示、快速回亮、系统更新与退出"
+        gear.setAccessibilityLabel("打开主应用设置")
+        gear.toolTip = HelperSupervisor.shared.centerUIURL != nil
+            ? "打开 EldenCenter 主应用设置与管理中心"
+            : "菜单栏显示、快速回亮、系统更新与退出"
         gear.widthAnchor.constraint(equalToConstant: 30).isActive = true
         gear.heightAnchor.constraint(equalToConstant: 30).isActive = true
         let row = Theme.row([Theme.icon("ipad.landscape", size: 18), title, Theme.spacer(), time, gear], spacing: 8)
         row.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 0)
         return row
+    }
+
+    @objc private func openMainCenterSettings() {
+        if HelperSupervisor.shared.centerUIURL != nil {
+            dismiss?()
+            HelperSupervisor.shared.openCenterUI()
+        } else {
+            showPage(.appearance)
+        }
     }
 
     @objc private func preferences() { showPage(.appearance) }
@@ -2158,7 +2264,7 @@ final class StatusPopoverController: NSViewController {
         wifiRow.widthAnchor.constraint(equalTo: wifiBox.widthAnchor).isActive = true
         wifiNoteWrap.widthAnchor.constraint(equalTo: wifiBox.widthAnchor).isActive = true
 
-        let kbAuthTarget = HelperSupervisor.shared.kbdWorkerURL != nil ? "EldenStatus" : "EldenKeyboard"
+        let kbAuthTarget = HelperSupervisor.shared.kbdWorkerURL != nil ? PermissionGuide.hostAppName : "EldenKeyboard"
         let kbAutoBlock = makeCompactSwitchRow(
             "输入框自动弹键盘", symbol: "keyboard",
             toggle: kbAutoShowSwitch,
@@ -2786,8 +2892,7 @@ final class StatusPopoverController: NSViewController {
 
     @objc private func openToolboxPlugins() {
         dismiss?()
-        let url = URL(fileURLWithPath: "/Applications/EldenToolbox.app")
-        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+        HelperSupervisor.shared.openCenterUI(section: "plugins")
     }
 
     func refreshPluginUI() {
@@ -5682,10 +5787,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             name: .init("org.elden.EldenKeyboard.requestRestart"), object: nil
         )
         DistributedNotificationCenter.default().addObserver(
+            HelperSupervisor.shared, selector: #selector(HelperSupervisor.handleOpenCenterUINotification(_:)),
+            name: .init("org.elden.EldenCenter.openCenterUI"), object: nil
+        )
+        DistributedNotificationCenter.default().addObserver(
+            HelperSupervisor.shared, selector: #selector(HelperSupervisor.handleOpenUnlockUINotification(_:)),
+            name: .init("org.elden.EldenCenter.openUnlockUI"), object: nil
+        )
+        DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(handleReloadLayout(_:)),
             name: EldenPluginPaths.reloadLayoutNotificationName, object: nil
         )
         HelperSupervisor.shared.startManagedKeyboardIfEligible(show: false)
+        // If user interactively double-clicked EldenCenter.app (not LaunchAgent --background), open main UI window.
+        if HelperSupervisor.shared.centerUIURL != nil && !CommandLine.arguments.contains("--background") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                HelperSupervisor.shared.openCenterUI()
+            }
+        }
         PluginSupervisor.shared.telemetryProvider = { [weak self] in
             self?.lastTelemetrySnapshot.toPluginDictionary() ?? EldenSnapshot.collect().toPluginDictionary()
         }
@@ -5752,6 +5871,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationDidResignActive(_ notification: Notification) { closePanel() }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if HelperSupervisor.shared.centerUIURL != nil {
+            HelperSupervisor.shared.openCenterUI()
+            return false
+        }
+        return true
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
@@ -6128,7 +6255,8 @@ struct EldenStatusMain {
             let post = CGPreflightPostEventAccess()
             let listen = CGPreflightListenEventAccess()
             let auto = probeAutomationStatus(bundleId: "com.apple.systemevents", askUserIfNeeded: false)
-            let payload = "{\"bundleId\":\"org.elden.EldenStatus\",\"axTrusted\":\(ax),\"postEvent\":\(post),\"listenEvent\":\(listen),\"automation\":\"\(auto)\"}\n"
+            let bid = Bundle.main.bundleIdentifier ?? "org.elden.EldenStatus"
+            let payload = "{\"bundleId\":\"\(bid)\",\"axTrusted\":\(ax),\"postEvent\":\(post),\"listenEvent\":\(listen),\"automation\":\"\(auto)\"}\n"
             if let idx = CommandLine.arguments.firstIndex(of: "--probe-permissions-file"),
                idx + 1 < CommandLine.arguments.count {
                 try? payload.write(toFile: CommandLine.arguments[idx + 1], atomically: true, encoding: .utf8)
@@ -6156,6 +6284,15 @@ struct EldenStatusMain {
                 print(result)
             }
             exit(result == "granted" ? 0 : 1)
+        }
+        if CommandLine.arguments.contains("--request-accessibility-only") {
+            let key = "AXTrustedCheckOptionPrompt" as CFString
+            _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+            if !CGPreflightPostEventAccess() {
+                _ = CGRequestPostEventAccess()
+            }
+            usleep(250_000)
+            exit(0)
         }
         if CommandLine.arguments.contains("--request-input-monitoring-only") {
             if !CGPreflightListenEventAccess() {
