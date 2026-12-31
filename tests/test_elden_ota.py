@@ -82,6 +82,10 @@ class TestEldenOtaStaticInvariants(unittest.TestCase):
         self.assertIn("sha256Hex(file: tmp, noCache: true)", self.src)
         self.assertIn("renewEspRwLease(", self.src)
         self.assertIn("checkBatterySafe(", self.src)
+        self.assertIn("cmdEnsureIdentity", self.src)
+        self.assertIn("validateDridV2Identity", self.src)
+        self.assertIn("IDENTITY MISMATCH", self.src)
+        self.assertIn("IDENTITY.BIN : MISSING", self.src)
 
     def test_dbg3_applies_before_reboot(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -302,6 +306,53 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
                     res = self._run_verify(p)
                     self.assertNotEqual(res.returncode, 0, f"Case {name} should have been blocked!")
                     self.assertIn(expect, res.stderr, f"Case {name} stderr={res.stderr!r}")
+
+    def test_pitfall158_verify_identity_interop_with_python_drid_v2(self) -> None:
+        """Pitfall #158: Swift elden-ota DRID v2 validator/CRC-32 matches Python elden_identity.py."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("elden_identity_ota_test", REPO_ROOT / "scripts/elden_identity.py")
+        assert spec and spec.loader
+        ei = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ei)
+
+        with tempfile.TemporaryDirectory(prefix="elden-ota-id-") as td:
+            tdir = Path(td)
+            raw = ei.generate_identity()
+            ecid, mac, serial, mlb = ei.unpack_identity(raw)
+            valid_p = tdir / "IDENTITY.BIN"
+            valid_p.write_bytes(raw)
+
+            r_ok = subprocess.run([str(self._bin), "verify-identity", str(valid_p)], capture_output=True, text=True)
+            self.assertEqual(r_ok.returncode, 0, f"Valid DRID v2 failed verify-identity: {r_ok.stderr}")
+            self.assertIn(ei.fingerprint(raw), r_ok.stdout)
+            for secret in (serial, mlb, ecid.hex(), mac.hex()):
+                self.assertNotIn(secret, r_ok.stdout)
+
+            # Corrupt CRC must fail
+            bad_crc = bytearray(raw)
+            bad_crc[-1] ^= 0x5A
+            bad_crc_p = tdir / "bad_crc.bin"
+            bad_crc_p.write_bytes(bytes(bad_crc))
+            r_crc = subprocess.run([str(self._bin), "verify-identity", str(bad_crc_p)], capture_output=True, text=True)
+            self.assertNotEqual(r_crc.returncode, 0)
+            self.assertIn("CRC-32", r_crc.stderr)
+
+            # Placeholder Wi-Fi MAC must fail
+            import zlib
+            bad_mac = bytearray(raw[:60])
+            bad_mac[16:22] = ei.PLACEHOLDER_WIFI_MAC
+            bad_mac_full = bytes(bad_mac) + struct.pack("<I", zlib.crc32(bad_mac) & 0xFFFFFFFF)
+            bad_mac_p = tdir / "bad_mac.bin"
+            bad_mac_p.write_bytes(bad_mac_full)
+            r_mac = subprocess.run([str(self._bin), "verify-identity", str(bad_mac_p)], capture_output=True, text=True)
+            self.assertNotEqual(r_mac.returncode, 0)
+            self.assertIn("MAC", r_mac.stderr)
+
+            # Help output advertises ensure-identity and verify-identity
+            r_help = subprocess.run([str(self._bin), "--help"], capture_output=True, text=True)
+            self.assertIn("ensure-identity", r_help.stdout + r_help.stderr)
+            self.assertIn("verify-identity", r_help.stdout + r_help.stderr)
 
 
 if __name__ == "__main__":

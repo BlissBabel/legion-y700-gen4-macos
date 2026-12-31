@@ -2150,3 +2150,20 @@ guards = [
   "docs/TROUBLESHOOTING.md::token:LimitLoadToSessionType",
   "test_toolkit_setup_and_blackbox.py::test_blackbox_collector_flags_third_party_loginwindow_agents",
 ]
+
+[[pitfalls]]
+id = 158
+workspace_ids = []
+severity = "P1"
+subsystem = "on_device_installer_missing_drid_identity_bin"
+summary = "The Plan B on-device touch installer (scripts/installer/elden_on_device_engine.py) never generated, preserved, or wrote the 64-byte DRID v2 EFI/DARWIN/IDENTITY.BIN file, and scripts/builder/elden-installer-build.py omitted scripts/elden_identity.py from the initramfs bundle. Without IDENTITY.BIN, DarwinLoader leaves Serial Number Unavailable and omits mlb-serial-number and unique-chip-id, causing akd Anisette/IDMS Apple ID sign-in to fail with an unknown verification error; additionally, reinstall-macos reformatted macos_esp without rescuing any existing IDENTITY.BIN. Fix: bundle scripts/elden_identity.py in elden-installer-build.py (stage_installer_modules, staging list, and PYTHON_SMOKE), add anti-rotation _ensure_esp_identity() to elden_on_device_engine.py (generating on fresh install/legacy update self-heal, rescuing across reinstall-macos ESP reformat, syncing EFI/elden-installer/backup/IDENTITY.BIN, and refusing conflicting ECID overwrites), add status diagnostics + verify-identity + ensure-identity to tools/EldenOta/elden-ota.swift and elden-self-update.py, and document zero-reinstall repair in docs/TROUBLESHOOTING.md."
+enforcement = "automated_guard"
+guards = [
+  "scripts/builder/elden-installer-build.py::token:scripts/elden_identity.py",
+  "scripts/installer/elden_on_device_engine.py::_ensure_esp_identity",
+  "tools/EldenOta/elden-ota.swift::token:cmdEnsureIdentity",
+  "tools/EldenOta/elden-self-update.py::ota_supports_ensure_identity",
+  "docs/TROUBLESHOOTING.md::token:Serial Number (system): Unavailable",
+  "test_on_device_installer.py::test_pitfall158_on_device_identity_generation_preservation_and_builder_staging",
+  "test_elden_ota.py::test_pitfall158_verify_identity_interop_with_python_drid_v2",
+]

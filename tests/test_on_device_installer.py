@@ -3373,6 +3373,112 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
         self.assertIn('jstr(m, "slot")', ui_src)
         self.assertIn('jstr(m, "recovery_hint")', ui_src)
 
+    def test_pitfall158_on_device_identity_generation_preservation_and_builder_staging(self) -> None:
+        """Pitfall #158: builder bundles elden_identity.py; on-device install generates DRID v2
+        EFI/DARWIN/IDENTITY.BIN; update self-heals when missing and preserves when present;
+        reinstall-macos rescues IDENTITY.BIN across ESP reformat without rotating ECID."""
+        ei = _load("elden_identity_p158", "scripts/elden_identity.py")
+
+        # 1. Installer builder must bundle scripts/elden_identity.py into stage_installer_modules & PYTHON_SMOKE
+        self.assertIn("elden_identity", BLD.PYTHON_SMOKE)
+        bld_src = (REPO_ROOT / "scripts/builder/elden-installer-build.py").read_text(encoding="utf-8")
+        self.assertIn('"scripts/elden_identity.py"', bld_src)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            BLD.stage_installer_modules(root, REPO_ROOT)
+            self.assertTrue((root / "opt/erhai/elden/scripts/elden_identity.py").is_file())
+
+        # 2. Direct _ensure_esp_identity invariants: generate, preserve, mismatch-refusal, corrupt-recovery
+        with tempfile.TemporaryDirectory() as td:
+            esp = Path(td) / "esp"
+            esp.mkdir()
+            act1, fp1 = ENG._ensure_esp_identity(esp)
+            self.assertEqual(act1, "generated")
+            id_path = esp / "EFI/DARWIN/IDENTITY.BIN"
+            bak_path = esp / "EFI/elden-installer/backup/IDENTITY.BIN"
+            self.assertTrue(id_path.is_file())
+            self.assertTrue(bak_path.is_file())
+            raw1 = id_path.read_bytes()
+            self.assertEqual(bak_path.read_bytes(), raw1)
+            ecid1, mac1, serial1, mlb1 = ei.unpack_identity(raw1)
+            self.assertEqual(fp1, ei.fingerprint(raw1))
+
+            # Repeat call preserves exact bytes (no ECID rotation)
+            act2, fp2 = ENG._ensure_esp_identity(esp)
+            self.assertEqual(act2, "preserved")
+            self.assertEqual(fp2, fp1)
+            self.assertEqual(id_path.read_bytes(), raw1)
+
+            # Conflicting staged identity must refuse to overwrite existing valid ESP identity
+            other_staged = Path(td) / "other-IDENTITY.BIN"
+            other_staged.write_bytes(ei.generate_identity())
+            with self.assertRaisesRegex(ValueError, "IDENTITY MISMATCH"):
+                ENG._ensure_esp_identity(esp, staged_identity=other_staged)
+            self.assertEqual(id_path.read_bytes(), raw1)
+
+            # Corrupt live IDENTITY.BIN recovers original ECID from backup instead of rotating
+            id_path.write_bytes(b"\x00" * 10)
+            act3, fp3 = ENG._ensure_esp_identity(esp)
+            self.assertEqual(act3, "restored_from_backup")
+            self.assertEqual(fp3, fp1)
+            self.assertEqual(id_path.read_bytes(), raw1)
+
+            # Non-empty corrupt live IDENTITY.BIN with NO backup refuses to silently rotate ECID
+            bak_path.unlink()
+            id_path.write_bytes(b"\x00" * 10)
+            with self.assertRaisesRegex(ValueError, "Refusing to silently rotate ECID"):
+                ENG._ensure_esp_identity(esp)
+
+        # 3. E2E install -> update (preserved) -> legacy update (self-heal) -> reinstall-macos (rescued across reformat)
+        with _OnDeviceE2EHarness() as h:
+            cfg_inst = h.make_cfg("install", "w-p158-install")
+            cfg_inst.layout = "macos"
+            res_inst = ENG.run_on_device_install(cfg_inst, ops=h.make_ops(cfg_inst))
+            self.assertTrue(res_inst["ok"])
+            self.assertEqual(res_inst["identity_action"], "generated")
+            id_file = h.esp_dir / "EFI/DARWIN/IDENTITY.BIN"
+            bak_file = h.esp_dir / "EFI/elden-installer/backup/IDENTITY.BIN"
+            self.assertTrue(id_file.is_file())
+            self.assertTrue(bak_file.is_file())
+            raw_inst = id_file.read_bytes()
+            ecid, mac, serial, mlb = ei.unpack_identity(raw_inst)
+            self.assertEqual(bak_file.read_bytes(), raw_inst)
+            self.assertEqual(res_inst["identity_fingerprint"], ei.fingerprint(raw_inst))
+            # Never leak raw secrets into return summary or state.json
+            summary_json = json.dumps(res_inst)
+            state_json = json.dumps(TAB.load_resumable_state(h.esp_dir))
+            for secret in (serial, mlb, ecid.hex(), mac.hex()):
+                self.assertNotIn(secret, summary_json)
+                self.assertNotIn(secret, state_json)
+
+            # Update mode preserves existing IDENTITY.BIN byte-for-byte
+            cfg_upd = h.make_cfg("update", "w-p158-update")
+            res_upd = ENG.run_on_device_install(cfg_upd, ops=h.make_ops(cfg_upd))
+            self.assertTrue(res_upd["ok"])
+            self.assertEqual(res_upd["identity_action"], "preserved")
+            self.assertEqual(id_file.read_bytes(), raw_inst)
+
+            # Reinstall-macos reformats ESP yet rescues and restores exact IDENTITY.BIN without rotating ECID
+            cfg_re = h.make_cfg("reinstall-macos", "w-p158-reinstall")
+            ops_re = h.make_ops(cfg_re)
+            res_re = ENG.run_on_device_install(cfg_re, ops=ops_re)
+            self.assertTrue(res_re["ok"])
+            self.assertEqual(ops_re.formatted_esp, 1)
+            self.assertEqual(res_re["identity_action"], "restored_from_staged")
+            self.assertEqual(id_file.read_bytes(), raw_inst)
+            self.assertEqual(bak_file.read_bytes(), raw_inst)
+
+            # Legacy installer upgrade: missing both live and backup IDENTITY.BIN self-heals on update
+            id_file.unlink()
+            bak_file.unlink()
+            cfg_heal = h.make_cfg("update", "w-p158-heal")
+            res_heal = ENG.run_on_device_install(cfg_heal, ops=h.make_ops(cfg_heal))
+            self.assertTrue(res_heal["ok"])
+            self.assertEqual(res_heal["identity_action"], "generated")
+            healed_raw = id_file.read_bytes()
+            ei.unpack_identity(healed_raw)
+            self.assertEqual(bak_file.read_bytes(), healed_raw)
+
 
 if __name__ == "__main__":
     unittest.main()

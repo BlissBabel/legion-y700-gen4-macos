@@ -1001,7 +1001,18 @@ func cmdStatus() throws {
             if fm.fileExists(atPath: id.path) {
                 let sz = ((try? fm.attributesOfItem(atPath: id.path)[.size]) as? NSNumber)?.uint64Value ?? 0
                 let h = (try? sha256Hex(file: id, noCache: true)) ?? "?"
-                print("IDENTITY.BIN : \(sz) B | sha256=\(h)")
+                var validity = ""
+                if let raw = try? Data(contentsOf: id) {
+                    do {
+                        try validateDridV2Identity(raw)
+                        validity = " | DRID v2 valid"
+                    } catch {
+                        validity = " | INVALID (\(error))"
+                    }
+                }
+                print("IDENTITY.BIN : \(sz) B | sha256=\(h)\(validity)")
+            } else {
+                print("IDENTITY.BIN : MISSING (Apple ID / iCloud requires EFI/DARWIN/IDENTITY.BIN; run 'sudo elden-ota ensure-identity')")
             }
         }
     } else {
@@ -1391,12 +1402,250 @@ func cmdSaveScan(_ srcDirPath: String, forceBattery: Bool) throws {
     print("PASS: saved EFI/DARWIN/scan/{disk.json,root-inventory.json,apple.trustcache} to macos_esp (fsck_msdos -n OK).")
 }
 
+private let dridMagic = Data([0x44, 0x52, 0x49, 0x44]) // "DRID"
+private let dridIdentityBytes = 64
+private let dridPlaceholderMac = Data([0x02, 0x50, 0x49, 0x41, 0x4E, 0x01])
+private let dridAlphabet = Array("0123456789ABCDEFGHJKMNPQRSTVWXYZ".utf8)
+
+func crc32Ieee(_ data: Data) -> UInt32 {
+    var crc: UInt32 = 0xFFFF_FFFF
+    for byte in data {
+        crc ^= UInt32(byte)
+        for _ in 0..<8 {
+            crc = (crc & 1) != 0 ? ((crc >> 1) ^ 0xEDB8_8320) : (crc >> 1)
+        }
+    }
+    return crc ^ 0xFFFF_FFFF
+}
+
+private func isUpperAsciiAlnum(_ byte: UInt8) -> Bool {
+    (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5A)
+}
+
+func validateDridV2Identity(_ data: Data) throws {
+    let bytes = [UInt8](data)
+    guard bytes.count == dridIdentityBytes, Data(bytes.prefix(4)) == dridMagic else {
+        throw OtaError.verificationFailed("Not a valid 64-byte DRID identity record")
+    }
+    let version = UInt16(bytes[4]) | (UInt16(bytes[5]) << 8)
+    let reserved = UInt16(bytes[6]) | (UInt16(bytes[7]) << 8)
+    guard version == 2, reserved == 0,
+          bytes[22..<28].allSatisfy({ $0 == 0 }),
+          bytes[55..<60].allSatisfy({ $0 == 0 }) else {
+        throw OtaError.verificationFailed("Unsupported DRID version or non-zero reserved bytes")
+    }
+    let expectedCrc = UInt32(bytes[60])
+        | (UInt32(bytes[61]) << 8)
+        | (UInt32(bytes[62]) << 16)
+        | (UInt32(bytes[63]) << 24)
+    let actualCrc = crc32Ieee(Data(bytes.prefix(60)))
+    guard expectedCrc == actualCrc else {
+        throw OtaError.verificationFailed(
+            String(format: "DRID CRC-32 mismatch (got 0x%08x, expected 0x%08x)", actualCrc, expectedCrc)
+        )
+    }
+    let ecid = bytes[8..<16]
+    guard ecid.contains(where: { $0 != 0 }) else {
+        throw OtaError.verificationFailed("ECID must be 8 non-zero bytes")
+    }
+    let mac = Data(bytes[16..<22])
+    guard (mac[0] & 1) == 0, mac.contains(where: { $0 != 0 }), mac != dridPlaceholderMac else {
+        throw OtaError.verificationFailed("Wi-Fi MAC must be a valid non-placeholder unicast address")
+    }
+    guard bytes[28..<38].allSatisfy(isUpperAsciiAlnum) else {
+        throw OtaError.verificationFailed("serial must be 10 uppercase ASCII alphanumeric chars")
+    }
+    guard bytes[38..<55].allSatisfy(isUpperAsciiAlnum) else {
+        throw OtaError.verificationFailed("MLB must be 17 uppercase ASCII alphanumeric chars")
+    }
+}
+
+func generateDridV2Identity() -> Data {
+    var ecid = [UInt8](repeating: 0, count: 8)
+    while ecid.allSatisfy({ $0 == 0 }) {
+        arc4random_buf(&ecid, ecid.count)
+    }
+    var mac = [UInt8](repeating: 0, count: 6)
+    repeat {
+        arc4random_buf(&mac, mac.count)
+        mac[0] = (mac[0] | 0x02) & ~0x01
+    } while mac.allSatisfy({ $0 == 0 }) || Data(mac) == dridPlaceholderMac
+
+    func randomToken(_ count: Int) -> [UInt8] {
+        var raw = [UInt8](repeating: 0, count: count)
+        arc4random_buf(&raw, raw.count)
+        // Alphabet has exact length 32, so byte & 0x1F is uniformly distributed with zero bias.
+        return raw.map { dridAlphabet[Int($0 & 0x1F)] }
+    }
+
+    var body = Data()
+    body.reserveCapacity(dridIdentityBytes)
+    body.append(dridMagic)
+    body.append(contentsOf: [0x02, 0x00, 0x00, 0x00])
+    body.append(contentsOf: ecid)
+    body.append(contentsOf: mac)
+    body.append(contentsOf: [UInt8](repeating: 0, count: 6))
+    body.append(contentsOf: randomToken(10))
+    body.append(contentsOf: randomToken(17))
+    body.append(contentsOf: [UInt8](repeating: 0, count: 5))
+    let crc = crc32Ieee(body)
+    body.append(contentsOf: [
+        UInt8(crc & 0xFF),
+        UInt8((crc >> 8) & 0xFF),
+        UInt8((crc >> 16) & 0xFF),
+        UInt8((crc >> 24) & 0xFF),
+    ])
+    try! validateDridV2Identity(body)
+    return body
+}
+
+private func writeAtomicallyToEsp(_ data: Data, dst: URL) throws -> String {
+    let fm = FileManager.default
+    try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let tmp = dst.appendingPathExtension("tmp")
+    if fm.fileExists(atPath: tmp.path) { try fm.removeItem(at: tmp) }
+    try data.write(to: tmp, options: [])
+    try fullSyncFile(tmp)
+    let expectedSha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    let readbackSha = try sha256Hex(file: tmp, noCache: true)
+    guard readbackSha == expectedSha else {
+        try? fm.removeItem(at: tmp)
+        throw OtaError.verificationFailed("Uncached readback mismatch for \(dst.lastPathComponent)")
+    }
+    try atomicReplaceFile(from: tmp, to: dst)
+    return readbackSha
+}
+
+func cmdVerifyIdentity(_ path: String) throws {
+    let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+    let data = try Data(contentsOf: url)
+    try validateDridV2Identity(data)
+    let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    print("PASS: \(url.lastPathComponent) is a valid 64-byte DRID v2 identity (sha256=\(sha.prefix(12)))")
+}
+
+func cmdEnsureIdentity(fromFile: String?, forceBattery: Bool) throws {
+    guard geteuid() == 0 else { throw OtaError.rootRequired }
+    try checkBatterySafe(forceBattery: forceBattery)
+
+    var stagedData: Data? = nil
+    if let path = fromFile {
+        let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        let raw = try Data(contentsOf: url)
+        try validateDridV2Identity(raw)
+        stagedData = raw
+    }
+
+    let dev = try findEldenEspDevice()
+    var resultAction = ""
+    var resultSha = ""
+
+    func readValid(_ url: URL) -> Data? {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let raw = try? Data(contentsOf: url) else { return nil }
+        do {
+            try validateDridV2Identity(raw)
+            return raw
+        } catch {
+            return nil
+        }
+    }
+
+    // Fast read-only check first: avoid arming an RW lease when IDENTITY.BIN & backup are already valid and synced.
+    var alreadySynced = false
+    try withMountedEsp(dev, writable: false) { mnt in
+        let idDst = mnt.appendingPathComponent("EFI/DARWIN/IDENTITY.BIN")
+        let bakDst = mnt.appendingPathComponent("EFI/elden-installer/backup/IDENTITY.BIN")
+        let espData = readValid(idDst)
+        let bakData = readValid(bakDst)
+        if let espData, let stagedData, espData != stagedData {
+            throw OtaError.safetyCheckFailed(
+                "IDENTITY MISMATCH: existing EFI/DARWIN/IDENTITY.BIN differs from --from-file. "
+                + "Refusing to overwrite ECID (would reset Keychain/BT/Apple ID)."
+            )
+        }
+        if let espData, bakData == espData {
+            resultAction = "preserved"
+            resultSha = SHA256.hash(data: espData).map { String(format: "%02x", $0) }.joined()
+            alreadySynced = true
+        }
+    }
+
+    if !alreadySynced {
+        try withMountedEsp(dev, writable: true) { mnt in
+            let fm = FileManager.default
+            let idDst = mnt.appendingPathComponent("EFI/DARWIN/IDENTITY.BIN")
+            let bakDst = mnt.appendingPathComponent("EFI/elden-installer/backup/IDENTITY.BIN")
+
+            let espData = readValid(idDst)
+            let bakData = readValid(bakDst)
+
+            if let espData, let stagedData, espData != stagedData {
+                throw OtaError.safetyCheckFailed(
+                    "IDENTITY MISMATCH: existing EFI/DARWIN/IDENTITY.BIN differs from --from-file. "
+                    + "Refusing to overwrite ECID (would reset Keychain/BT/Apple ID)."
+                )
+            }
+
+            let chosen: Data
+            if let espData {
+                resultAction = "preserved"
+                chosen = espData
+            } else if let stagedData {
+                resultAction = "installed_from_file"
+                chosen = stagedData
+            } else if let bakData {
+                resultAction = "restored_from_backup"
+                chosen = bakData
+            } else {
+                if fm.fileExists(atPath: idDst.path) {
+                    let sz = ((try? fm.attributesOfItem(atPath: idDst.path)[.size]) as? NSNumber)?.uint64Value ?? 0
+                    if sz > 0 {
+                        throw OtaError.safetyCheckFailed(
+                            "Existing EFI/DARWIN/IDENTITY.BIN (\(sz) B) is invalid/corrupt and no valid backup or --from-file was provided. "
+                            + "Refusing to silently rotate ECID."
+                        )
+                    }
+                }
+                resultAction = "generated"
+                chosen = generateDridV2Identity()
+            }
+
+            let chosenSha = SHA256.hash(data: chosen).map { String(format: "%02x", $0) }.joined()
+            if espData != chosen {
+                try renewEspRwLease(seconds: 120)
+                _ = try writeAtomicallyToEsp(chosen, dst: idDst)
+                let finalSha = try sha256Hex(file: idDst, noCache: true)
+                guard finalSha == chosenSha else {
+                    throw OtaError.verificationFailed("Post-rename F_NOCACHE readback mismatch for IDENTITY.BIN")
+                }
+                resultSha = finalSha
+            } else {
+                resultSha = chosenSha
+            }
+
+            if bakData != chosen {
+                try renewEspRwLease(seconds: 120)
+                _ = try writeAtomicallyToEsp(chosen, dst: bakDst)
+            }
+        }
+    }
+
+    if resultAction == "preserved" {
+        print("PASS: EFI/DARWIN/IDENTITY.BIN already present and valid (preserved, sha256=\(resultSha.prefix(12))).")
+    } else {
+        print("PASS: EFI/DARWIN/IDENTITY.BIN written (\(resultAction), sha256=\(resultSha.prefix(12)), fsck_msdos -n OK). Reboot for DarwinLoader to apply Serial/MLB/ECID.")
+    }
+}
+
 func printUsage() {
     fputs("""
     Usage:
       elden-ota status
       elden-ota verify <BOOT.BIN> [--expected-sha256 <hex>]
+      elden-ota verify-identity <IDENTITY.BIN>
       elden-ota clear-attempts
+      sudo elden-ota ensure-identity [--from-file <IDENTITY.BIN>] [--force-battery]
       sudo elden-ota apply <BOOT.BIN> [--expected-sha256 <hex>] [--reboot] [--allow-no-backup] [--force-battery] [--keep-screen-lock]
       sudo elden-ota apply-uefi <UniXNU.efi> [--expected-sha256 <hex>] [--touch-fw <touch.bin>] [--force-battery]
       sudo elden-ota export-scan <out-dir>
@@ -1434,6 +1683,16 @@ func main() {
                 throw OtaError.usage("verify requires <BOOT.BIN>")
             }
             try cmdVerify(path, expectedSha: flag("--expected-sha256"))
+        case "verify-identity":
+            guard let path = rest.first, !path.hasPrefix("-") else {
+                throw OtaError.usage("verify-identity requires <IDENTITY.BIN>")
+            }
+            try cmdVerifyIdentity(path)
+        case "ensure-identity":
+            try cmdEnsureIdentity(
+                fromFile: flag("--from-file"),
+                forceBattery: rest.contains("--force-battery")
+            )
         case "clear-attempts":
             try cmdClearAttempts()
         case "apply":

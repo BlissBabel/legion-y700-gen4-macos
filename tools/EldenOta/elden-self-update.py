@@ -487,6 +487,22 @@ def repair_menu(state: WizardState, args: argparse.Namespace, *, writing: bool) 
     return 0
 
 
+def ota_supports_ensure_identity(ota_bin: Path = ELDEN_OTA_BIN) -> bool:
+    """Return True when the installed elden-ota binary exposes the anti-rotation ensure-identity command."""
+    if not ota_bin.is_file():
+        return False
+    try:
+        proc = subprocess.run(
+            [str(ota_bin), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "ensure-identity" in (proc.stdout + proc.stderr)
+
+
 def run_self_update(args: argparse.Namespace) -> int:
     work_root = args.work_dir.expanduser().resolve()
     state = init_self_update_state(
@@ -611,7 +627,7 @@ def run_self_update(args: argparse.Namespace) -> int:
         print(console.c_green(f"PASS ✅ --stage-only 完成（未写入 ESP）：{boot_bin}"))
         return 0
 
-    # 5. Apply atomically via elden-ota (BOOT.BIN + optional UniXNU.efi & touch.bin)
+    # 5. Apply atomically via elden-ota (ensure DRID v2 IDENTITY.BIN, optional UniXNU.efi & touch.bin, then BOOT.BIN)
     ota_prefix = ["sudo", str(ELDEN_OTA_BIN)] if os.geteuid() != 0 else [str(ELDEN_OTA_BIN)]
     boot_sha = "dryrun" if args.dry_run else sha256_file(boot_bin)
     apply_cmd = [*ota_prefix, "apply", str(boot_bin), "--expected-sha256", boot_sha]
@@ -619,6 +635,12 @@ def run_self_update(args: argparse.Namespace) -> int:
         apply_cmd.append("--reboot")
     if args.force_battery:
         apply_cmd.append("--force-battery")
+
+    if ota_supports_ensure_identity(ELDEN_OTA_BIN):
+        id_cmd = [*ota_prefix, "ensure-identity"]
+        if args.force_battery:
+            id_cmd.append("--force-battery")
+        console.run_cmd(id_cmd, dry_run=args.dry_run)
 
     if args.update_uefi:
         if not args.dry_run and not unixnu_efi.is_file():
