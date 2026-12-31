@@ -2184,3 +2184,20 @@ guards = [
   "test_update_paths.py::test_companion_uses_the_verified_system_version_across_staging",
   "test_update_paths.py::test_renamed_toolkit_must_match_staged_catalog_before_installer_runs",
 ]
+
+[[pitfalls]]
+id = 160
+workspace_ids = []
+severity = "P1"
+subsystem = "apple_music_hls_fairplay_streaming"
+summary = "Apple Music online playback defaults to HLS plus FairPlay Streaming. lskdd asks mobileactivationd for Secure Enclave SDCRT attestation, and that daemon is disabled on this non-SEP tablet, so streaming fails with -42765. Seed com.apple.Music noHLS=true once through image/system-settings so Music falls back to progressive 256 kbps AAC while keeping FairPlay and subscription checks. Lossless and Dolby Atmos remain HLS-only."
+enforcement = "automated_guard"
+guards = [
+  "scripts/elden-assemble-macos.py::overlay_elden_system_settings",
+  "scripts/elden-assemble-macos.py::overlay_elden_project_links",
+  "scripts/builder/elden-pack-boot.sh::token:overlay_elden_system_settings",
+  "docs/TROUBLESHOOTING.md::token:apple-music-nohls",
+  "test_apple_music_nohls.py::test_overlay_keeps_upstream_nohls_and_adds_it_when_missing",
+  "test_apple_music_nohls.py::test_legacy_project_links_without_system_settings_seeds_nohls",
+  "test_apple_music_nohls.py::test_recipe_and_pack_boot_stage_elden_system_settings",
+]
