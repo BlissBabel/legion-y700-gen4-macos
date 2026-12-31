@@ -70,6 +70,7 @@ github = "LolveyRuby"
 roles = ["code"]
 highlights = [
   { summary = "外接实体键盘时暂停触控键盘自动弹出", ref = "#22" },
+  { summary = "feat(keyboard): 支持双拇指分体布局，统一布局切换并改进焦点显隐", ref = "#102" },
 ]
 
 [[contributors]]
