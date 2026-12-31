@@ -1202,12 +1202,17 @@ new file mode 100644
 index 00000000..7533e276
 --- /dev/null
 +++ b/drivers/board/erhai/touch/DoubleTap.h
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,72 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#pragma once
 +#include <stdint.h>
 +
 +struct DarkDoubleTap {
++    // Asleep is the previous phase. A dark resume still needs the firmware check and IRQ rearm.
++    static constexpr bool parkBus(bool sleeping, bool dark, bool enabled, bool irqLive) {
++        return sleeping || (dark && !(enabled && irqLive));
++    }
++
 +    enum Phase { idle, down, gap, second, blocked };
 +    Phase phase = idle;
 +    uint64_t start = 0, lifted = 0, armed = 0;
@@ -2020,10 +2025,10 @@ index 9352e26c..2186b65c 100644
 +    bool doubleTapEnabled = false, listening = false;
 +    DarkDoubleTap taps{};
 +    bool parkBus() const {
-+        return __atomic_load_n(&systemAsleep, __ATOMIC_ACQUIRE) ||
-+               (__atomic_load_n(&displayDark, __ATOMIC_ACQUIRE) &&
-+                (!doubleTapEnabled || !irqPin.live() || wakeState.asleep() ||
-+                 wakeState.reloading() || recoveryPending));
++        return DarkDoubleTap::parkBus(
++            __atomic_load_n(&systemAsleep, __ATOMIC_ACQUIRE),
++            __atomic_load_n(&displayDark, __ATOMIC_ACQUIRE),
++            doubleTapEnabled, irqPin.live());
 +    }
 +    bool dpuColdEnabled = false;
      bool configured = false, wide = false, recoveryPending = false;
@@ -3676,7 +3681,7 @@ index 9352e26c..2186b65c 100644
 +            return id[0] == expected[0] && memcmp(id + 3, expected + 3, 3) == 0;
 +        },
 +        [](unsigned ms) { IOSleep(ms); },
-+        [&]() { return __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || shouldSleep(); });
++        [&]() { return __atomic_load_n(&stopping, __ATOMIC_ACQUIRE) || parkBus(); });
 +    const uint64_t trimDoneMs = nowMs();
 +    IOLog("ErhaiTouch: trim %02x %02x %02x %02x %02x %02x (attempts=%u, %llu ms)\n",
 +          id[0], id[1], id[2], id[3], id[4], id[5], trimAttempts,

@@ -5,6 +5,13 @@
 #include <cstdio>
 
 int main() {
+    // WillSleep followed by WillNotSleep or HasPoweredOn, panel still dark.
+    assert(DarkDoubleTap::parkBus(true, true, true, true));
+    assert(!DarkDoubleTap::parkBus(false, true, true, true));
+    assert(DarkDoubleTap::parkBus(false, true, false, true));
+    assert(DarkDoubleTap::parkBus(false, true, true, false));
+    assert(DarkDoubleTap::parkBus(true, false, true, true));
+    assert(!DarkDoubleTap::parkBus(false, false, false, false));
     DarkDoubleTap t;
     auto tap = [&](unsigned at, int x=500, unsigned duration=60, int count=1) {
         assert(!t.feed(at,count,1,x,700));
