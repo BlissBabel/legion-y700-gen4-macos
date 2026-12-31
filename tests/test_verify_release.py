@@ -2010,6 +2010,18 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertIn("ioreg -rk sm8750-display-power-messages", check)
         self.assertNotIn("grep IOMFBUUID | head", check)
 
+    def test_dpu_ext_vig_and_nv12_invariants(self) -> None:
+        self._assert_host_suites_wired("dpu_external_host", "dpu_yuv_host")
+        patch = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.0.0-elden")
+        dpu = vr._extract_patch_section(patch, "drivers/soc/display/Sm8750Dpu/DpuFlip.cpp") or ""
+        dpu_h = vr._extract_patch_section(patch, "drivers/soc/display/Sm8750Dpu/DpuFlip.h") or ""
+        ngd = vr._extract_patch_section(patch, "drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp") or ""
+        ext_h = vr._extract_patch_section(patch, "drivers/soc/display/NativeGopDisplay/GopExternal.h") or ""
+        self.assertIn("kSm8750DpuCapsResource", dpu)
+        self.assertIn("kSm8750DpuCapExtScaleReady", ngd)
+        self.assertIn("needRestoreOutRect", dpu_h)
+        self.assertIn("permanentRefusal", ext_h)
+
     def test_dp_alt_mode_dual_display_ubwc_hotplug_and_dock_sleep_invariants(self) -> None:
         """Pitfall #49 & #50 guards: DP Alt-Mode external display, FSA4480 guard, AltMode notify, and Sm8750Policy docked kIOPMSleepNow guard."""
         patch_text = vr.load_elden_patch_text(REPO_ROOT / "patches/v0.17.0-elden")
