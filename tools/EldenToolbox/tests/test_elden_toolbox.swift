@@ -54,6 +54,40 @@ struct TestEldenToolbox {
         precondition(!FileManager.default.fileExists(atPath: plist.path))
     }
 
+    static func testReleasePagination() async throws {
+        typealias Info = ComponentPackage.ReleaseInfo
+        let tag = "v1.1.0-elden"
+        let mirror = try JSONDecoder().decode(OfficialRelease.Index.self, from: Data("""
+        {"releases":[{"tag":"v1.0.10-elden","prerelease":false},{"tag":"\(tag)","prerelease":true}]}
+        """.utf8))
+        let patches = (1...10).reversed().map { ["tag_name": "v1.0.\($0)-elden", "assets": []] as [String: Any] }
+        let preview: [String: Any] = ["tag_name": tag, "prerelease": true, "assets": []]
+        func choose(_ count: Int, detail: [String: Any]?) async throws -> Info? {
+            var queries = 0
+            let result = try await Info.publicRelease(mirror: mirror) { url in
+                if url.path.hasSuffix("/releases") {
+                    let page = count == 10 ? patches : Array(patches.suffix(count)) + [preview]
+                    return try JSONSerialization.data(withJSONObject: page)
+                }
+                precondition(url.host == "api.github.com" && url.path.hasSuffix("/releases/tags/" + tag))
+                queries += 1
+                guard let detail else { throw URLError(.timedOut) }
+                return try JSONSerialization.data(withJSONObject: detail)
+            }
+            precondition(queries == (count == 10 ? 1 : 0))
+            return result
+        }
+        for count in [9, 10] {
+            let selected = try await choose(count, detail: preview)
+            precondition(selected?.tag_name == tag && selected?.prerelease == true)
+        }
+        for invalid in [nil, preview.merging(["draft": true]) { $1 }, patches.first] {
+            let selected = try await choose(10, detail: invalid)
+            precondition(selected?.tag_name == "v1.0.10-elden")
+        }
+        print("PASS: preview on and beyond page one, withdrawn, draft and mismatched tag")
+    }
+
     static func testComponentUpdates() async throws {
         typealias Info = ComponentPackage.ReleaseInfo
         func release(_ tag: String, _ pre: Bool, draft: Bool = false) -> Info {
@@ -83,24 +117,42 @@ struct TestEldenToolbox {
         let releaseJSON = try JSONSerialization.data(withJSONObject: [
             "tag_name": package.catalog.tag, "assets": [["name": "SHA256SUMS.txt", "digest": "sha256:" + hash]]
         ])
-        let asset = OfficialRelease.Asset(name: "SHA256SUMS.txt",
-            path: "/downloads/\(package.catalog.tag)/\(hash)/SHA256SUMS.txt", sha256: hash, size: body.count)
-        let index = OfficialRelease(tag: package.catalog.tag, assets: [asset])
-        let official = try await ComponentPackage.mirroredRelease(index: index) { url in
+        let index = try JSONSerialization.data(withJSONObject: ["releases": [[
+            "tag": package.catalog.tag, "prerelease": true, "assets": [[
+                "name": "SHA256SUMS.txt", "sha256": hash, "size": body.count,
+                "path": "/downloads/\(package.catalog.tag)/\(hash)/SHA256SUMS.txt"
+            ]]
+        ]]])
+        let official = try await ComponentPackage.resolveLatestMultiSource(selection: .official, includePrerelease: false) { url in
+            if url == OfficialRelease.indexURL { return index }
             if url.host == "api.github.com" { return releaseJSON }
             precondition(url.host == "elden.0v0.live")
             return body
         }
         precondition(official.source == .official && official.catalog == package.catalog)
+        // A mirror may suggest a tag beyond page one, never the digest for that tag.
         do {
-            _ = try await ComponentPackage.mirroredRelease(index: index) { url in
-                url.host == "api.github.com" ? releaseJSON : Data((sums + line + "# stale\n").utf8)
+            _ = try await ComponentPackage.resolveLatestMultiSource(selection: .configured, includePrerelease: true) { url in
+                if url == OfficialRelease.indexURL { return index }
+                if url.path.hasSuffix("/releases") { return Data("[]".utf8) }
+                if url.host == "api.github.com" {
+                    precondition(url.path.hasSuffix("/tags/" + package.catalog.tag))
+                    return Data(String(decoding: releaseJSON, as: UTF8.self).replacingOccurrences(of: hash, with: digest).utf8)
+                }
+                return body
+            }
+            fatalError("Accepted a mirror digest conflicting with the GitHub tag detail")
+        } catch is UpdateError {}
+        do {
+            _ = try await ComponentPackage.resolveLatestMultiSource(selection: .official, includePrerelease: false) { url in
+                if url == OfficialRelease.indexURL { return index }
+                return url.host == "api.github.com" ? releaseJSON : Data((sums + line + "# stale\n").utf8)
             }
             fatalError("Accepted stale official mirror metadata")
         } catch is UpdateError {}
-        let recovered = try await ComponentPackage.mirroredRelease { url in
+        let recovered = try await ComponentPackage.resolveLatestMultiSource(selection: .direct, includePrerelease: false) { url in
             switch url.host {
-            case "github.com": throw URLError(.timedOut)
+            case "github.com", "elden.0v0.live": throw URLError(.timedOut)
             case "api.github.com": return releaseJSON
             case "hk.gh-proxy.org": return Data((sums + line + "# stale\n").utf8)
             case "gh-proxy.org": return Data((sums + line + "# stale\n").utf8)
@@ -110,7 +162,7 @@ struct TestEldenToolbox {
         }
         precondition(recovered.catalog == package.catalog)
         do {
-            _ = try await ComponentPackage.mirroredRelease { url in
+            _ = try await ComponentPackage.resolveLatestMultiSource(selection: .direct, includePrerelease: false) { url in
                 if url.host == "github.com" { throw URLError(.timedOut) }
                 return url.host == "api.github.com" ? releaseJSON : Data((sums + line + "# stale\n").utf8)
             }
@@ -397,6 +449,7 @@ struct TestEldenToolbox {
     static func main() async throws {
         try await testDeviceConnect()
         try await testDownloads()
+        try await testReleasePagination()
         try await testComponentUpdates()
         try testAlignment()
         try testAutostart()

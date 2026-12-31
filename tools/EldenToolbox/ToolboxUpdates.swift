@@ -229,17 +229,35 @@ struct OfficialRelease: Decodable {
         let name: String
         let path: String?
         let sha256: String?
-        let size: Int
+        let size: Int?
     }
-    struct Index: Decodable { let releases: [OfficialRelease] }
+    struct Index: Decodable {
+        let releases: [OfficialRelease]
+
+        static func load(read: (URL) async throws -> Data) async throws -> Self {
+            try JSONDecoder().decode(Self.self, from: try await read(OfficialRelease.indexURL))
+        }
+
+        func release(_ tag: String) throws -> OfficialRelease {
+            guard let found = releases.first(where: { $0.tag == tag }) else {
+                throw UpdateError("官网镜像尚未同步 \(tag)。")
+            }
+            return found
+        }
+    }
     static let origin = "https://elden.0v0.live"
+    static let indexURL = URL(string: origin + "/api/v1/downloads/manifest")!
     let tag: String
-    let assets: [Asset]
+    let assets: [Asset]?
+    var prerelease: Bool?
+    var published: String?
+    var draft: Bool?
 
     func asset(_ name: String, tag requested: String? = nil, digest expected: String? = nil) throws -> (URL, String) {
         guard tag.wholeMatch(of: #/v[0-9]+(?:\.[0-9]+)*-elden/#) != nil,
               requested == nil || requested == tag,
-              let asset = assets.first(where: { $0.name == name }),
+              let asset = assets?.first(where: { $0.name == name }),
+              let size = asset.size, (1...(2 << 30)).contains(size),
               let sha = asset.sha256, sha.wholeMatch(of: #/[a-f0-9]{64}/#) != nil,
               expected == nil || expected == sha,
               let path = asset.path, path == "/downloads/\(tag)/\(sha)/\(name)",
@@ -253,7 +271,7 @@ struct OfficialRelease: Decodable {
     // unbounded 200 response or a range from another version.
     func downloadZip(_ name: String, tag: String, digest: String) async throws -> URL {
         let (url, _) = try asset(name, tag: tag, digest: digest)
-        guard let size = assets.first(where: { $0.name == name })?.size, (1...(2 << 30)).contains(size) else {
+        guard let size = assets?.first(where: { $0.name == name })?.size, (1...(2 << 30)).contains(size) else {
             throw UpdateError("官网工具箱大小异常。")
         }
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".zip")
@@ -290,19 +308,8 @@ struct OfficialRelease: Decodable {
         }
     }
 
-    static func latest(matchingTag: String? = nil) async throws -> Self {
-        let data = try await ComponentPackage.readMetadata(URL(string: origin + "/api/v1/downloads/manifest")!)
-        let releases = try JSONDecoder().decode(Index.self, from: data).releases
-        if let matchingTag {
-            guard let found = releases.first(where: { $0.tag == matchingTag }) else {
-                throw UpdateError("官网镜像尚未同步 \(matchingTag)。")
-            }
-            return found
-        }
-        guard let release = releases.first else {
-            throw UpdateError("官网镜像暂时没有可用版本。")
-        }
-        return release
+    static func latest(matchingTag: String) async throws -> Self {
+        try await Index.load(read: ComponentPackage.readMetadata).release(matchingTag)
     }
 }
 
@@ -425,7 +432,7 @@ struct ComponentPackage: Sendable {
         // ~/Library/Caches/EldenSelfUpdate, so it must not acquire the exclusive download lock
         // (otherwise toggling Pre-release collides with elden-self-update --check-only).
         do {
-            return try await resolveLatestMultiSource(selection: selection, includePrerelease: includePrerelease)
+            return try await resolveLatestMultiSource(selection: selection, includePrerelease: includePrerelease, read: readMetadata)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as URLError where error.code == .cancelled {
@@ -443,17 +450,18 @@ struct ComponentPackage: Sendable {
         let published_at: String?
         let assets: [ReleaseAsset]
 
+        private static func version(_ tag: String) -> [Int] {
+            var parts = tag.dropFirst().dropLast(6).split(separator: ".").compactMap { Int($0) }
+            while parts.last == 0 { parts.removeLast() }
+            return parts
+        }
+
         // An intervening stable hotfix must not hide the newer preview from
         // users who opted in. Match the website and the OTA system picker.
         static func includingPreviews(_ list: [Self]) -> Self? {
             let published = list.filter {
                 $0.draft != true && $0.tag_name.wholeMatch(of: #/v[0-9]+(?:\.[0-9]+)*-elden/#) != nil
             }.sorted { ($0.published_at ?? "") > ($1.published_at ?? "") }
-            func version(_ tag: String) -> [Int] {
-                var parts = tag.dropFirst().dropLast(6).split(separator: ".").compactMap { Int($0) }
-                while parts.last == 0 { parts.removeLast() }
-                return parts
-            }
             let stable = published.first { $0.prerelease != true }
             return published.first { item in
                 guard item.prerelease == true else { return false }
@@ -461,26 +469,54 @@ struct ComponentPackage: Sendable {
                 return version(stable.tag_name).lexicographicallyPrecedes(version(item.tag_name))
             } ?? stable
         }
+
+        // Mirror rows are hints only. The returned release and its digests always come from GitHub.
+        static func publicRelease(
+            mirror: OfficialRelease.Index?, read: (URL) async throws -> Data
+        ) async throws -> Self? {
+            let url = URL(string: api.absoluteString + "?per_page=10")!
+            guard let page = try await metadata([Self].self, url: url, read: read) else { return nil }
+            let current = includingPreviews(page)
+            guard let mirror else { return current }
+            let hints = mirror.releases.compactMap { row -> Self? in
+                guard let preview = row.prerelease else { return nil }
+                return Self(tag_name: row.tag, draft: row.draft, prerelease: preview, published_at: row.published, assets: [])
+            }
+            guard let tag = includingPreviews(hints)?.tag_name,
+                  !page.contains(where: { $0.tag_name == tag }) else { return current }
+            if let current, version(tag).lexicographicallyPrecedes(version(current.tag_name)) { return current }
+
+            let detailURL = api.appendingPathComponent("tags/\(tag)")
+            guard let detail = try await metadata(Self.self, url: detailURL, read: read),
+                  detail.tag_name == tag, detail.draft != true else { return current }
+            return includingPreviews([detail] + page)
+        }
     }
 
-    private static func resolveLatestMultiSource(
-        selection: UpdateSource,
-        includePrerelease: Bool
-    ) async throws -> Self {
-        // 1. Fetch authoritative release tag + SHA256SUMS.txt digest from GitHub API
-        var releaseInfo: ReleaseInfo?
+    private static let api = URL(string: "https://api.github.com/repos/chenyuhao0628/legion-y700-gen4-macos/releases")!
+
+    private static func metadata<T: Decodable>(
+        _ type: T.Type, url: URL, read: (URL) async throws -> Data
+    ) async throws -> T? {
         do {
-            if includePrerelease {
-                let api = URL(string: "https://api.github.com/repos/chenyuhao0628/legion-y700-gen4-macos/releases?per_page=10")!
-                let list = try JSONDecoder().decode([ReleaseInfo].self, from: try await readMetadata(api))
-                releaseInfo = ReleaseInfo.includingPreviews(list)
-            } else {
-                let api = URL(string: "https://api.github.com/repos/chenyuhao0628/legion-y700-gen4-macos/releases/latest")!
-                releaseInfo = try JSONDecoder().decode(ReleaseInfo.self, from: try await readMetadata(api))
-            }
+            return try JSONDecoder().decode(type, from: try await read(url))
         } catch {
             if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
-            releaseInfo = nil
+            return nil
+        }
+    }
+
+    static func resolveLatestMultiSource(
+        selection: UpdateSource, includePrerelease: Bool, read: (URL) async throws -> Data
+    ) async throws -> Self {
+        let mirror = selection == .direct ? nil : try await metadata(
+            OfficialRelease.Index.self, url: OfficialRelease.indexURL, read: read
+        )
+        let releaseInfo: ReleaseInfo?
+        if includePrerelease {
+            releaseInfo = try await ReleaseInfo.publicRelease(mirror: mirror, read: read)
+        } else {
+            releaseInfo = try await metadata(ReleaseInfo.self, url: api.appendingPathComponent("latest"), read: read)
         }
 
         guard let info = releaseInfo,
@@ -488,7 +524,7 @@ struct ComponentPackage: Sendable {
             // API unreachable/rate-limited: try direct latest if formal release
             if !includePrerelease {
                 let direct = releases.appendingPathComponent("latest/download/SHA256SUMS.txt")
-                var pkg = try parseRelease(await readMetadata(direct))
+                var pkg = try parseRelease(await read(direct))
                 pkg.source = .direct
                 pkg.activeMirrorLabel = "GitHub 直连"
                 return pkg
@@ -497,7 +533,7 @@ struct ComponentPackage: Sendable {
         }
 
         func verified(_ url: URL, sourceKind: UpdateSource) async throws -> Self {
-            let data = try await readMetadata(url)
+            let data = try await read(url)
             guard "sha256:" + sha256(data) == digest else {
                 throw UpdateError("组件清单与官方摘要不一致。")
             }
@@ -515,8 +551,9 @@ struct ComponentPackage: Sendable {
 
         func tryOfficial() async -> Self? {
             do {
-                let index = try await OfficialRelease.latest(matchingTag: info.tag_name)
-                let (url, sha) = try index.asset("SHA256SUMS.txt", tag: info.tag_name)
+                let index = selection == .direct ? try await OfficialRelease.Index.load(read: read) : mirror
+                guard let release = try index?.release(info.tag_name) else { return nil }
+                let (url, sha) = try release.asset("SHA256SUMS.txt", tag: info.tag_name)
                 guard "sha256:" + sha == digest else { return nil }
                 return try await verified(url, sourceKind: .official)
             } catch {
@@ -549,37 +586,6 @@ struct ComponentPackage: Sendable {
         }
 
         throw UpdateError("所有下载源均暂不可用（\(errors.joined(separator: "；"))）。")
-    }
-
-    static func mirroredRelease(index: OfficialRelease? = nil, read: (URL) async throws -> Data) async throws -> Self {
-        // The installer runs with admin rights. Anchor mirrored metadata in GitHub's release digest.
-        struct Release: Decodable {
-            struct Asset: Decodable { let name: String; let digest: String? }
-            let tag_name: String
-            let assets: [Asset]
-        }
-        let api = URL(string: "https://api.github.com/repos/chenyuhao0628/legion-y700-gen4-macos/releases/latest")!
-        let info = try JSONDecoder().decode(Release.self, from: try await read(api))
-        guard let digest = info.assets.first(where: { $0.name == "SHA256SUMS.txt" })?.digest else {
-            throw UpdateError("官方发布记录缺少组件清单摘要。")
-        }
-        func verified(_ source: URL) async throws -> Self {
-            let data = try await read(source)
-            guard "sha256:" + sha256(data) == digest else { throw UpdateError("组件清单与官方摘要不一致。") }
-            var package = try parseRelease(data)
-            guard package.catalog.tag == info.tag_name else { throw UpdateError("组件清单版本不匹配。") }
-            package.activeMirrorLabel = mirrorDisplayName(for: source)
-            return package
-        }
-        if let index {
-            let (url, sha) = try index.asset("SHA256SUMS.txt", tag: info.tag_name)
-            guard "sha256:" + sha == digest else { throw UpdateError("官网组件清单与官方摘要不一致。") }
-            var package = try await verified(url)
-            package.source = .official
-            return package
-        }
-        let pinned = releases.appendingPathComponent("download/\(info.tag_name)/SHA256SUMS.txt")
-        return try await fetch(pinned, preferDirect: true, load: verified)
     }
 
     private static func sha256(_ data: Data) -> String {
