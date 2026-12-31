@@ -432,6 +432,24 @@ struct TestEldenToolbox {
         let cleanItems = PermissionEvaluator.evaluate(clean)
         precondition(cleanItems.allSatisfy { $0.status == .granted })
 
-        print("PASS: EldenToolbox probe parsing, unauthorized filtering, sorting, and Settings targets")
+        // 4. DeviceIdentityInspector (Pitfall #158 zero-root detection)
+        precondition(DeviceIdentityInspector.evaluate(espLeaseReady: false, platformExpertOutput: "") == .notApplicable)
+        let validPe = """
+            "IOPlatformSerialNumber" = "ABCD123456"
+            "mlb-serial-number" = <"1234567890ABCDEFG">
+        """
+        precondition(DeviceIdentityInspector.evaluate(espLeaseReady: true, platformExpertOutput: validPe) == .present)
+        let missingMlb = """
+            "IOPlatformSerialNumber" = "ABCD123456"
+        """
+        precondition(DeviceIdentityInspector.evaluate(espLeaseReady: true, platformExpertOutput: missingMlb) == .missing)
+        let unavailableSerial = """
+            "IOPlatformSerialNumber" = "Unavailable"
+            "mlb-serial-number" = <"1234567890ABCDEFG">
+        """
+        precondition(DeviceIdentityInspector.evaluate(espLeaseReady: true, platformExpertOutput: unavailableSerial) == .missing)
+        precondition(DeviceIdentityInspector.evaluate(espLeaseReady: true, platformExpertOutput: "") == .missing)
+
+        print("PASS: EldenToolbox probe parsing, unauthorized filtering, sorting, device identity, and Settings targets")
     }
 }
