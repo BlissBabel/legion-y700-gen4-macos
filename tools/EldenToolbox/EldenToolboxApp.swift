@@ -7,7 +7,15 @@ private final class CenterUIAppDelegate: NSObject, NSApplicationDelegate {
     static let hostedByCenter = CommandLine.arguments.contains("--hosted-by-center")
     private var mainWindow: NSWindow?
 
+    private func applyBundleIconIfPresent() {
+        let icns = EldenAppBundle.url.appendingPathComponent("Contents/Resources/AppIcon.icns").path
+        if let img = NSImage(contentsOfFile: icns) {
+            NSApp.applicationIconImage = img
+        }
+    }
+
     func applicationWillFinishLaunching(_ notification: Notification) {
+        applyBundleIconIfPresent()
         NSApp.setActivationPolicy(.regular)
     }
 
@@ -37,14 +45,8 @@ private final class CenterUIAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        applyBundleIconIfPresent()
         NSApp.setActivationPolicy(.regular)
-        if let idx = CommandLine.arguments.firstIndex(of: "--bundle-path"),
-           idx + 1 < CommandLine.arguments.count {
-            let icns = CommandLine.arguments[idx + 1] + "/Contents/Resources/AppIcon.icns"
-            if let img = NSImage(contentsOfFile: icns) {
-                NSApp.applicationIconImage = img
-            }
-        }
         if Self.hostedByCenter {
             installMainMenu(appTitle: "EldenCenter")
             let win = NSWindow(

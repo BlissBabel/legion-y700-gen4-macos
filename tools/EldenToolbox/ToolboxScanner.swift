@@ -43,13 +43,13 @@ enum ToolboxScanner {
     }
 
     private static func isProcessRunning(exactName: String) -> Bool {
-        let (rc, _) = runCapture("/usr/bin/pgrep", ["-x", exactName], timeoutSec: 1.5)
+        let (rc, _) = runCapture("/usr/bin/pgrep", ["-a", "-x", exactName], timeoutSec: 1.5)
         return rc == 0
     }
 
     private static func isExecutableRunning(fullPath: String) -> Bool {
         let escaped = NSRegularExpression.escapedPattern(for: fullPath)
-        let (rc, _) = runCapture("/usr/bin/pgrep", ["-f", "^\(escaped)( |$)"], timeoutSec: 1.5)
+        let (rc, _) = runCapture("/usr/bin/pgrep", ["-a", "-f", "^\(escaped)( |$)"], timeoutSec: 1.5)
         return rc == 0
     }
 
@@ -65,15 +65,22 @@ enum ToolboxScanner {
         }()
         let tmpPath = tmpDir + "elden-probe-\(UUID().uuidString).json"
         defer { try? FileManager.default.removeItem(atPath: tmpPath) }
-        let (openRc, _) = runCapture(
+        // Note: fast-exiting probe helpers (~30 ms) often exit before `open -W` attaches kevent(),
+        // causing `open` to exit non-zero (ESRCH) even though the probe JSON file was written cleanly.
+        // Always read the output file regardless of `open`'s exit status, with a short flush poll.
+        _ = runCapture(
             "/usr/bin/open",
             ["-n", "-g", "-W", appBundlePath, "--args", "--probe-permissions-file", tmpPath],
             timeoutSec: 6.0
         )
-        if openRc == 0,
-           let text = try? String(contentsOfFile: tmpPath, encoding: .utf8),
-           let probe = PermissionEvaluator.parseProbeJSON(text) {
-            return probe
+        for attempt in 0..<20 {
+            if let text = try? String(contentsOfFile: tmpPath, encoding: .utf8),
+               let probe = PermissionEvaluator.parseProbeJSON(text) {
+                return probe
+            }
+            if attempt < 19 {
+                usleep(50_000)
+            }
         }
         return nil
     }
@@ -140,7 +147,7 @@ enum ToolboxScanner {
         ]
         for r in rights {
             let (rc, out) = runCapture("/usr/bin/security", ["authorizationdb", "read", r], timeoutSec: 1.5)
-            if rc == 0 && out.contains("org.elden.admin.") {
+            if rc == 0 && (out.contains("org.elden.admin.") || out.contains("org.elden.EldenUnlock.admin.")) {
                 return true
             }
         }
@@ -238,7 +245,7 @@ enum ToolboxScanner {
             fileExists("/System/Library/LaunchAgents/org.erhai.boot-healthy.plist")
 
         var stalledBtm: [String] = []
-        if statusInstalled && statusAgentOn && !statusRunning { stalledBtm.append("EldenStatus") }
+        if statusInstalled && statusAgentOn && !statusRunning { stalledBtm.append(centerInstalled ? "EldenCenter" : "EldenStatus") }
         if statusInstalled && refreshdDaemonOn && !refreshdRunning { stalledBtm.append("elden-refreshd") }
         if keyboardInstalled && keyboardAgentOn && !keyboardRunning { stalledBtm.append("EldenKeyboard") }
         if unlockPluginInstalled && unlockDaemonOn && !unlockdRunning { stalledBtm.append("elden-unlockd") }
