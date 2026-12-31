@@ -296,6 +296,8 @@ class UpdatePaths(unittest.TestCase):
         args = mock.Mock(skip_toolkit=False, toolkit_archive=None)
         with (mock.patch.object(su.releases, "run_cmd"), contextlib.redirect_stdout(io.StringIO()),
               mock.patch.object(su.tablet_downloads, "TabletDownloads") as transfers):
+            with self.assertRaisesRegex(RuntimeError, "检查后发生变化"):
+                su.releases.ensure_prebuilt_archives(state, local_dir=local, expected_sums_sha256="0" * 64)
             with self.assertRaisesRegex(ValueError, "版本不符"):
                 su.releases.ensure_prebuilt_archives(state, local_dir=local, tag=stable)
             self.assertEqual(state.prebuilt_tag, stable)
@@ -317,7 +319,7 @@ class UpdatePaths(unittest.TestCase):
         cache = self.work / "prebuilt/latest"
         cache.mkdir(parents=True)
         manifest = cache / "prebuilt-manifest.json"
-        manifest.write_text(json.dumps({"release_tag": stable}))
+        manifest.write_text(json.dumps({"release_tag": stable, "toolbox_components_sha256": "c" * 64}))
         boot = self.work / "assemble/release/BOOT.BIN"
         boot.parent.mkdir(parents=True)
         boot.write_bytes(b"boot-1.0.6")
@@ -335,6 +337,7 @@ class UpdatePaths(unittest.TestCase):
             self.assertEqual(su.main(args + ["--stage-only"]), 0)
             staged = json.loads((self.work / su.STAGED_APPLY_NAME).read_text())
             self.assertEqual(staged["release_tag"], stable)
+            self.assertEqual(staged["toolbox_components_sha256"], "c" * 64)
             self.assertEqual(staged["boot_sha256"], su.sha256_file(boot))
             manifest.write_text(json.dumps({"release_tag": preview}))
             (cache / "SHA256SUMS.txt").write_text("0" * 64 + f"  legion-y700-gen4-macos-toolkit-{preview}-macos-arm64.tar.gz\n")
@@ -352,6 +355,41 @@ class UpdatePaths(unittest.TestCase):
             transfers.assert_called_once_with(stable)
             transfers.return_value.download.assert_called_once()
             self.assertIn(f"/download/{stable}/SHA256SUMS.txt", transfers.return_value.download.call_args.args[0])
+
+    def test_renamed_toolkit_must_match_staged_catalog_before_installer_runs(self):
+        su = self.su
+        tag = "v1.0.6-elden"
+        package = self.root / "package"
+        (package / "tools").mkdir(parents=True)
+        (package / "tools/install_elden_toolkit.sh").touch()
+        archive = self.root / "offline.tar.gz"
+        state = su.WizardState(work_dir=str(self.work), mirror_mode="offline")
+        args = mock.Mock(skip_toolkit=False, toolkit_archive=archive)
+        def sync():
+            with tarfile.open(archive, "w:gz") as tar:
+                tar.add(package, arcname="renamed")
+            return su.sync_release_toolkit(state, args, prebuilt_dir=self.root, resolved_tag=tag,
+                                           expected_catalog_sha256=digest)
+
+        catalog = package / "tools/components.json"
+        good = json.dumps({"tag": tag}).encode()
+        digest = hashlib.sha256(good).hexdigest()
+        with (mock.patch.object(su.subprocess, "run", return_value=mock.Mock(returncode=0)) as installer,
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(ValueError, "缺少"):
+                sync()
+            catalog.write_bytes(good + b" ")
+            with self.assertRaisesRegex(ValueError, "摘要"):
+                sync()
+            catalog.write_bytes(json.dumps({"tag": "v1.1.0-elden"}).encode())
+            digest = su.sha256_file(catalog)
+            with self.assertRaisesRegex(ValueError, "版本不符"):
+                sync()
+            installer.assert_not_called()
+            catalog.write_bytes(good)
+            digest = su.sha256_file(catalog)
+            self.assertTrue(sync())
+            installer.assert_called_once()
 
     def test_official_mirror_rejects_invalid_assets(self):
         net = self.su.network

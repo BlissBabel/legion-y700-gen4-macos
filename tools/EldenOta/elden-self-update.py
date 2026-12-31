@@ -27,7 +27,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from typing import Any
+from typing import Any, NamedTuple
 import urllib.request
 
 # Auto-add built-in / Homebrew bin paths and transparently re-exec with built-in Python 3.14
@@ -555,9 +555,22 @@ def init_self_update_state(
     return state
 
 
+class VerifiedPrebuilt(NamedTuple):
+    directory: Path
+    tag: str | None
+    catalog_sha256: str | None
+
+    @classmethod
+    def from_manifest(cls, directory: Path, manifest: dict, requested: str | None = None) -> VerifiedPrebuilt:
+        digest = manifest.get("toolbox_components_sha256")
+        if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise ValueError("系统清单中的组件摘要格式异常。")
+        return cls(directory, releases.prebuilt_release_tag(manifest, requested), digest)
+
+
 def verified_prebuilt(
     state: WizardState, args: argparse.Namespace, live_disk: dict | None, *, writing: bool
-) -> tuple[Path, str | None]:
+) -> VerifiedPrebuilt:
     prebuilt_dir = releases.ensure_prebuilt_archives(
         state,
         tag=args.release_tag,
@@ -567,17 +580,17 @@ def verified_prebuilt(
         dry_run=args.dry_run,
     )
     if args.dry_run:
-        return prebuilt_dir, releases.prebuilt_release_tag({}, args.release_tag)
+        return VerifiedPrebuilt.from_manifest(prebuilt_dir, {}, args.release_tag)
     if args.expected_sums_sha256:
         if sha256_file(prebuilt_dir / "PREBUILT-SHA256SUMS") != args.expected_sums_sha256:
             raise RuntimeError("发布包在检查后发生变化，请重新检查系统更新。")
     manifest = json.loads((prebuilt_dir / "prebuilt-manifest.json").read_bytes())
-    resolved_tag = releases.prebuilt_release_tag(manifest, args.release_tag)
+    verified = VerifiedPrebuilt.from_manifest(prebuilt_dir, manifest, args.release_tag)
     if writing and (args.repair_menu or args.expected_sums_sha256 or not (args.prebuilt_dir or args.release_tag)):
         blocker = migration_blocker(manifest, live_disk)
         if blocker:
             raise RuntimeError(blocker)
-    return prebuilt_dir, resolved_tag
+    return verified
 
 
 STAGED_APPLY_NAME = "staged-apply.json"
@@ -644,8 +657,9 @@ def run_apply_staged(state: WizardState, args: argparse.Namespace) -> int:
 
     # Only the stage that generated this BOOT.BIN can identify its release.
     # The wizard state and prebuilt/latest may have changed since then.
-    resolved_tag = releases.prebuilt_release_tag(staged)
-    if args.release_tag not in (None, "latest", resolved_tag):
+    prebuilt_dir = Path(str(staged["prebuilt_dir"])) if staged.get("prebuilt_dir") else work_root / "prebuilt"
+    verified = VerifiedPrebuilt.from_manifest(prebuilt_dir, staged)
+    if args.release_tag not in (None, "latest", verified.tag):
         raise ValueError("暂存系统与指定版本不符，请重新准备更新。")
     boot_bin = Path(str(staged["boot_bin"]))
     expected_boot_sha = str(staged["boot_sha256"])
@@ -692,7 +706,6 @@ def run_apply_staged(state: WizardState, args: argparse.Namespace) -> int:
         apply_cmd.append("--force-battery")
     console.run_cmd(apply_cmd, dry_run=args.dry_run)
 
-    prebuilt_dir = Path(str(staged["prebuilt_dir"])) if staged.get("prebuilt_dir") else work_root / "prebuilt"
     if not skip_toolkit:
         emit_gui_event("step", step=5, total=5, stage="toolkit", title="同步配套软件", detail="正在检查并同步匹配版本的 EldenCenter 配套软件…", percent=95)
         try:
@@ -703,8 +716,9 @@ def run_apply_staged(state: WizardState, args: argparse.Namespace) -> int:
             sync_release_toolkit(
                 state,
                 sync_args,
-                prebuilt_dir=prebuilt_dir,
-                resolved_tag=resolved_tag,
+                prebuilt_dir=verified.directory,
+                resolved_tag=verified.tag,
+                expected_catalog_sha256=verified.catalog_sha256,
                 dry_run=args.dry_run,
             )
         except Exception as exc:
@@ -727,7 +741,7 @@ def run_apply_staged(state: WizardState, args: argparse.Namespace) -> int:
     emit_gui_event(
         "done",
         mode="system",
-        release_tag=resolved_tag or "",
+        release_tag=verified.tag or "",
         title="系统更新已写入",
         detail="已保留上一版 BOOT.PREV.BIN 自动回滚槽位，重启平板后生效。",
         percent=100,
@@ -741,7 +755,7 @@ def repair_menu(state: WizardState, args: argparse.Namespace, *, writing: bool) 
     from multiboot.boot_hook_elden import load_prebuilt_boot_archive
     from verify_release import check_unixnu_efi
 
-    dist, _ = verified_prebuilt(state, args, probe_live_tablet_root_disk(), writing=writing)
+    dist = verified_prebuilt(state, args, probe_live_tablet_root_disk(), writing=writing).directory
     if args.dry_run:
         print("预演：核对当前系统版本后，只修复启动菜单程序。")
         return 0
@@ -887,12 +901,27 @@ def build_toolkit_sync_command(
     return cmd
 
 
+def verify_toolkit_catalog(toolkit_root: Path, tag: str, expected_sha256: str | None) -> None:
+    """Verify the installer's own catalog, including renamed offline archives."""
+    catalog = toolkit_root / "tools/components.json"
+    if not catalog.is_file():
+        if expected_sha256:
+            raise ValueError("配套工具包缺少系统清单指定的组件清单。")
+        return  # Older releases predate component catalogs.
+    data = catalog.read_bytes()
+    if expected_sha256 and hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise ValueError("配套工具包的组件清单摘要与系统不符。")
+    if json.loads(data).get("tag") != tag:
+        raise ValueError("系统与配套工具版本不符。")
+
+
 def sync_release_toolkit(
     state: WizardState,
     args: argparse.Namespace,
     *,
     prebuilt_dir: Path,
     resolved_tag: str | None,
+    expected_catalog_sha256: str | None = None,
     dry_run: bool = False,
 ) -> bool:
     """Download, verify, and apply the matching Release EldenCenter companion toolkit (non-fatal on miss)."""
@@ -963,6 +992,7 @@ def sync_release_toolkit(
 
     with tempfile.TemporaryDirectory(prefix="elden-tk-sync-") as td:
         tk_root = safe_extract_tar_gz(archive_path, Path(td))
+        verify_toolkit_catalog(tk_root, resolved_tag, expected_catalog_sha256)
         cmd = build_toolkit_sync_command(tk_root, dry_run=False)
         proc = subprocess.run(cmd, check=False)
         if proc.returncode != 0:
@@ -1056,7 +1086,7 @@ def run_self_update(args: argparse.Namespace) -> int:
             timeout_s=5.0,
         )
     emit_gui_event("step", step=3, total=5, stage="download", title="下载系统预编译包", detail=f"正在通过 {tablet_downloads.mirror_label(state.mirror_mode)} 拉取内核、驱动与图形预编译包（支持自动轮转兜底）…", percent=22)
-    prebuilt_dir, resolved_tag = verified_prebuilt(state, args, live_disk, writing=writing)
+    verified = verified_prebuilt(state, args, live_disk, writing=writing)
     emit_gui_event("step", step=3, total=5, stage="download", title="准备驱动补丁集", detail="正在校验并准备上游驱动补丁…", percent=52)
     if args.upstream_dir:
         state.upstream_dir = str(args.upstream_dir.expanduser().resolve())
@@ -1081,7 +1111,7 @@ def run_self_update(args: argparse.Namespace) -> int:
         dc_arg = None
 
     asm_cmd = build_diskless_assemble_cmd(
-        prebuilt_dir=prebuilt_dir,
+        prebuilt_dir=verified.directory,
         upstream_dir=upstream_dir,
         fw_dir=fw_stage,
         work_dir=asm_work,
@@ -1123,14 +1153,15 @@ def run_self_update(args: argparse.Namespace) -> int:
                 "boot_sha256": boot_sha,
                 "unixnu_efi": str(unixnu_efi) if unixnu_efi.is_file() else "",
                 "touch_bin": str(touch_bin) if (touch_bin and touch_bin.is_file()) else "",
-                "prebuilt_dir": str(prebuilt_dir),
-                "release_tag": resolved_tag or "",
+                "prebuilt_dir": str(verified.directory),
+                "release_tag": verified.tag or "",
+                "toolbox_components_sha256": verified.catalog_sha256,
                 "update_uefi": bool(args.update_uefi),
                 "skip_toolkit": bool(args.skip_toolkit),
                 "force_battery": bool(args.force_battery),
                 "mirror_mode": state.mirror_mode,
                 "expected_sums_sha256": args.expected_sums_sha256 or "",
-                "toolkit_archive": str(args.toolkit_archive) if args.toolkit_archive else "",
+                "toolkit_archive": str(args.toolkit_archive.expanduser().resolve()) if args.toolkit_archive else "",
             },
         )
         print(console.c_green(f"PASS ✅ --stage-only 完成（未写入 ESP）：{boot_bin}"))
@@ -1139,7 +1170,7 @@ def run_self_update(args: argparse.Namespace) -> int:
             mode="system",
             boot_bin=str(boot_bin),
             boot_sha256=boot_sha,
-            release_tag=resolved_tag or "",
+            release_tag=verified.tag or "",
             percent=78,
             detail="系统组装与校验全部通过，等待管理员授权写入启动区…",
         )
@@ -1177,8 +1208,9 @@ def run_self_update(args: argparse.Namespace) -> int:
         sync_release_toolkit(
             state,
             args,
-            prebuilt_dir=prebuilt_dir,
-            resolved_tag=resolved_tag,
+            prebuilt_dir=verified.directory,
+            resolved_tag=verified.tag,
+            expected_catalog_sha256=verified.catalog_sha256,
             dry_run=args.dry_run,
         )
     except Exception as exc:
