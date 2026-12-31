@@ -74,6 +74,33 @@ class TestAppleMusicNoHls(unittest.TestCase):
         self.assertIn("overlay_elden_system_settings", pack)
         self.assertIn("rewrite_desktop_recipe_system_settings", pack)
 
+    def test_rewrite_recipe_adds_missing_settings_even_when_project_links_updated(self) -> None:
+        import tomllib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            recipe = root / "desktop.toml"
+            recipe.write_text(
+                'project_mounts = ["opt/erhai"]\n'
+                'custom_top = "keep-me"\n\n'
+                '[settings]\n'
+                'locale = "zh_CN"\n\n'
+                '[[file]]\n'
+                'source = "/old/project-links.sh"\n'
+                'path = "opt/erhai/libexec/erhai-project-links"\n'
+                'volume = "Project"\n'
+                'mode = 493\n',
+                encoding="utf-8",
+            )
+            ASM.rewrite_desktop_recipe_system_settings(
+                recipe, root / "new-settings", root / "new-links.sh"
+            )
+            parsed = tomllib.loads(recipe.read_text(encoding="utf-8"))
+            self.assertEqual(parsed.get("custom_top"), "keep-me")
+            by_path = {item["path"]: item for item in parsed["file"]}
+            self.assertEqual(by_path["opt/erhai/libexec/erhai-project-links"]["source"], str(root / "new-links.sh"))
+            self.assertEqual(by_path["opt/erhai/share/system-settings"]["source"], str(root / "new-settings"))
+
 
 if __name__ == "__main__":
     unittest.main()

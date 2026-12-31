@@ -72,7 +72,8 @@ case "$cmd" in
         if [ -n "${2:-}" ]; then
             echo "=== http://${2}:7000/info ==="
             /usr/bin/curl --noproxy '*' -sS -m 5 -H "User-Agent: AirPlay/980.77.5" "http://${2}:7000/info" |
-                /usr/bin/python3 -c "import sys,plistlib; b=sys.stdin.buffer.read(); d=plistlib.loads(b) if b else {}; print({k:d.get(k) for k in ('name','model','osBuildVersion','hasUDPMirroringSupport','receiverHDRCapability','features')})"
+                /usr/bin/plutil -p - 2>/dev/null |
+                /usr/bin/grep -E '"(name|model|osBuildVersion|hasUDPMirroringSupport|receiverHDRCapability|features)"' || true
         fi
         ;;
     uninstall)

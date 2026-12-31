@@ -57,6 +57,8 @@ class TestAirplayReceiver(unittest.TestCase):
         self.assertIn("AVConferenceBasedScreenMirroring -int 0", tool)
         self.assertIn("defaults delete \"$PLIST\" AVConfBasedMirroringReceiverAllowAllDevices", tool)
         self.assertNotIn("defaults write \"$PLIST\" AVConfBasedMirroringReceiverAllowAllDevices", tool)
+        self.assertNotIn("/usr/bin/python3", tool)
+        self.assertIn("/usr/bin/plutil", tool)
         docs = (REPO_ROOT / "docs/TROUBLESHOOTING.md").read_text(encoding="utf-8")
         self.assertIn("airplay-extend-display", docs)
         pack = (REPO_ROOT / "scripts/builder/elden-pack-boot.sh").read_text(encoding="utf-8")

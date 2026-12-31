@@ -1145,31 +1145,39 @@ def overlay_elden_project_links(upstream: Path, work: Path) -> Path:
 def rewrite_desktop_recipe_system_settings(recipe: Path, settings_src: Path, project_links_src: Path | None = None) -> None:
     """Point a desktop.py recipe at Elden-overlaid system-settings and project-links."""
     data = tomllib.loads(recipe.read_text(encoding="utf-8"))
-    changed = False
+    saw_settings = False
     for item in data.get("file", []):
         if item.get("path") == "opt/erhai/share/system-settings":
             item["source"] = str(settings_src)
-            changed = True
+            saw_settings = True
         elif project_links_src is not None and item.get("path") == "opt/erhai/libexec/erhai-project-links":
             item["source"] = str(project_links_src)
-            changed = True
-    if not changed:
+    if not saw_settings:
         data.setdefault("file", []).append(
             dict(source=str(settings_src), path="opt/erhai/share/system-settings", volume="Project", mode=0o644)
         )
-    lines = []
-    if "project_mounts" in data:
-        lines.append("project_mounts = " + json.dumps(data["project_mounts"]))
+    lines: list[str] = []
+    # Preserve any top-level scalars/arrays (including project_mounts) before tables
+    for key, value in data.items():
+        if key in ("settings", "file") or isinstance(value, dict):
+            continue
+        lines.append(f"{json.dumps(key)} = {json.dumps(value, ensure_ascii=False)}")
+    if lines:
         lines.append("")
-    if "settings" in data:
-        lines.append("[settings]")
-        for key, value in data["settings"].items():
-            lines.append(f"{json.dumps(key)} = {json.dumps(value, ensure_ascii=False)}")
+    # Emit [settings] and any additional top-level tables verbatim
+    for key, value in data.items():
+        if key == "file" or not isinstance(value, dict):
+            continue
+        lines.append(f"[{key}]")
+        for sub_k, sub_v in value.items():
+            lines.append(f"{json.dumps(sub_k)} = {json.dumps(sub_v, ensure_ascii=False)}")
+        lines.append("")
     for item in data.get("file", []):
-        lines.append("\n[[file]]")
+        lines.append("[[file]]")
         for key, value in item.items():
             lines.append(f"{json.dumps(key)} = {json.dumps(value, ensure_ascii=False)}")
-    recipe.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        lines.append("")
+    recipe.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
 
 
 def build_elden_recipe_files(
