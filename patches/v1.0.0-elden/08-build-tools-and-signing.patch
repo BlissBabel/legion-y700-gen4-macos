@@ -1,8 +1,88 @@
+diff --git a/firmware/boot-manager/BootHandoff.h b/firmware/boot-manager/BootHandoff.h
+index 438c4c26..0b4a50fc 100644
+--- a/firmware/boot-manager/BootHandoff.h
++++ b/firmware/boot-manager/BootHandoff.h
+@@ -567,6 +567,75 @@ static inline int boot_record_entry_failure(
+     return 0;
+ }
+ 
++/*
++ * Independent 4 KiB slot (slot 2, byte offset 8192) in macos_nvram for
++ * remembering the last started OS (STAGE0_ID_MACOS / ANDROID / LINUX).
++ * Lives outside the two Boot Guard slots (0..1) so boot_guard_clear() never
++ * erases the remembered OS, while an older reader of slots 0..1 ignores it.
++ *
++ * Record layout (20 bytes):
++ *   [0..3]   magic   = "ELSO" (0x4F534C45 LE)
++ *   [4..7]   version = 1
++ *   [8..11]  seq     (monotonic sequence counter, >= 1)
++ *   [12]     os_id   (STAGE0_ID_MACOS / STAGE0_ID_ANDROID / STAGE0_ID_LINUX)
++ *   [13..15] reserved (0)
++ *   [16..19] crc32   (boot_guard_crc32 over bytes 0..15)
++ */
++#define BOOT_LAST_OS_SLOT          2U
++#define BOOT_LAST_OS_MAGIC         0x4F534C45U /* "ELSO" */
++#define BOOT_LAST_OS_VERSION       1U
++#define BOOT_LAST_OS_RECORD_BYTES  20U
++
++static inline int boot_last_os_is_valid_id(boot_guard_u8 os_id)
++{
++    return (os_id == STAGE0_ID_MACOS || os_id == STAGE0_ID_ANDROID || os_id == STAGE0_ID_LINUX) ? 1 : 0;
++}
++
++static inline int boot_last_os_decode(
++    const boot_guard_u8 buf[BOOT_LAST_OS_RECORD_BYTES],
++    boot_guard_u8 *os_out,
++    boot_guard_u32 *seq_out)
++{
++    if (!buf) {
++        return 0;
++    }
++    if (boot_guard_get32(buf) != BOOT_LAST_OS_MAGIC ||
++        boot_guard_get32(buf + 4U) != BOOT_LAST_OS_VERSION ||
++        boot_guard_get32(buf + 16U) != boot_guard_crc32(buf, 16U)) {
++        return 0;
++    }
++    boot_guard_u8 os_id = buf[12U];
++    if (!boot_last_os_is_valid_id(os_id)) {
++        return 0;
++    }
++    if (os_out) {
++        *os_out = os_id;
++    }
++    if (seq_out) {
++        *seq_out = boot_guard_get32(buf + 8U);
++    }
++    return 1;
++}
++
++static inline int boot_last_os_encode(
++    boot_guard_u8 os_id,
++    boot_guard_u32 seq,
++    boot_guard_u8 out[BOOT_LAST_OS_RECORD_BYTES])
++{
++    if (!out || !boot_last_os_is_valid_id(os_id)) {
++        return 0;
++    }
++    boot_guard_put32(out, BOOT_LAST_OS_MAGIC);
++    boot_guard_put32(out + 4U, BOOT_LAST_OS_VERSION);
++    boot_guard_put32(out + 8U, seq);
++    out[12U] = os_id;
++    out[13U] = 0U;
++    out[14U] = 0U;
++    out[15U] = 0U;
++    boot_guard_put32(out + 16U, boot_guard_crc32(out, 16U));
++    return 1;
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
 diff --git a/firmware/boot-manager/ErhaiBootBridge.c b/firmware/boot-manager/ErhaiBootBridge.c
-index 7809bab..b010168 100644
+index 7809babd..9b0e5d25 100644
 --- a/firmware/boot-manager/ErhaiBootBridge.c
 +++ b/firmware/boot-manager/ErhaiBootBridge.c
-@@ -266,6 +266,22 @@ UINTN ErhaiGetResumeCountdownSec(CONST UNIXNU_CONFIG *Config)
+@@ -266,6 +266,60 @@ UINTN ErhaiGetResumeCountdownSec(CONST UNIXNU_CONFIG *Config)
      return (mConfiguredTimeout > 0) ? (UINTN)mConfiguredTimeout : 0;
  }
  
@@ -14,7 +94,7 @@ index 7809bab..b010168 100644
 +    if (Config != NULL && Config->Timeout > 0) {
 +        return Config->Timeout;
 +    }
-+    return 5;
++    return 10;
 +}
 +
 +VOID ErhaiUpdateConfiguredTimeout(INTN TimeoutSec)
@@ -22,10 +102,48 @@ index 7809bab..b010168 100644
 +    mConfiguredTimeout = TimeoutSec;
 +}
 +
++VOID ErhaiRememberLastOs(CONST UNIXNU_CONFIG *Config, UINTN Index)
++{
++    if (Config == NULL || Index >= Config->EntryCount) {
++        return;
++    }
++    CONST UNIXNU_ENTRY *Entry = &Config->Entries[Index];
++    if (Entry->Id == NULL) {
++        return;
++    }
++    if (Entry->Type == UniXNUEntryAction && Entry->Action != UniXNUActionAndroid) {
++        return;
++    }
++    boot_guard_u8 Os = (boot_guard_u8)boot_entry_os_id(Entry->Id);
++    if (Os != STAGE0_ID_NONE) {
++        EFI_STATUS Status = ErhaiLastOsWrite(Os);
++        if (EFI_ERROR(Status)) {
++            MenuCheckpoint("Menu last-os write failed\n");
++        }
++    }
++}
++
++VOID ErhaiApplyRememberedDefault(UNIXNU_CONFIG *Config)
++{
++    if (Config == NULL || !Config->RememberLast || Config->EntryCount == 0) {
++        return;
++    }
++    CONST CHAR8 *LastId = boot_target_id((stage0_u32)ErhaiLastOsRead());
++    if (LastId == NULL) {
++        return;
++    }
++    for (UINTN i = 0; i < Config->EntryCount; ++i) {
++        if (Config->Entries[i].Id != NULL && AsciiStrCmp(Config->Entries[i].Id, LastId) == 0) {
++            Config->DefaultIndex = i;
++            break;
++        }
++    }
++}
++
  VOID ErhaiEnterTerminal(VOID)
  {
      ErhaiEnterTerminalState(GetEntryMailbox(), "Menu");
-@@ -303,6 +319,96 @@ EFI_STATUS ErhaiBootActionFastboot(VOID)
+@@ -303,6 +357,96 @@ EFI_STATUS ErhaiBootActionFastboot(VOID)
      return ErhaiEnterFastboot(GetEntryMailbox(), "Menu");
  }
  
@@ -122,6 +240,97 @@ index 7809bab..b010168 100644
  STATIC stage0_u32 ProbeInstalledOs(
      CONST UNIXNU_CONFIG *Config,
      BOOLEAN HaveAndroid,
+@@ -438,6 +582,7 @@ VOID ErhaiApplyStage0Handoff(UNIXNU_CONFIG *Config)
+     }
+ 
+     FilterUninstalledEntries(Config, mInstalledOs);
++    ErhaiApplyRememberedDefault(Config);
+ 
+     CONST CHAR8 **Ids = AllocateZeroPool(Config->EntryCount * sizeof(CHAR8 *));
+     if (Ids == NULL) {
+diff --git a/firmware/boot-manager/ErhaiGuardStore.h b/firmware/boot-manager/ErhaiGuardStore.h
+index 49a0941b..1e909b38 100644
+--- a/firmware/boot-manager/ErhaiGuardStore.h
++++ b/firmware/boot-manager/ErhaiGuardStore.h
+@@ -12,6 +12,7 @@
+ #define ERHAI_GUARD_STORE_H
+ 
+ STATIC UINT8 mErhaiGuardSlot[BOOT_GUARD_SLOT_BYTES];
++STATIC UINT8 mErhaiLastOsSlot[BOOT_GUARD_SLOT_BYTES];
+ 
+ STATIC BOOLEAN
+ ErhaiGuardIsPartition(CONST EFI_PARTITION_INFO_PROTOCOL *Info)
+@@ -92,4 +93,70 @@ ErhaiGuardInit(struct boot_guard_io *Io)
+     return EFI_SUCCESS;
+ }
+ 
++#ifdef BOOT_LAST_OS_SLOT
++/* Whether the macos_nvram block device covers slot 2 (last-OS record) in addition to the two guard slots. */
++STATIC BOOLEAN
++ErhaiGuardHasLastOsSlot(EFI_BLOCK_IO_PROTOCOL *Block)
++{
++    if (Block == NULL || Block->Media == NULL || Block->Media->BlockSize == 0 ||
++        BOOT_GUARD_SLOT_BYTES % Block->Media->BlockSize != 0) {
++        return FALSE;
++    }
++    return Block->Media->LastBlock >=
++           ((EFI_LBA)(BOOT_LAST_OS_SLOT + 1U) * BOOT_GUARD_SLOT_BYTES) / Block->Media->BlockSize - 1;
++}
++
++/* Read the remembered last-started OS from macos_nvram slot 2 (0 when absent/uninitialized/corrupt). */
++STATIC boot_guard_u8
++ErhaiLastOsRead(VOID)
++{
++    struct boot_guard_io Io;
++    if (EFI_ERROR(ErhaiGuardInit(&Io))) {
++        return 0U;
++    }
++    EFI_BLOCK_IO_PROTOCOL *Block = (EFI_BLOCK_IO_PROTOCOL *)Io.ctx;
++    if (!ErhaiGuardHasLastOsSlot(Block)) {
++        return 0U;
++    }
++    EFI_LBA Lba = ((EFI_LBA)BOOT_LAST_OS_SLOT * BOOT_GUARD_SLOT_BYTES) / Block->Media->BlockSize;
++    if (EFI_ERROR(Block->ReadBlocks(Block, Block->Media->MediaId, Lba, sizeof(mErhaiLastOsSlot), mErhaiLastOsSlot))) {
++        return 0U;
++    }
++    boot_guard_u8 Os = 0U;
++    return boot_last_os_decode(mErhaiLastOsSlot, &Os, NULL) ? Os : 0U;
++}
++
++/* Persist the started OS to macos_nvram slot 2; skips redundant writes when unchanged. */
++STATIC EFI_STATUS
++ErhaiLastOsWrite(boot_guard_u8 Os)
++{
++    if (!boot_last_os_is_valid_id(Os)) {
++        return EFI_INVALID_PARAMETER;
++    }
++    struct boot_guard_io Io;
++    EFI_STATUS           Status = ErhaiGuardInit(&Io);
++    if (EFI_ERROR(Status)) {
++        return Status;
++    }
++    EFI_BLOCK_IO_PROTOCOL *Block = (EFI_BLOCK_IO_PROTOCOL *)Io.ctx;
++    if (!ErhaiGuardHasLastOsSlot(Block)) {
++        return EFI_UNSUPPORTED;
++    }
++    EFI_LBA        Lba     = ((EFI_LBA)BOOT_LAST_OS_SLOT * BOOT_GUARD_SLOT_BYTES) / Block->Media->BlockSize;
++    boot_guard_u8  CurOs   = 0U;
++    boot_guard_u32 CurSeq  = 0U;
++    if (!EFI_ERROR(Block->ReadBlocks(Block, Block->Media->MediaId, Lba, sizeof(mErhaiLastOsSlot), mErhaiLastOsSlot)) &&
++        boot_last_os_decode(mErhaiLastOsSlot, &CurOs, &CurSeq)) {
++        if (CurOs == Os) {
++            return EFI_SUCCESS;
++        }
++    }
++    ZeroMem(mErhaiLastOsSlot, sizeof(mErhaiLastOsSlot));
++    if (!boot_last_os_encode(Os, CurSeq + 1U, mErhaiLastOsSlot)) {
++        return EFI_INVALID_PARAMETER;
++    }
++    return Block->WriteBlocks(Block, Block->Media->MediaId, Lba, sizeof(mErhaiLastOsSlot), mErhaiLastOsSlot);
++}
++#endif /* BOOT_LAST_OS_SLOT */
++
+ #endif /* ERHAI_GUARD_STORE_H */
 diff --git a/firmware/boot-manager/ErhaiTouch.c b/firmware/boot-manager/ErhaiTouch.c
 index 3181b2b..f59bf71 100644
 --- a/firmware/boot-manager/ErhaiTouch.c
@@ -222,10 +431,10 @@ index 3181b2b..f59bf71 100644
      }
 diff --git a/firmware/boot-manager/MinimalLogic.h b/firmware/boot-manager/MinimalLogic.h
 new file mode 100644
-index 0000000..80dafc6
+index 00000000..56d1d60d
 --- /dev/null
 +++ b/firmware/boot-manager/MinimalLogic.h
-@@ -0,0 +1,853 @@
+@@ -0,0 +1,863 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Pure layout, hit-test, and settings geometry for UniXNU [ui] theme = "minimal". */
 +#ifndef MINIMAL_LOGIC_H
@@ -237,7 +446,14 @@ index 0000000..80dafc6
 +#define MINIMAL_MAX_OS        PICKER_MAX_OS
 +#define MINIMAL_BAND_H        64U
 +#define MINIMAL_TIMEOUT_COUNT 5U
-+#define MINIMAL_SET_MAX_ITEMS 16U
++#define MINIMAL_THEME_COUNT   3U
++#define MINIMAL_SET_MAX_ITEMS 20U
++
++enum minimal_ui_style {
++    MINIMAL_UI_PICKER = 0,
++    MINIMAL_UI_LIGHT  = 1,
++    MINIMAL_UI_DARK   = 2
++};
 +
 +/* Selectable boot countdown presets (seconds), bounded safely below the 30 s Gunyah WDT bark. */
 +static const pkr_u32 gMinimalTimeoutChoices[MINIMAL_TIMEOUT_COUNT] = { 3U, 5U, 8U, 10U, 15U };
@@ -272,7 +488,7 @@ index 0000000..80dafc6
 +    pkr_u32 util_mask, struct minimal_layout *out)
 +{
 +    if (!out || w < PICKER_MIN_W || h < PICKER_MIN_H || w < h ||
-+        entry_count == 0U || entry_count + 2U > MINIMAL_MAX_SLOTS)
++        entry_count == 0U || entry_count > MINIMAL_MAX_SLOTS - 2U)
 +        return 0;
 +
 +    pkr_u32 os_n = 0U, ut_n = 0U;
@@ -444,11 +660,13 @@ index 0000000..80dafc6
 +        out->div_y[r] = out->row_y[r] + row_h + (row_step - row_h) / 2U;
 +    }
 +
-+    pkr_u32 os_pw = hi_w ? 400U : 230U;
-+    pkr_u32 os_max = (ctrl_w - (os_count - 1U) * pill_gap) / os_count;
++    /* Row 0: value 0 = Last OS (remember_last=true), 1..os_count = fixed OS entry. */
++    pkr_u32 def_n  = os_count + 1U;
++    pkr_u32 os_pw  = hi_w ? 400U : 230U;
++    pkr_u32 os_max = (ctrl_w - (def_n - 1U) * pill_gap) / def_n;
 +    if (os_pw > os_max)
 +        os_pw = os_max;
-+    for (pkr_u32 i = 0U; i < os_count; ++i) {
++    for (pkr_u32 i = 0U; i < def_n; ++i) {
 +        out->items[n++] = (struct minimal_set_item){
 +            ctrl_x + i * (os_pw + pill_gap), out->row_y[0], os_pw, row_h, MINIMAL_SET_OS, (pkr_u8)i
 +        };
@@ -464,11 +682,12 @@ index 0000000..80dafc6
 +        };
 +    }
 +
-+    pkr_u32 th_pw = hi_w ? 400U : 240U;
-+    pkr_u32 th_max = (ctrl_w - pill_gap) / 2U;
++    /* Row 2: 0 = Picker, 1 = Minimal Light, 2 = Minimal Dark. */
++    pkr_u32 th_pw = hi_w ? 420U : 260U;
++    pkr_u32 th_max = (ctrl_w - (MINIMAL_THEME_COUNT - 1U) * pill_gap) / MINIMAL_THEME_COUNT;
 +    if (th_pw > th_max)
 +        th_pw = th_max;
-+    for (pkr_u32 i = 0U; i < 2U; ++i) {
++    for (pkr_u32 i = 0U; i < MINIMAL_THEME_COUNT; ++i) {
 +        out->items[n++] = (struct minimal_set_item){
 +            ctrl_x + i * (th_pw + pill_gap), out->row_y[2], th_pw, row_h, MINIMAL_SET_THEME, (pkr_u8)i
 +        };
@@ -1080,19 +1299,23 @@ index 0000000..80dafc6
 +
 +#endif /* MINIMAL_LOGIC_H */
 diff --git a/firmware/boot-manager/PickerLogic.h b/firmware/boot-manager/PickerLogic.h
-index a4dfefa..26b95d6 100644
+index a4dfefa4..65a75d7f 100644
 --- a/firmware/boot-manager/PickerLogic.h
 +++ b/firmware/boot-manager/PickerLogic.h
-@@ -12,11 +12,90 @@ typedef unsigned int     pkr_u32;
+@@ -11,14 +11,93 @@ typedef unsigned char    pkr_u8;
+ typedef unsigned int     pkr_u32;
  #endif
  
- #define PICKER_MAX_SLOTS  12U
+-#define PICKER_MAX_SLOTS  12U
 -#define PICKER_MAX_OS     4U
++#define PICKER_MAX_SLOTS  16U
 +#define PICKER_MAX_OS     6U
  #define PICKER_MIN_W      1600U
  #define PICKER_MIN_H      900U
  #define PICKER_BAND_H     76U /* >= PICKER_FONT_HEIGHT (65) + 8 px vertical padding */
  
+-enum picker_slot_kind { PICKER_SLOT_OS = 0, PICKER_SLOT_UTIL = 1, PICKER_SLOT_LANG = 2 };
+-enum picker_tap_act   { PICKER_TAP_NONE = 0, PICKER_TAP_SELECT = 1, PICKER_TAP_ACTIVATE = 2, PICKER_TAP_LANG = 3 };
 +/* Portrait GOP (phys_w < phys_h, e.g. TB322FC 1904x3040) rotated 90 deg CW to landscape (3040x1904).
 + * Matches NativeGopDisplay native-gop-display-rotate=90 & ErhaiTouch erhai-touch-fixed-rotate=90:
 + *   Forward (logical -> physical): px = ly, py = phys_h - 1 - lx
@@ -1172,9 +1395,29 @@ index a4dfefa..26b95d6 100644
 +    *oy_out = (h > 0U) ? ((h - 1U) - cy) : 0U;
 +}
 +
- enum picker_slot_kind { PICKER_SLOT_OS = 0, PICKER_SLOT_UTIL = 1, PICKER_SLOT_LANG = 2 };
- enum picker_tap_act   { PICKER_TAP_NONE = 0, PICKER_TAP_SELECT = 1, PICKER_TAP_ACTIVATE = 2, PICKER_TAP_LANG = 3 };
++enum picker_slot_kind { PICKER_SLOT_OS = 0, PICKER_SLOT_UTIL = 1, PICKER_SLOT_LANG = 2, PICKER_SLOT_SETTINGS = 3 };
++enum picker_tap_act   { PICKER_TAP_NONE = 0, PICKER_TAP_SELECT = 1, PICKER_TAP_ACTIVATE = 2, PICKER_TAP_LANG = 3, PICKER_TAP_SETTINGS = 4 };
  enum picker_cfm_act   { PICKER_CFM_CANCEL = 0, PICKER_CFM_PREV = 1, PICKER_CFM_NEXT = 2, PICKER_CFM_OK = 3 };
+ 
+ struct picker_slot {
+@@ -28,7 +107,7 @@ struct picker_slot {
+ 
+ struct picker_layout {
+     pkr_u32            w, h, top_h, notice_y, status_y, hint_y;
+-    pkr_u32            count, os_count, lang_slot;
++    pkr_u32            count, os_count, lang_slot, settings_slot;
+     struct picker_slot slots[PICKER_MAX_SLOTS];
+ };
+ 
+@@ -36,7 +115,7 @@ static inline int picker_compute_layout(pkr_u32 w, pkr_u32 h, pkr_u32 entry_coun
+     pkr_u32 util_mask, struct picker_layout *out)
+ {
+     if (!out || w < PICKER_MIN_W || h < PICKER_MIN_H || w < h ||
+-        entry_count == 0U || entry_count >= PICKER_MAX_SLOTS)
++        entry_count == 0U || entry_count > PICKER_MAX_SLOTS - 2U)
+         return 0;
+ 
+     pkr_u32 os_n = 0U, ut_n = 0U;
 @@ -52,9 +131,10 @@ static inline int picker_compute_layout(pkr_u32 w, pkr_u32 h, pkr_u32 entry_coun
      pkr_u32 hi_w     = (w >= 2400U);
      pkr_u32 top_h    = hi_h ? 104U : 84U;
@@ -1188,12 +1431,55 @@ index a4dfefa..26b95d6 100644
      if (card_w > max_cw)
          card_w = max_cw;
  
+@@ -77,9 +157,14 @@ static inline int picker_compute_layout(pkr_u32 w, pkr_u32 h, pkr_u32 entry_coun
+         pill_y + pill_h + 20U > hint_y || hint_y + PICKER_BAND_H > h)
+         return 0;
+ 
++    pkr_u32 set_sz = 80U;
++    pkr_u32 set_x  = w - 72U - set_sz;
++    pkr_u32 set_y  = (top_h - set_sz) / 2U;
++
+     *out = (struct picker_layout){
+         .w = w, .h = h, .top_h = top_h, .notice_y = notice_y, .status_y = status_y,
+-        .hint_y = hint_y, .count = entry_count + 1U, .os_count = os_n, .lang_slot = entry_count
++        .hint_y = hint_y, .count = entry_count + 2U, .os_count = os_n,
++        .lang_slot = entry_count, .settings_slot = entry_count + 1U
+     };
+     pkr_u32 os_x = (w - (os_n * card_w + (os_n - 1U) * card_gap)) / 2U;
+     pkr_u32 ut_x = (w - (pills_n * pill_w + (pills_n - 1U) * pill_gap)) / 2U;
+@@ -97,6 +182,9 @@ static inline int picker_compute_layout(pkr_u32 w, pkr_u32 h, pkr_u32 entry_coun
+     out->slots[entry_count] = (struct picker_slot){
+         ut_x + ui * (pill_w + pill_gap), pill_y, pill_w, pill_h, PICKER_SLOT_LANG, (pkr_u8)entry_count
+     };
++    out->slots[entry_count + 1U] = (struct picker_slot){
++        set_x, set_y, set_sz, set_sz, PICKER_SLOT_SETTINGS, (pkr_u8)(entry_count + 1U)
++    };
+     return 1;
+ }
+ 
+@@ -112,12 +200,15 @@ static inline int picker_hit_test(const struct picker_layout *l, pkr_u32 x, pkr_
+     return -1;
+ }
+ 
+-static inline enum picker_tap_act picker_resolve_tap(pkr_u32 cur_slot, int hit_slot, pkr_u32 lang_slot)
++static inline enum picker_tap_act picker_resolve_tap(
++    pkr_u32 cur_slot, int hit_slot, pkr_u32 lang_slot, pkr_u32 settings_slot)
+ {
+     if (hit_slot < 0)
+         return PICKER_TAP_NONE;
+     if ((pkr_u32)hit_slot == lang_slot)
+         return PICKER_TAP_LANG;
++    if ((pkr_u32)hit_slot == settings_slot)
++        return PICKER_TAP_SETTINGS;
+     return ((pkr_u32)hit_slot == cur_slot) ? PICKER_TAP_ACTIVATE : PICKER_TAP_SELECT;
+ }
+ 
 diff --git a/firmware/boot-manager/UiMinimal.c b/firmware/boot-manager/UiMinimal.c
 new file mode 100644
-index 0000000..7dd72f6
+index 00000000..4dcb233d
 --- /dev/null
 +++ b/firmware/boot-manager/UiMinimal.c
-@@ -0,0 +1,643 @@
+@@ -0,0 +1,688 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/* Minimalist monochrome EN/ZH graphical boot picker & settings renderer for UniXNU (`theme = "minimal"`). */
 +#include "Internal.h"
@@ -1675,12 +1961,32 @@ index 0000000..7dd72f6
 +}
 +
 +BOOLEAN
-+UniXNUUiMinimalSettingsInit (IN CONST UNIXNU_UI *Ui, IN UINTN OsCount)
++UniXNUUiMinimalSettingsInit (IN CONST UNIXNU_CONFIG *Config, IN CONST UNIXNU_UI *Ui, IN UINTN OsCount)
 +{
 +  mMinSetActive = FALSE;
-+  if (!UniXNUUiMinimalIsActive (Ui))
++  if (Config == NULL || Ui == NULL || Ui->Mode != UniXNUUiGraphics || Ui->Gop == NULL)
 +    return FALSE;
-+  if (minimal_settings_compute_layout (mMinLay.w, mMinLay.h, (pkr_u32)OsCount, &mMinSetLay) != 0) {
++  pkr_u32  LogW = (pkr_u32)Ui->Width;
++  pkr_u32  LogH = (pkr_u32)Ui->Height;
++  mMinRotated   = FALSE;
++  mMinRotDeg    = (Config->Rotation == 270U) ? 270U : 90U;
++  mMinPhysW     = 0;
++  mMinPhysH     = 0;
++  mMinLang      = (Config->Lang != 0) ? 1 : 0;
++  if (Ui->Portrait) {
++    if (!picker_is_portrait_rotatable (LogW, LogH))
++      return FALSE;
++    mMinRotated = TRUE;
++    mMinPhysW   = LogW;
++    mMinPhysH   = LogH;
++    LogW        = mMinPhysH;
++    LogH        = mMinPhysW;
++  }
++  if (!mMinActive) {
++    mMinLay.w = LogW;
++    mMinLay.h = LogH;
++  }
++  if (minimal_settings_compute_layout (LogW, LogH, (pkr_u32)OsCount, &mMinSetLay) != 0) {
 +    mMinSetActive = TRUE;
 +    return TRUE;
 +  }
@@ -1688,16 +1994,23 @@ index 0000000..7dd72f6
 +}
 +
 +VOID
++UniXNUUiMinimalSettingsEnd (VOID)
++{
++  mMinSetActive = FALSE;
++}
++
++VOID
 +UniXNUUiMinimalSettingsDraw (IN UNIXNU_UI *Ui, IN CONST UNIXNU_CONFIG *Config,
 +                             IN CONST UINTN *OsEntryIdx, IN UINTN OsCount,
 +                             IN UINTN SelOsPos, IN UINTN SelTimeoutIdx,
-+                             IN BOOLEAN SelInvert, IN INTN FocusIdx,
++                             IN UINT8 SelUiStyle, IN INTN FocusIdx,
 +                             IN CONST CHAR16 *StatusText OPTIONAL)
 +{
-+  if (!mMinSetActive || !UniXNUUiMinimalIsActive (Ui))
++  if (!mMinSetActive || Ui == NULL || Ui->Mode != UniXNUUiGraphics || Ui->Gop == NULL)
 +    return;
 +
-+  mMinInvert = SelInvert ? 1 : 0;
++  /* Live-preview Light palette when Minimal Light is selected; Dark palette for Picker or Minimal Dark. */
++  mMinInvert = (SelUiStyle == MINIMAL_UI_LIGHT) ? 0 : 1;
 +  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Bg = MinPal (MC_BG);
 +  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Fg = MinPal (MC_FG);
 +
@@ -1723,8 +2036,10 @@ index 0000000..7dd72f6
 +
 +    if (It->kind == MINIMAL_SET_OS) {
 +      CONST CHAR16  *Lbl = L"OS";
-+      if (It->value < OsCount) {
-+        UINTN  Eidx = OsEntryIdx[It->value];
++      if (It->value == 0) {
++        Lbl = gMinimalStr[mMinLang][MINIMAL_STR_SET_LAST_OS];
++      } else if ((UINTN)(It->value - 1U) < OsCount) {
++        UINTN  Eidx = OsEntryIdx[It->value - 1U];
 +        if (Eidx < Config->EntryCount && Config->Entries[Eidx].Title != NULL)
 +          Lbl = Config->Entries[Eidx].Title;
 +      }
@@ -1734,8 +2049,10 @@ index 0000000..7dd72f6
 +                     gMinimalStr[mMinLang][MINIMAL_STR_SET_SEC_SUF]);
 +      MinDrawSettingsPill (Ui->Gop, It, Buf, It->value == SelTimeoutIdx, Foc);
 +    } else if (It->kind == MINIMAL_SET_THEME) {
-+      CONST CHAR16  *Lbl = gMinimalStr[mMinLang][It->value == 0 ? MINIMAL_STR_SET_LIGHT : MINIMAL_STR_SET_DARK];
-+      MinDrawSettingsPill (Ui->Gop, It, Lbl, (It->value != 0) == SelInvert, Foc);
++      CONST MINIMAL_STR_ID  Sid = (It->value == MINIMAL_UI_PICKER)
++                                    ? MINIMAL_STR_SET_PICKER
++                                    : ((It->value == MINIMAL_UI_LIGHT) ? MINIMAL_STR_SET_LIGHT : MINIMAL_STR_SET_DARK);
++      MinDrawSettingsPill (Ui->Gop, It, gMinimalStr[mMinLang][Sid], It->value == SelUiStyle, Foc);
 +    } else if (It->kind == MINIMAL_SET_SAVE) {
 +      MinDrawSettingsPill (Ui->Gop, It, gMinimalStr[mMinLang][MINIMAL_STR_SET_SAVE], TRUE, Foc);
 +    } else if (It->kind == MINIMAL_SET_BACK) {
@@ -1791,9 +2108,11 @@ index 0000000..7dd72f6
 +{
 +  if (Lx == NULL || Ly == NULL)
 +    return;
-+  if (mMinActive && mMinRotated && mMinRotDeg == 270U) {
++  if ((mMinActive || mMinSetActive) && mMinRotated && mMinRotDeg == 270U) {
 +    pkr_u32  Ox, Oy;
-+    picker_flip180_point ((pkr_u32)Sx, (pkr_u32)Sy, mMinLay.w, mMinLay.h, &Ox, &Oy);
++    pkr_u32  Lw = mMinSetActive ? mMinSetLay.w : mMinLay.w;
++    pkr_u32  Lh = mMinSetActive ? mMinSetLay.h : mMinLay.h;
++    picker_flip180_point ((pkr_u32)Sx, (pkr_u32)Sy, Lw, Lh, &Ox, &Oy);
 +    *Lx = (UINT32)Ox;
 +    *Ly = (UINT32)Oy;
 +    return;
@@ -1811,13 +2130,25 @@ index 0000000..7dd72f6
 +UINT32
 +UniXNUUiMinimalWidth (VOID)
 +{
++  if (mMinSetActive)
++    return mMinSetLay.w;
 +  return mMinActive ? mMinLay.w : 0;
 +}
 +
 +UINT32
 +UniXNUUiMinimalHeight (VOID)
 +{
++  if (mMinSetActive)
++    return mMinSetLay.h;
 +  return mMinActive ? mMinLay.h : 0;
++}
++
++CONST UINT8 *
++UniXNUUiMinimalGearRle (OUT UINTN *PxOut)
++{
++  if (PxOut != NULL)
++    *PxOut = MINIMAL_GEAR_ICON_PX;
++  return gMinimalGearRle;
 +}
 +
 +CONST CHAR16 *
@@ -1838,7 +2169,7 @@ index 0000000..7dd72f6
 +  return gMinimalStr[mMinLang][MINIMAL_STR_SET_SAVE_ERR];
 +}
 diff --git a/firmware/boot-manager/UiPicker.c b/firmware/boot-manager/UiPicker.c
-index 996c932..0335bc8 100644
+index 996c9328..b89185ec 100644
 --- a/firmware/boot-manager/UiPicker.c
 +++ b/firmware/boot-manager/UiPicker.c
 @@ -16,8 +16,13 @@ STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mPal[] = {
@@ -1916,7 +2247,38 @@ index 996c932..0335bc8 100644
    }
  }
  
-@@ -179,10 +217,25 @@ STATIC CONST CHAR16 *SlotLabel (CONST UNIXNU_CONFIG *Cfg, UINTN Idx, UINTN *Icon
+@@ -151,7 +189,8 @@ STATIC VOID DrawBanner (IN UNIXNU_UI *Ui, IN CONST UNIXNU_CONFIG *Config)
+ STATIC BOOLEAN IsUtil (CONST UNIXNU_ENTRY *E)
+ {
+   return E->Type == UniXNUEntryAction && (E->Action == UniXNUActionReset ||
+-         E->Action == UniXNUActionShutdown || E->Action == UniXNUActionFastboot);
++         E->Action == UniXNUActionShutdown || E->Action == UniXNUActionFastboot ||
++         E->Action == UniXNUActionEdl);
+ }
+ 
+ STATIC CONST CHAR16 *SlotLabel (CONST UNIXNU_CONFIG *Cfg, UINTN Idx, UINTN *IconOut)
+@@ -160,12 +199,20 @@ STATIC CONST CHAR16 *SlotLabel (CONST UNIXNU_CONFIG *Cfg, UINTN Idx, UINTN *Icon
+     *IconOut = PickerUIconLang;
+     return gPickerStr[mLang][PICKER_STR_LANG_LABEL];
+   }
++  if (Idx >= Cfg->EntryCount) {
++    *IconOut = 0;
++    return L"";
++  }
+   CONST UNIXNU_ENTRY  *E = &Cfg->Entries[Idx];
+   if (E->Id != NULL && AsciiStriCmp (E->Id, BOOT_INSTALLER_ENTRY) == 0) {
+     *IconOut = PickerIconGeneric;
+     return gPickerStr[mLang][PICKER_STR_ENTRY_INSTALLER];
+   }
+   if (IsUtil (E)) {
++    if (E->Action == UniXNUActionEdl) {
++      *IconOut = PickerUIconFastboot;
++      return (mLang != 0) ? L"9008" : L"EDL";
++    }
+     *IconOut = (E->Action == UniXNUActionReset) ? PickerUIconReset :
+                (E->Action == UniXNUActionShutdown) ? PickerUIconShutdown : PickerUIconFastboot;
+     return gPickerStr[mLang][PICKER_STR_ACT_RESET + *IconOut];
+@@ -179,10 +226,25 @@ STATIC CONST CHAR16 *SlotLabel (CONST UNIXNU_CONFIG *Cfg, UINTN Idx, UINTN *Icon
  
  VOID UniXNUUiPickerInit (IN UNIXNU_CONFIG *Config, OUT UNIXNU_UI *Ui)
  {
@@ -1945,7 +2307,7 @@ index 996c932..0335bc8 100644
    pkr_u32  Mask = 0U;
    for (UINTN i = 0; i < Config->EntryCount && i < PICKER_MAX_SLOTS; ++i) {
      if (Config->Entries[i].Type == UniXNUEntryAction &&
-@@ -191,7 +244,7 @@ VOID UniXNUUiPickerInit (IN UNIXNU_CONFIG *Config, OUT UNIXNU_UI *Ui)
+@@ -191,7 +253,7 @@ VOID UniXNUUiPickerInit (IN UNIXNU_CONFIG *Config, OUT UNIXNU_UI *Ui)
      if (IsUtil (&Config->Entries[i]))
        Mask |= (1U << i);
    }
@@ -1954,7 +2316,62 @@ index 996c932..0335bc8 100644
      mActive         = TRUE;
      Ui->VisibleRows = mLay.count;
    }
-@@ -300,8 +353,29 @@ VOID UniXNUUiPickerDrawCountdown (IN UNIXNU_UI *Ui, IN CONST UNIXNU_CONFIG *Conf
+@@ -207,16 +269,27 @@ VOID UniXNUUiPickerDrawEntry (IN UNIXNU_UI *Ui, IN UNIXNU_CONFIG *Config, IN UIN
+   if (!UniXNUUiPickerIsActive (Ui) || Index >= mLay.count)
+     return;
+   CONST struct picker_slot       *S   = &mLay.slots[Index];
+-  UINTN                          Icon = 0;
+-  CONST CHAR16                   *Lbl = SlotLabel (Config, Index, &Icon);
+   EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Fill = mPal[Selected ? C_SEL : C_IDLE];
+   EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Bdr  = mPal[Selected ? C_BDR_SEL : C_BDR];
+   EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Fg   = mPal[Selected ? C_FG : C_MUTED];
++
++  DrawRoundBox (Ui->Gop, S->x, S->y, S->w, S->h, Fill, Bdr, mPal[C_BG], TRUE);
++  if (S->kind == PICKER_SLOT_SETTINGS) {
++    UINTN        GearPx  = 0;
++    CONST UINT8  *GearRle = UniXNUUiMinimalGearRle (&GearPx);
++    if (GearRle != NULL && GearPx > 0 && S->w >= GearPx && S->h >= GearPx) {
++      BlitRle (Ui->Gop, S->x + (S->w - GearPx) / 2, S->y + (S->h - GearPx) / 2,
++               GearPx, GearPx, GearRle, Fg, Fill);
++    }
++    return;
++  }
++
++  UINTN                          Icon = 0;
++  CONST CHAR16                   *Lbl = SlotLabel (Config, Index, &Icon);
+   UINTN                          Tw   = 0;
+   for (CONST CHAR16 *p = Lbl; p != NULL && *p != 0; ++p)
+     Tw += FindGlyph (*p)->Adv;
+ 
+-  DrawRoundBox (Ui->Gop, S->x, S->y, S->w, S->h, Fill, Bdr, mPal[C_BG], TRUE);
+   if (S->kind == PICKER_SLOT_OS) {
+     UINTN  Wsz = (S->h >= 400U) ? 220U : 176U;
+     UINTN  Wx = S->x + (S->w - Wsz) / 2, Wy = S->y + (S->h - Wsz) / 4;
+@@ -243,8 +316,13 @@ VOID UniXNUUiPickerDrawFrame (IN UNIXNU_UI *Ui, IN UNIXNU_CONFIG *Config)
+   UINTN         Aw      = 0;
+   for (CONST CHAR16 *p = Author; *p != 0; ++p)
+     Aw += FindGlyph (*p)->Adv;
+-  DrawText (Ui->Gop, 72, (mLay.top_h - PICKER_FONT_HEIGHT) / 2, mLay.w - 72 - Aw - 48, Config->Title, mPal[C_FG], mPal[C_BG]);
+-  DrawText (Ui->Gop, mLay.w - 72 - Aw, (mLay.top_h - PICKER_FONT_HEIGHT) / 2, mLay.w - 72, Author, mPal[C_MUTED], mPal[C_BG]);
++  UINTN         AuthorRight = (mLay.settings_slot < mLay.count && mLay.slots[mLay.settings_slot].x > 32U)
++                                ? (mLay.slots[mLay.settings_slot].x - 32U)
++                                : (mLay.w - 72U);
++  UINTN         AuthorX     = (AuthorRight > Aw) ? (AuthorRight - Aw) : 72U;
++  UINTN         TitleMaxX   = (AuthorX > 48U) ? (AuthorX - 48U) : AuthorX;
++  DrawText (Ui->Gop, 72, (mLay.top_h - PICKER_FONT_HEIGHT) / 2, TitleMaxX, Config->Title, mPal[C_FG], mPal[C_BG]);
++  DrawText (Ui->Gop, AuthorX, (mLay.top_h - PICKER_FONT_HEIGHT) / 2, AuthorRight, Author, mPal[C_MUTED], mPal[C_BG]);
+   FillRect (Ui->Gop, 0, mLay.top_h - 1, mLay.w, 1, mPal[C_BDR]);
+   DrawBanner (Ui, Config);
+ }
+@@ -261,6 +339,7 @@ VOID UniXNUUiPickerDrawStatus (IN UNIXNU_UI *Ui, IN UINTN Line, IN CONST CHAR16
+ VOID UniXNUUiPickerToggleLang (IN UNIXNU_UI *Ui, IN UNIXNU_CONFIG *Config, IN UINTN Selected)
+ {
+   mLang ^= 1U;
++  Config->Lang = mLang;
+   if (!UniXNUUiPickerIsActive (Ui))
+     return;
+   DrawBanner (Ui, Config);
+@@ -300,8 +379,29 @@ VOID UniXNUUiPickerDrawCountdown (IN UNIXNU_UI *Ui, IN CONST UNIXNU_CONFIG *Conf
    }
  }
  
@@ -1986,10 +2403,10 @@ index 996c932..0335bc8 100644
  { return gPickerStr[mLang][PICKER_STR_CANCEL]; }
 diff --git a/firmware/boot-manager/generated/MinimalAssets.h b/firmware/boot-manager/generated/MinimalAssets.h
 new file mode 100644
-index 0000000..7e1724e
+index 00000000..494902af
 --- /dev/null
 +++ b/firmware/boot-manager/generated/MinimalAssets.h
-@@ -0,0 +1,5128 @@
+@@ -0,0 +1,5134 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent AND OFL-1.1 */
 +/* Auto-generated by tools/gen-minimal-assets.py -- DO NOT EDIT.
 + * Font: Noto Sans CJK SC Regular (SHA-256 b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a), LG=76 px / MD=46 px / SM=36 px.
@@ -2057,7 +2474,9 @@ index 0000000..7e1724e
 +  MINIMAL_STR_SET_SAVED = 23,
 +  MINIMAL_STR_SET_SAVE_ERR = 24,
 +  MINIMAL_STR_SET_SEC_SUF = 25,
-+  MINIMAL_STR_COUNT = 26
++  MINIMAL_STR_SET_LAST_OS = 26,
++  MINIMAL_STR_SET_PICKER = 27,
++  MINIMAL_STR_COUNT = 28
 +} MINIMAL_STR_ID;
 +
 +typedef struct {
@@ -2103,6 +2522,8 @@ index 0000000..7e1724e
 +    L"Saved",
 +    L"Save failed",
 +    L" s",
++    L"Last OS",
++    L"Picker",
 +  }, {
 +    L"Y700 \x5F15\x5BFC",
 +    L"\x8BF7\x9009\x62E9\x7CFB\x7EDF",
@@ -2130,6 +2551,8 @@ index 0000000..7e1724e
 +    L"\x5DF2\x4FDD\x5B58",
 +    L"\x4FDD\x5B58\x5931\x8D25",
 +    L" \x79D2",
++    L"\x4E0A\x6B21\x542F\x52A8",
++    L"Picker \x6A21\x5F0F",
 +  }
 +};
 +
@@ -7119,7 +7542,7 @@ index 0000000..7e1724e
 +
 +#endif /* MINIMAL_ASSETS_H */
 diff --git a/firmware/boot-manager/tests/test_boot_manager.c b/firmware/boot-manager/tests/test_boot_manager.c
-index 15b8863..d1a8d03 100644
+index 15b88639..92128508 100644
 --- a/firmware/boot-manager/tests/test_boot_manager.c
 +++ b/firmware/boot-manager/tests/test_boot_manager.c
 @@ -13,15 +13,18 @@
@@ -7149,7 +7572,7 @@ index 15b8863..d1a8d03 100644
  
  #ifdef UNIXNU_TOML_SRC
  #include <stdarg.h>
-@@ -720,9 +723,9 @@ static unsigned decode_rle_count(const UINT8 *rle, size_t max_bytes, unsigned ex
+@@ -720,17 +723,20 @@ static unsigned decode_rle_count(const UINT8 *rle, size_t max_bytes, unsigned ex
  
  static void test_picker_layout_touch_and_assets(void)
  {
@@ -7162,7 +7585,19 @@ index 15b8863..d1a8d03 100644
          for (pkr_u32 os_n = 1U; os_n <= PICKER_MAX_OS; ++os_n) {
              pkr_u32 total_entries = os_n + 3U; /* OSes + Reset/Shutdown/Fastboot */
              pkr_u32 util_mask = ((1U << 3U) - 1U) << os_n;
-@@ -758,15 +761,92 @@ static void test_picker_layout_touch_and_assets(void)
+             struct picker_layout lay;
+             assert(picker_compute_layout(sizes[s][0], sizes[s][1], total_entries, util_mask, &lay) == 1);
+-            assert(lay.count == total_entries + 1U);
++            assert(lay.count == total_entries + 2U);
+             assert(lay.os_count == os_n);
+             assert(lay.lang_slot == total_entries);
++            assert(lay.settings_slot == total_entries + 1U);
++            assert(lay.slots[lay.settings_slot].kind == PICKER_SLOT_SETTINGS);
++            assert(lay.slots[lay.settings_slot].y + lay.slots[lay.settings_slot].h <= lay.top_h);
+             assert(lay.top_h < lay.notice_y);
+             assert(lay.notice_y + PICKER_FONT_HEIGHT + 8U <= lay.slots[0].y);
+             assert(lay.slots[0].y + lay.slots[0].h < lay.status_y);
+@@ -758,21 +764,100 @@ static void test_picker_layout_touch_and_assets(void)
          }
      }
  
@@ -7255,9 +7690,22 @@ index 15b8863..d1a8d03 100644
 +    }
 +
      /* 3. Touch/key parity tap resolution and absolute pointer coordinate scaling. */
-     assert(picker_resolve_tap(0U, -1, 6U) == PICKER_TAP_NONE);
-     assert(picker_resolve_tap(0U, 2, 6U) == PICKER_TAP_SELECT);
-@@ -918,6 +998,336 @@ static void test_paused_macos_selects_installer(void)
+-    assert(picker_resolve_tap(0U, -1, 6U) == PICKER_TAP_NONE);
+-    assert(picker_resolve_tap(0U, 2, 6U) == PICKER_TAP_SELECT);
+-    assert(picker_resolve_tap(2U, 2, 6U) == PICKER_TAP_ACTIVATE);
+-    assert(picker_resolve_tap(0U, 6, 6U) == PICKER_TAP_LANG);
+-    assert(picker_resolve_tap(6U, 6, 6U) == PICKER_TAP_LANG);
++    assert(picker_resolve_tap(0U, -1, 6U, 7U) == PICKER_TAP_NONE);
++    assert(picker_resolve_tap(0U, 2, 6U, 7U) == PICKER_TAP_SELECT);
++    assert(picker_resolve_tap(2U, 2, 6U, 7U) == PICKER_TAP_ACTIVATE);
++    assert(picker_resolve_tap(0U, 6, 6U, 7U) == PICKER_TAP_LANG);
++    assert(picker_resolve_tap(6U, 6, 6U, 7U) == PICKER_TAP_LANG);
++    assert(picker_resolve_tap(0U, 7, 6U, 7U) == PICKER_TAP_SETTINGS);
++    assert(picker_resolve_tap(7U, 7, 6U, 7U) == PICKER_TAP_SETTINGS);
+ 
+     assert(picker_scale_coord(0ULL, 0ULL, 1000ULL, 3392U) == 0U);
+     assert(picker_scale_coord(1000ULL, 0ULL, 1000ULL, 3392U) == 3391U);
+@@ -918,6 +1003,398 @@ static void test_paused_macos_selects_installer(void)
      assert(boot_decide_after_failure(BOOT_INSTALLER_ENTRY, 2, 2, 0, 0) == BOOT_FAIL_MENU_FALLBACK);
  }
  
@@ -7291,7 +7739,9 @@ index 15b8863..d1a8d03 100644
 +
 +            struct minimal_settings_layout slay;
 +            assert(minimal_settings_compute_layout(sizes[s][0], sizes[s][1], os_n, &slay) == 1);
-+            assert(slay.count == os_n + MINIMAL_TIMEOUT_COUNT + 4U);
++            assert(slay.count == (os_n + 1U) + MINIMAL_TIMEOUT_COUNT + MINIMAL_THEME_COUNT + 2U);
++            assert(slay.count <= MINIMAL_SET_MAX_ITEMS);
++            assert(slay.items[0].kind == MINIMAL_SET_OS && slay.items[0].value == 0U); /* Last OS */
 +            for (pkr_u32 i = 0U; i < slay.count; ++i) {
 +                const struct minimal_set_item *a = &slay.items[i];
 +                assert(a->w > 0U && a->h > 0U && a->x + a->w <= slay.w && a->y + a->h <= slay.h);
@@ -7588,17 +8038,78 @@ index 15b8863..d1a8d03 100644
 +        assert(strstr(long_out, "invert = true") != NULL);
 +        assert(strstr(long_out, "lang = \"zh\"") != NULL);
 +        free(long_out);
++
++        /* Switching theme via Settings rewrites inline ui.theme (preserve_if_present=0) and boot.remember_last. */
++        minimal_toml_kv_t bkvs_rl[3] = {
++            { "default",       "\"macos\"", 0 },
++            { "remember_last", "true",      0 },
++            { "timeout",       "10",        0 },
++        };
++        const char *ib_rl = "boot = { default = \"android\", timeout = 5 }";
++        assert(minimal_toml_rewrite_inline_table(ib_rl, (pkr_u32)strlen(ib_rl), "boot", bkvs_rl, 3U, rw270, sizeof(rw270), &rw270_len) == 1);
++        assert(strcmp(rw270, "boot = { default = \"macos\", timeout = 10, remember_last = true }") == 0);
++
++        minimal_toml_kv_t ukvs_sw[3] = {
++            { "theme",  "\"picker\"", 0 },
++            { "lang",   "\"zh\"",     0 },
++            { "invert", "false",      0 },
++        };
++        const char *iu_sw = "ui = { theme = \"minimal\", rotation = 270, invert = true }";
++        assert(minimal_toml_rewrite_inline_table(iu_sw, (pkr_u32)strlen(iu_sw), "ui", ukvs_sw, 3U, rw270, sizeof(rw270), &rw270_len) == 1);
++        assert(strcmp(rw270, "ui = { theme = \"picker\", rotation = 270, invert = false, lang = \"zh\" }") == 0);
 +    }
++}
++
++static void test_last_os_nvram_record_codec(void)
++{
++    boot_guard_u8 rec[BOOT_LAST_OS_RECORD_BYTES];
++    boot_guard_u8 os_out = 0U;
++    boot_guard_u32 seq_out = 0U;
++
++    /* Valid round-trip for macOS, Android, Linux. */
++    const boot_guard_u8 valid_ids[3] = { STAGE0_ID_MACOS, STAGE0_ID_ANDROID, STAGE0_ID_LINUX };
++    for (unsigned i = 0U; i < 3U; ++i) {
++        memset(rec, 0, sizeof(rec));
++        assert(boot_last_os_encode(valid_ids[i], i + 1U, rec) == 1);
++        assert(boot_last_os_decode(rec, &os_out, &seq_out) == 1);
++        assert(os_out == valid_ids[i] && seq_out == i + 1U);
++    }
++
++    /* Invalid / non-OS IDs rejected by encoder. */
++    assert(boot_last_os_encode(STAGE0_ID_NONE, 1U, rec) == 0);
++    assert(boot_last_os_encode(STAGE0_ID_MENU, 1U, rec) == 0);
++    assert(boot_last_os_encode(STAGE0_ID_FASTBOOT, 1U, rec) == 0);
++    assert(boot_last_os_encode(0xFFU, 1U, rec) == 0);
++
++    /* Zeroed slot (fresh/reset macos_nvram) decodes as absent. */
++    memset(rec, 0, sizeof(rec));
++    assert(boot_last_os_decode(rec, &os_out, &seq_out) == 0);
++
++    /* Corrupt magic, version, OS byte, or CRC-32 rejected. */
++    assert(boot_last_os_encode(STAGE0_ID_ANDROID, 7U, rec) == 1);
++    rec[0] ^= 0x01U;
++    assert(boot_last_os_decode(rec, &os_out, &seq_out) == 0);
++    rec[0] ^= 0x01U;
++    rec[4] ^= 0x02U;
++    assert(boot_last_os_decode(rec, &os_out, &seq_out) == 0);
++    rec[4] ^= 0x02U;
++    rec[12] = STAGE0_ID_MENU;
++    boot_guard_put32(rec + 16U, boot_guard_crc32(rec, 16U));
++    assert(boot_last_os_decode(rec, &os_out, &seq_out) == 0);
++    assert(boot_last_os_encode(STAGE0_ID_LINUX, 9U, rec) == 1);
++    rec[19] ^= 0x80U;
++    assert(boot_last_os_decode(rec, &os_out, &seq_out) == 0);
 +}
 +
  int main(int argc, char **argv)
  {
      test_handoff_menu_policy();
-@@ -929,6 +1339,7 @@ int main(int argc, char **argv)
+@@ -929,6 +1406,8 @@ int main(int argc, char **argv)
      test_erhai_buttons_logic();
      test_installed_os_inventory_and_filtering();
      test_picker_layout_touch_and_assets();
 +    test_minimal_layout_settings_and_assets();
++    test_last_os_nvram_record_codec();
  
  #ifdef UNIXNU_TOML_SRC
      if (argc == 5) {
@@ -7616,7 +8127,7 @@ index 2a091cf..f8d6bd5 100644
  MAX_STALL_US = 1000000
  FEEDERS = {"MenuWait", "UniXNUBootEntry"}
 diff --git a/firmware/boot-manager/unixnu-boot-manager.patch b/firmware/boot-manager/unixnu-boot-manager.patch
-index 0e134ef..4504d50 100644
+index 0e134eff..6710861c 100644
 --- a/firmware/boot-manager/unixnu-boot-manager.patch
 +++ b/firmware/boot-manager/unixnu-boot-manager.patch
 @@ -1,8 +1,8 @@
@@ -7686,7 +8197,7 @@ index 0e134ef..4504d50 100644
     }
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
 -index 59db487..6f19d9a 100644
-+index 59db487..6d53de4 100644
++index 59db487..4d2c63b 100644
  --- a/package/UniXNUPkg/Library/UniXNULib/Config.c
  +++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
 -@@ -20,6 +20,9 @@
@@ -7770,16 +8281,24 @@ index 0e134ef..4504d50 100644
     Config->EntryCount -= Actions;
   
     Found = 0;
-@@ -221,7 +234,7 @@ index 59db487..6f19d9a 100644
+@@ -221,7 +234,15 @@ index 59db487..6f19d9a 100644
     for (Index = 0; Index < Count; Index++) {
       if (!UniXNUFileExists (Handles[Index], UNIXNU_FALLBACK_LOADER)) {
         continue;
 -@@ -1419,14 +1464,27 @@ ApplyRoot (
-+@@ -1419,15 +1467,42 @@ ApplyRoot (
++@@ -1390,6 +1438,7 @@ ApplyRoot (
++   Config->RotateSeconds   = (UINTN)MAX (0, TomlGetInteger (Boot, "rotate", 0));
++   Config->FallbackTimeout = (UINTN)MAX (1, TomlGetInteger (Boot, "fallback_timeout", 10));
++   Config->ConnectAll      = TomlGetBoolean (Boot, "connect_all", TRUE);
+++  Config->RememberLast    = TomlGetBoolean (Boot, "remember_last", FALSE);
++ 
++   Ui              = TomlGet (Root, "ui");
++   Config->Title   = UniXNUAsciiToUnicode (TomlGetString (Ui, "title", "UniXNU"));
++@@ -1419,15 +1468,42 @@ ApplyRoot (
       Config->Console = UniXNUConsoleAuto;
     }
   
-@@ -230,6 +243,8 @@ index 59db487..6f19d9a 100644
+@@ -230,6 +251,8 @@ index 59db487..6f19d9a 100644
  +  Theme = TomlGetString (Ui, "theme", "picker");
  +  if (AsciiStriCmp (Theme, "picker") == 0) {
  +    Config->Theme = UniXNUThemePicker;
@@ -7788,7 +8307,7 @@ index 0e134ef..4504d50 100644
  +  } else if (AsciiStriCmp (Theme, "default") == 0) {
       Config->Theme = UniXNUThemeDefault;
     } else if (AsciiStriCmp (Theme, "oc-like") == 0) {
-@@ -238,7 +253,7 @@ index 59db487..6f19d9a 100644
+@@ -238,7 +261,7 @@ index 59db487..6f19d9a 100644
  -    Config->Theme = UniXNUThemeDefault;
  -    ConfigError (Config, "[ui] theme '%a' is not default or oc-like", Theme);
  +    Config->Theme = UniXNUThemePicker;
@@ -7797,7 +8316,7 @@ index 0e134ef..4504d50 100644
  +  }
  +  {
  +    CONST CHAR8  *Lang = TomlGetString (Ui, "lang", "en");
-@@ -249,10 +264,647 @@ index 59db487..6f19d9a 100644
+@@ -249,10 +272,710 @@ index 59db487..6f19d9a 100644
  +      if (AsciiStriCmp (Lang, "en") != 0) {
  +        ConfigError (Config, "[ui] lang '%a' is not en or zh", Lang);
  +      }
@@ -7818,7 +8337,7 @@ index 0e134ef..4504d50 100644
   
     List = TomlGet (Root, "driver");
 +   for (Item = (List != NULL) ? List->Child : NULL; Item != NULL; Item = Item->Next) {
-+@@ -1506,9 +1581,11 @@ ApplyRoot (
++@@ -1506,9 +1582,11 @@ ApplyRoot (
 + 
 + STATIC
 + BOOLEAN
@@ -7833,7 +8352,7 @@ index 0e134ef..4504d50 100644
 +   )
 + {
 +   EFI_STATUS  Status;
-+@@ -1517,7 +1594,7 @@ TryVolume (
++@@ -1517,7 +1595,7 @@ TryVolume (
 +   TOML_NODE   *Root;
 +   CHAR8       Error[96];
 + 
@@ -7842,7 +8361,7 @@ index 0e134ef..4504d50 100644
 +   if (EFI_ERROR (Status)) {
 +     return FALSE;
 +   }
-+@@ -1526,16 +1603,49 @@ TryVolume (
++@@ -1526,16 +1604,49 @@ TryVolume (
 +   Status         = TomlParse (Text, Size, &Root, Error, sizeof (Error));
 +   FreePool (Text);
 +   if (EFI_ERROR (Status)) {
@@ -7894,7 +8413,7 @@ index 0e134ef..4504d50 100644
 + VOID
 + UniXNUConfigLoad (
 +   IN  EFI_HANDLE  ImageHandle,
-+@@ -1644,3 +1754,547 @@ UniXNUConfigLoad (
++@@ -1644,3 +1755,610 @@ UniXNUConfigLoad (
 +     }
 +   }
 + }
@@ -7987,7 +8506,9 @@ index 0e134ef..4504d50 100644
 ++UniXNUConfigSavePrefs (
 ++  IN OUT UNIXNU_CONFIG  *Config,
 ++  IN     CONST CHAR8    *DefaultId,
+++  IN     BOOLEAN        RememberLast,
 ++  IN     INTN           TimeoutSec,
+++  IN     UNIXNU_THEME   Theme,
 ++  IN     UINT8          Lang,
 ++  IN     BOOLEAN        Invert
 ++  )
@@ -8004,21 +8525,26 @@ index 0e134ef..4504d50 100644
 ++  BOOLEAN        SawBoot;
 ++  BOOLEAN        SawRootBoot;
 ++  BOOLEAN        WroteDefault;
+++  BOOLEAN        WroteRememberLast;
 ++  BOOLEAN        WroteTimeout;
 ++  BOOLEAN        SawUi;
 ++  BOOLEAN        SawRootUi;
-++  BOOLEAN        SawTheme;
+++  BOOLEAN        WroteTheme;
 ++  BOOLEAN        WroteLang;
 ++  BOOLEAN        WroteInvert;
-++  CHAR8          Tmp[160];
+++  CONST CHAR8    *ThemeStr;
+++  CHAR8          Tmp[192];
 ++  TOML_NODE      *CheckRoot;
 ++  CHAR8          CheckErr[128];
 ++
 ++  if ((Config == NULL) || (Config->Volume == NULL) || !IsSafeTomlId (DefaultId) ||
-++      (TimeoutSec < 1) || (TimeoutSec > 15))
+++      (TimeoutSec < 1) || (TimeoutSec > 15) ||
+++      ((Theme != UniXNUThemePicker) && (Theme != UniXNUThemeMinimal)))
 ++  {
 ++    return EFI_INVALID_PARAMETER;
 ++  }
+++
+++  ThemeStr = (Theme == UniXNUThemeMinimal) ? "minimal" : "picker";
 ++
 ++  EFI_STATUS  CfgStatus;
 ++  EFI_STATUS  BakStatus = EFI_NOT_FOUND;
@@ -8080,7 +8606,7 @@ index 0e134ef..4504d50 100644
 ++    return Status;
 ++  }
 ++
-++  OutCap = OldSize + 768;
+++  OutCap = OldSize + 1024;
 ++  if ((OutCap < OldSize) || (OutCap > MAX_UINT32)) {
 ++    FreePool (OldRaw);
 ++    return EFI_BUFFER_TOO_SMALL;
@@ -8097,17 +8623,18 @@ index 0e134ef..4504d50 100644
 ++    return EFI_OUT_OF_RESOURCES;
 ++  }
 ++
-++  OutLen       = 0;
-++  CurSec       = 0; /* 0 = root, 1 = [boot], 2 = [ui], 3 = other section */
-++  SawBoot      = FALSE;
-++  SawRootBoot  = FALSE;
-++  WroteDefault = FALSE;
-++  WroteTimeout = FALSE;
-++  SawUi        = FALSE;
-++  SawRootUi    = FALSE;
-++  SawTheme     = FALSE;
-++  WroteLang    = FALSE;
-++  WroteInvert  = FALSE;
+++  OutLen            = 0;
+++  CurSec            = 0; /* 0 = root, 1 = [boot], 2 = [ui], 3 = other section */
+++  SawBoot           = FALSE;
+++  SawRootBoot       = FALSE;
+++  WroteDefault      = FALSE;
+++  WroteRememberLast = FALSE;
+++  WroteTimeout      = FALSE;
+++  SawUi             = FALSE;
+++  SawRootUi         = FALSE;
+++  WroteTheme        = FALSE;
+++  WroteLang         = FALSE;
+++  WroteInvert       = FALSE;
 ++
 ++  CONST CHAR8                *Text     = (CONST CHAR8 *)OldRaw;
 ++  UINTN                      Pos       = 0;
@@ -8152,6 +8679,11 @@ index 0e134ef..4504d50 100644
 ++            Ok           = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
 ++            WroteDefault = TRUE;
 ++          }
+++          if (!WroteRememberLast) {
+++            AsciiSPrint (Tmp, sizeof (Tmp), "boot.remember_last = %a\n", RememberLast ? "true" : "false");
+++            Ok                = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
+++            WroteRememberLast = TRUE;
+++          }
 ++          if (!WroteTimeout) {
 ++            AsciiSPrint (Tmp, sizeof (Tmp), "boot.timeout = %d\n", (INT32)TimeoutSec);
 ++            Ok           = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
@@ -8159,9 +8691,10 @@ index 0e134ef..4504d50 100644
 ++          }
 ++        }
 ++        if (SawRootUi) {
-++          if (!SawTheme && (Config->Theme == UniXNUThemeMinimal)) {
-++            Ok       = Ok && BufAppendStr (Out, &OutLen, OutCap, "ui.theme = \"minimal\"\n");
-++            SawTheme = TRUE;
+++          if (!WroteTheme) {
+++            AsciiSPrint (Tmp, sizeof (Tmp), "ui.theme = \"%a\"\n", ThemeStr);
+++            Ok         = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
+++            WroteTheme = TRUE;
 ++          }
 ++          if (!WroteLang) {
 ++            AsciiSPrint (Tmp, sizeof (Tmp), "ui.lang = \"%a\"\n", (Lang != 0) ? "zh" : "en");
@@ -8180,15 +8713,21 @@ index 0e134ef..4504d50 100644
 ++          Ok           = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
 ++          WroteDefault = TRUE;
 ++        }
+++        if (!WroteRememberLast) {
+++          AsciiSPrint (Tmp, sizeof (Tmp), "remember_last = %a\n", RememberLast ? "true" : "false");
+++          Ok                = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
+++          WroteRememberLast = TRUE;
+++        }
 ++        if (!WroteTimeout) {
 ++          AsciiSPrint (Tmp, sizeof (Tmp), "timeout = %d\n", (INT32)TimeoutSec);
 ++          Ok           = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
 ++          WroteTimeout = TRUE;
 ++        }
 ++      } else if (CurSec == 2) {
-++        if (!SawTheme && (Config->Theme == UniXNUThemeMinimal)) {
-++          Ok       = Ok && BufAppendStr (Out, &OutLen, OutCap, "theme = \"minimal\"\n");
-++          SawTheme = TRUE;
+++        if (!WroteTheme) {
+++          AsciiSPrint (Tmp, sizeof (Tmp), "theme = \"%a\"\n", ThemeStr);
+++          Ok         = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
+++          WroteTheme = TRUE;
 ++        }
 ++        if (!WroteLang) {
 ++          AsciiSPrint (Tmp, sizeof (Tmp), "lang = \"%a\"\n", (Lang != 0) ? "zh" : "en");
@@ -8212,35 +8751,41 @@ index 0e134ef..4504d50 100644
 ++    if (CurSec == 0) {
 ++      CHAR8              DefVal[128];
 ++      CHAR8              ToVal[32];
+++      CHAR8              ThemeVal[32];
 ++      pkr_u32            RewrittenLen = 0U;
-++      minimal_toml_kv_t  BootKvs[2];
+++      minimal_toml_kv_t  BootKvs[3];
 ++      AsciiSPrint (DefVal, sizeof (DefVal), "\"%a\"", DefaultId);
 ++      AsciiSPrint (ToVal, sizeof (ToVal), "%d", (INT32)TimeoutSec);
 ++      BootKvs[0].key                 = "default";
 ++      BootKvs[0].raw_val             = DefVal;
 ++      BootKvs[0].preserve_if_present = 0;
-++      BootKvs[1].key                 = "timeout";
-++      BootKvs[1].raw_val             = ToVal;
+++      BootKvs[1].key                 = "remember_last";
+++      BootKvs[1].raw_val             = RememberLast ? "true" : "false";
 ++      BootKvs[1].preserve_if_present = 0;
+++      BootKvs[2].key                 = "timeout";
+++      BootKvs[2].raw_val             = ToVal;
+++      BootKvs[2].preserve_if_present = 0;
 ++      INTN  BootInline = minimal_toml_rewrite_inline_table (
-++                           Line, (pkr_u32)LineLen, "boot", BootKvs, 2U,
+++                           Line, (pkr_u32)LineLen, "boot", BootKvs, 3U,
 ++                           Rewritten, (pkr_u32)OutCap, &RewrittenLen);
 ++      if (BootInline < 0) {
 ++        Ok = FALSE;
 ++        continue;
 ++      }
 ++      if (BootInline > 0) {
-++        Ok           = Ok && BufAppend (Out, &OutLen, OutCap, Rewritten, RewrittenLen) && BufAppendStr (Out, &OutLen, OutCap, "\n");
-++        SawRootBoot  = TRUE;
-++        WroteDefault = TRUE;
-++        WroteTimeout = TRUE;
+++        Ok                = Ok && BufAppend (Out, &OutLen, OutCap, Rewritten, RewrittenLen) && BufAppendStr (Out, &OutLen, OutCap, "\n");
+++        SawRootBoot       = TRUE;
+++        WroteDefault      = TRUE;
+++        WroteRememberLast = TRUE;
+++        WroteTimeout      = TRUE;
 ++        continue;
 ++      }
 ++
 ++      minimal_toml_kv_t  UiKvs[3];
+++      AsciiSPrint (ThemeVal, sizeof (ThemeVal), "\"%a\"", ThemeStr);
 ++      UiKvs[0].key                 = "theme";
-++      UiKvs[0].raw_val             = (Config->Theme == UniXNUThemeMinimal) ? "\"minimal\"" : NULL;
-++      UiKvs[0].preserve_if_present = 1;
+++      UiKvs[0].raw_val             = ThemeVal;
+++      UiKvs[0].preserve_if_present = 0;
 ++      UiKvs[1].key                 = "lang";
 ++      UiKvs[1].raw_val             = (Lang != 0) ? "\"zh\"" : "\"en\"";
 ++      UiKvs[1].preserve_if_present = 0;
@@ -8257,7 +8802,7 @@ index 0e134ef..4504d50 100644
 ++      if (UiInline > 0) {
 ++        Ok          = Ok && BufAppend (Out, &OutLen, OutCap, Rewritten, RewrittenLen) && BufAppendStr (Out, &OutLen, OutCap, "\n");
 ++        SawRootUi   = TRUE;
-++        SawTheme    = TRUE;
+++        WroteTheme  = TRUE;
 ++        WroteLang   = TRUE;
 ++        WroteInvert = TRUE;
 ++        continue;
@@ -8270,6 +8815,12 @@ index 0e134ef..4504d50 100644
 ++      Ok           = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
 ++      SawRootBoot  = TRUE;
 ++      WroteDefault = TRUE;
+++    } else if ((CurSec == 0) && LineMatchesDotted (Line, LineLen, "boot", "remember_last")) {
+++      minimal_toml_advance_scan_state (Line, (pkr_u32)LineLen, &DropState);
+++      AsciiSPrint (Tmp, sizeof (Tmp), "boot.remember_last = %a\n", RememberLast ? "true" : "false");
+++      Ok                = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
+++      SawRootBoot       = TRUE;
+++      WroteRememberLast = TRUE;
 ++    } else if ((CurSec == 0) && LineMatchesDotted (Line, LineLen, "boot", "timeout")) {
 ++      minimal_toml_advance_scan_state (Line, (pkr_u32)LineLen, &DropState);
 ++      AsciiSPrint (Tmp, sizeof (Tmp), "boot.timeout = %d\n", (INT32)TimeoutSec);
@@ -8281,10 +8832,11 @@ index 0e134ef..4504d50 100644
 ++      SawRootBoot = TRUE;
 ++      Ok          = Ok && BufAppend (Out, &OutLen, OutCap, Line, LineLen) && BufAppendStr (Out, &OutLen, OutCap, "\n");
 ++    } else if ((CurSec == 0) && LineMatchesDotted (Line, LineLen, "ui", "theme")) {
-++      minimal_toml_advance_scan_state (Line, (pkr_u32)LineLen, &ScanState);
-++      SawRootUi = TRUE;
-++      SawTheme  = TRUE;
-++      Ok        = Ok && BufAppend (Out, &OutLen, OutCap, Line, LineLen) && BufAppendStr (Out, &OutLen, OutCap, "\n");
+++      minimal_toml_advance_scan_state (Line, (pkr_u32)LineLen, &DropState);
+++      AsciiSPrint (Tmp, sizeof (Tmp), "ui.theme = \"%a\"\n", ThemeStr);
+++      Ok         = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
+++      SawRootUi  = TRUE;
+++      WroteTheme = TRUE;
 ++    } else if ((CurSec == 0) && LineMatchesDotted (Line, LineLen, "ui", "lang")) {
 ++      minimal_toml_advance_scan_state (Line, (pkr_u32)LineLen, &DropState);
 ++      AsciiSPrint (Tmp, sizeof (Tmp), "ui.lang = \"%a\"\n", (Lang != 0) ? "zh" : "en");
@@ -8306,15 +8858,21 @@ index 0e134ef..4504d50 100644
 ++      AsciiSPrint (Tmp, sizeof (Tmp), "default = \"%a\"\n", DefaultId);
 ++      Ok           = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
 ++      WroteDefault = TRUE;
+++    } else if ((CurSec == 1) && LineMatchesKey (Line, LineLen, "remember_last")) {
+++      minimal_toml_advance_scan_state (Line, (pkr_u32)LineLen, &DropState);
+++      AsciiSPrint (Tmp, sizeof (Tmp), "remember_last = %a\n", RememberLast ? "true" : "false");
+++      Ok                = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
+++      WroteRememberLast = TRUE;
 ++    } else if ((CurSec == 1) && LineMatchesKey (Line, LineLen, "timeout")) {
 ++      minimal_toml_advance_scan_state (Line, (pkr_u32)LineLen, &DropState);
 ++      AsciiSPrint (Tmp, sizeof (Tmp), "timeout = %d\n", (INT32)TimeoutSec);
 ++      Ok           = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
 ++      WroteTimeout = TRUE;
 ++    } else if ((CurSec == 2) && LineMatchesKey (Line, LineLen, "theme")) {
-++      minimal_toml_advance_scan_state (Line, (pkr_u32)LineLen, &ScanState);
-++      SawTheme = TRUE;
-++      Ok       = Ok && BufAppend (Out, &OutLen, OutCap, Line, LineLen) && BufAppendStr (Out, &OutLen, OutCap, "\n");
+++      minimal_toml_advance_scan_state (Line, (pkr_u32)LineLen, &DropState);
+++      AsciiSPrint (Tmp, sizeof (Tmp), "theme = \"%a\"\n", ThemeStr);
+++      Ok         = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
+++      WroteTheme = TRUE;
 ++    } else if ((CurSec == 2) && LineMatchesKey (Line, LineLen, "lang")) {
 ++      minimal_toml_advance_scan_state (Line, (pkr_u32)LineLen, &DropState);
 ++      AsciiSPrint (Tmp, sizeof (Tmp), "lang = \"%a\"\n", (Lang != 0) ? "zh" : "en");
@@ -8338,6 +8896,11 @@ index 0e134ef..4504d50 100644
 ++        Ok           = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
 ++        WroteDefault = TRUE;
 ++      }
+++      if (!WroteRememberLast) {
+++        AsciiSPrint (Tmp, sizeof (Tmp), "boot.remember_last = %a\n", RememberLast ? "true" : "false");
+++        Ok                = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
+++        WroteRememberLast = TRUE;
+++      }
 ++      if (!WroteTimeout) {
 ++        AsciiSPrint (Tmp, sizeof (Tmp), "boot.timeout = %d\n", (INT32)TimeoutSec);
 ++        Ok           = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
@@ -8345,9 +8908,10 @@ index 0e134ef..4504d50 100644
 ++      }
 ++    }
 ++    if (SawRootUi) {
-++      if (!SawTheme && (Config->Theme == UniXNUThemeMinimal)) {
-++        Ok       = Ok && BufAppendStr (Out, &OutLen, OutCap, "ui.theme = \"minimal\"\n");
-++        SawTheme = TRUE;
+++      if (!WroteTheme) {
+++        AsciiSPrint (Tmp, sizeof (Tmp), "ui.theme = \"%a\"\n", ThemeStr);
+++        Ok         = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
+++        WroteTheme = TRUE;
 ++      }
 ++      if (!WroteLang) {
 ++        AsciiSPrint (Tmp, sizeof (Tmp), "ui.lang = \"%a\"\n", (Lang != 0) ? "zh" : "en");
@@ -8366,15 +8930,21 @@ index 0e134ef..4504d50 100644
 ++      Ok           = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
 ++      WroteDefault = TRUE;
 ++    }
+++    if (!WroteRememberLast) {
+++      AsciiSPrint (Tmp, sizeof (Tmp), "remember_last = %a\n", RememberLast ? "true" : "false");
+++      Ok                = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
+++      WroteRememberLast = TRUE;
+++    }
 ++    if (!WroteTimeout) {
 ++      AsciiSPrint (Tmp, sizeof (Tmp), "timeout = %d\n", (INT32)TimeoutSec);
 ++      Ok           = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
 ++      WroteTimeout = TRUE;
 ++    }
 ++  } else if (Ok && (CurSec == 2)) {
-++    if (!SawTheme && (Config->Theme == UniXNUThemeMinimal)) {
-++      Ok       = Ok && BufAppendStr (Out, &OutLen, OutCap, "theme = \"minimal\"\n");
-++      SawTheme = TRUE;
+++    if (!WroteTheme) {
+++      AsciiSPrint (Tmp, sizeof (Tmp), "theme = \"%a\"\n", ThemeStr);
+++      Ok         = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
+++      WroteTheme = TRUE;
 ++    }
 ++    if (!WroteLang) {
 ++      AsciiSPrint (Tmp, sizeof (Tmp), "lang = \"%a\"\n", (Lang != 0) ? "zh" : "en");
@@ -8389,15 +8959,22 @@ index 0e134ef..4504d50 100644
 ++  }
 ++
 ++  if (Ok && !SawBoot && !SawRootBoot) {
-++    AsciiSPrint (Tmp, sizeof (Tmp), "\n[boot]\ndefault = \"%a\"\ntimeout = %d\n", DefaultId, (INT32)TimeoutSec);
+++    AsciiSPrint (
+++      Tmp,
+++      sizeof (Tmp),
+++      "\n[boot]\ndefault = \"%a\"\nremember_last = %a\ntimeout = %d\n",
+++      DefaultId,
+++      RememberLast ? "true" : "false",
+++      (INT32)TimeoutSec
+++      );
 ++    Ok = Ok && BufAppendStr (Out, &OutLen, OutCap, Tmp);
 ++  }
 ++  if (Ok && !SawUi && !SawRootUi) {
 ++    AsciiSPrint (
 ++      Tmp,
 ++      sizeof (Tmp),
-++      "\n[ui]\n%alang = \"%a\"\ninvert = %a\n",
-++      (Config->Theme == UniXNUThemeMinimal) ? "theme = \"minimal\"\n" : "",
+++      "\n[ui]\ntheme = \"%a\"\nlang = \"%a\"\ninvert = %a\n",
+++      ThemeStr,
 ++      (Lang != 0) ? "zh" : "en",
 ++      Invert ? "true" : "false"
 ++      );
@@ -8428,33 +9005,38 @@ index 0e134ef..4504d50 100644
 ++    return Status;
 ++  }
 ++
-++  Config->Timeout = TimeoutSec;
-++  Config->Lang    = Lang;
-++  Config->Invert  = Invert;
+++  Config->RememberLast = RememberLast;
+++  Config->Timeout      = TimeoutSec;
+++  Config->Theme        = Theme;
+++  Config->Lang         = Lang;
+++  Config->Invert       = Invert;
 ++  for (UINTN i = 0; i < Config->EntryCount; ++i) {
 ++    if ((Config->Entries[i].Id != NULL) && (AsciiStrCmp (Config->Entries[i].Id, DefaultId) == 0)) {
 ++      Config->DefaultIndex = i;
 ++      break;
 ++    }
 ++  }
+++  if (RememberLast) {
+++    ErhaiApplyRememberedDefault (Config);
+++  }
 ++  ErhaiUpdateConfiguredTimeout (TimeoutSec);
-++  UniXNULog ("config: saved default='%a' timeout=%d lang=%a invert=%d",
-++             DefaultId, (INT32)TimeoutSec, (Lang != 0) ? "zh" : "en", Invert ? 1 : 0);
+++  UniXNULog ("config: saved default='%a' remember_last=%d timeout=%d theme=%a lang=%a invert=%d",
+++             DefaultId, RememberLast ? 1 : 0, (INT32)TimeoutSec, ThemeStr, (Lang != 0) ? "zh" : "en", Invert ? 1 : 0);
 ++  return EFI_SUCCESS;
 ++}
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Inject.c b/package/UniXNUPkg/Library/UniXNULib/Inject.c
  index 08f07b8..b56b407 100644
  --- a/package/UniXNUPkg/Library/UniXNULib/Inject.c
-@@ -269,7 +921,7 @@ index 08f07b8..b56b407 100644
+@@ -269,7 +992,7 @@ index 08f07b8..b56b407 100644
       //
       // Global (config + kits) first, then the entry's own, /chosen last.
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
 -index e3a1220..5094025 100644
-+index e3a1220..5d49c31 100644
++index e3a1220..e56e97c 100644
  --- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
  +++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
  @@ -20,6 +20,7 @@
-@@ -280,18 +932,19 @@ index e3a1220..5094025 100644
+@@ -280,18 +1003,19 @@ index e3a1220..5094025 100644
   #include <Protocol/GraphicsOutput.h>
   #include <Protocol/UniXNUMenuPlugin.h>
   #include <Protocol/UniXNULoader.h>
@@ -8477,7 +9059,7 @@ index 0e134ef..4504d50 100644
     EFI_HANDLE       Volume;      ///< Volume for Path/Dtb/Initrd.
     CHAR16           *Path;       ///< "\\EFI\\x.efi" or "fv:<GUID>".
     CHAR16           *Args;
-@@ -299,25 +952,28 @@ index e3a1220..5094025 100644
+@@ -299,25 +1023,36 @@ index e3a1220..5094025 100644
     CHAR16           *Confirm;    ///< NULL, or the question shown before this entry boots (it never boots by countdown).
     CHAR16           **ConfirmTitles;  ///< Optional choices offered with the question; each adds ConfirmArgs[i] to Args.
     CHAR16           **ConfirmArgs;
@@ -8495,7 +9077,15 @@ index 0e134ef..4504d50 100644
   
   #define UNIXNU_PORTRAIT_BELOW_DEFAULT  800   ///< width/height in thousandths.
 -@@ -277,6 +282,7 @@ typedef struct {
-+@@ -277,6 +284,9 @@ typedef struct {
++@@ -267,6 +274,7 @@ typedef struct {
++   UINTN          RotateSeconds;    ///< Idle highlight rotation step, 0 = off.
++   UINTN          FallbackTimeout;  ///< Used when Timeout < 0 and no input exists.
++   BOOLEAN        ConnectAll;       ///< ConnectController all handles after drivers.
+++  BOOLEAN        RememberLast;     ///< TRUE = default to last started OS from macos_nvram slot 2.
++   //
++   // [ui]
++   //
++@@ -277,6 +285,9 @@ typedef struct {
     UNIXNU_LAYOUT      Layout;
     UINTN          PortraitBelow;    ///< Auto threshold, width/height in thousandths.
     UNIXNU_THEME       Theme;
@@ -8506,11 +9096,11 @@ index 0e134ef..4504d50 100644
     // Injection, after kits are merged in.
     //
 -@@ -314,6 +320,113 @@ UniXNUConfigLoad (
-+@@ -314,6 +324,137 @@ UniXNUConfigLoad (
++@@ -314,6 +325,150 @@ UniXNUConfigLoad (
     OUT UNIXNU_CONFIG   *Config
     );
   
-@@ -331,6 +987,30 @@ index e3a1220..5094025 100644
+@@ -331,6 +1066,43 @@ index e3a1220..5094025 100644
  +  VOID
  +  );
  +
@@ -8529,11 +9119,24 @@ index 0e134ef..4504d50 100644
 ++  IN INTN  TimeoutSec
 ++  );
 ++
+++VOID
+++ErhaiRememberLastOs (
+++  IN CONST UNIXNU_CONFIG  *Config,
+++  IN UINTN                Index
+++  );
+++
+++VOID
+++ErhaiApplyRememberedDefault (
+++  IN OUT UNIXNU_CONFIG  *Config
+++  );
+++
 ++EFI_STATUS
 ++UniXNUConfigSavePrefs (
 ++  IN OUT UNIXNU_CONFIG  *Config,
 ++  IN     CONST CHAR8    *DefaultId,
+++  IN     BOOLEAN        RememberLast,
 ++  IN     INTN           TimeoutSec,
+++  IN     UNIXNU_THEME   Theme,
 ++  IN     UINT8          Lang,
 ++  IN     BOOLEAN        Invert
 ++  );
@@ -8541,12 +9144,12 @@ index 0e134ef..4504d50 100644
  +VOID
  +MenuCheckpoint (
  +  IN CONST CHAR8  *Message
-@@ -431,7 +1111,31 @@ index e3a1220..5094025 100644
+@@ -431,7 +1203,31 @@ index e3a1220..5094025 100644
   // ---------------------------------------------------------------------------
   // Volumes and files (Volume.c)
   // ---------------------------------------------------------------------------
 -@@ -617,6 +730,66 @@ UniXNUUiOcLikeDrawStatus (
-+@@ -326,6 +467,23 @@ UniXNUReadFile (
++@@ -326,6 +481,23 @@ UniXNUReadFile (
 +   OUT UINTN         *Size
 +   );
 + 
@@ -8570,11 +9173,11 @@ index 0e134ef..4504d50 100644
 + BOOLEAN
 + UniXNUFileExists (
 +   IN EFI_HANDLE    Volume,
-+@@ -617,6 +775,219 @@ UniXNUUiOcLikeDrawStatus (
++@@ -617,6 +789,230 @@ UniXNUUiOcLikeDrawStatus (
     IN CONST CHAR16   *Text
     );
   
-@@ -474,12 +1178,30 @@ index e3a1220..5094025 100644
+@@ -474,12 +1270,30 @@ index e3a1220..5094025 100644
  +  IN UINTN          Selected
  +  );
  +
@@ -8605,7 +9208,7 @@ index 0e134ef..4504d50 100644
  +VOID
  +UniXNUUiPickerDrawCountdown (
  +  IN UNIXNU_UI            *Ui,
-@@ -494,11 +1216,146 @@ index e3a1220..5094025 100644
+@@ -494,11 +1308,157 @@ index e3a1220..5094025 100644
  +UniXNUUiPickerCancelStr (
  +  VOID
  +  );
@@ -8688,10 +9291,21 @@ index 0e134ef..4504d50 100644
 ++  VOID
 ++  );
 ++
+++CONST UINT8 *
+++UniXNUUiMinimalGearRle (
+++  OUT UINTN  *PxOut
+++  );
+++
 ++BOOLEAN
 ++UniXNUUiMinimalSettingsInit (
-++  IN CONST UNIXNU_UI  *Ui,
-++  IN UINTN            OsCount
+++  IN CONST UNIXNU_CONFIG  *Config,
+++  IN CONST UNIXNU_UI      *Ui,
+++  IN UINTN                OsCount
+++  );
+++
+++VOID
+++UniXNUUiMinimalSettingsEnd (
+++  VOID
 ++  );
 ++
 ++VOID
@@ -8702,7 +9316,7 @@ index 0e134ef..4504d50 100644
 ++  IN UINTN                OsCount,
 ++  IN UINTN                SelOsPos,
 ++  IN UINTN                SelTimeoutIdx,
-++  IN BOOLEAN              SelInvert,
+++  IN UINT8                SelUiStyle,
 ++  IN INTN                 FocusIdx,
 ++  IN CONST CHAR16         *StatusText OPTIONAL
 ++  );
@@ -8749,25 +9363,51 @@ index 0e134ef..4504d50 100644
   UniXNULogoRender (
     OUT EFI_GRAPHICS_OUTPUT_BLT_PIXEL  *Buffer,
 -@@ -628,22 +801,28 @@ UniXNULogoRender (
-+@@ -628,22 +999,28 @@ UniXNULogoRender (
++@@ -628,22 +1024,28 @@ UniXNULogoRender (
   // Menu (Menu.c)
   // ---------------------------------------------------------------------------
   
-@@ -533,7 +1390,7 @@ index e3a1220..5094025 100644
+@@ -533,7 +1493,7 @@ index e3a1220..5094025 100644
   **/
   VOID
   UniXNUMenuRunTools (
 -@@ -654,16 +833,17 @@ UniXNUMenuRunTools (
-+@@ -654,16 +1031,17 @@ UniXNUMenuRunTools (
++@@ -654,16 +1056,17 @@ UniXNUMenuRunTools (
   /**
     Ask the user to confirm an entry that has a `confirm` text. Without choices only the Enter key (the power key on a device with
     hardware keys) confirms and any other key cancels. With choices, Up/Down step through them and a final Cancel (selected first),
-@@ -637,18 +1494,20 @@ index c54a57a..8eb5ef2 100644
+@@ -556,7 +1516,7 @@ index e3a1220..5094025 100644
+  
+  #endif
+ diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
+-index c54a57a..8eb5ef2 100644
++index c54a57a..6bb0d62 100644
+ --- a/package/UniXNUPkg/Library/UniXNULib/Main.c
+ +++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
+ @@ -57,10 +57,10 @@ UniXNURun (
+@@ -607,7 +1567,7 @@ index c54a57a..8eb5ef2 100644
+          continue;
+        }
+  
+-@@ -150,22 +152,24 @@ UniXNURun (
++@@ -150,22 +152,25 @@ UniXNURun (
+  
+      if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionTools)) {
+        UniXNUMenuRunTools (&Ui, &Config);
+@@ -617,6 +1577,7 @@ index c54a57a..8eb5ef2 100644
+      }
+  
+ +    ErhaiTouchRelease ();
+++    ErhaiRememberLastOs (&Config, Index);
+      Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
+      if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit)) {
+        return EFI_SUCCESS;
+@@ -637,18 +1598,20 @@ index c54a57a..8eb5ef2 100644
     }
   }
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
 -index e3e4619..32e1838 100644
-+index e3e4619..b396c13 100644
++index e3e4619..c05a77b 100644
  --- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
  +++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
 -@@ -12,6 +12,7 @@
@@ -8786,59 +9426,56 @@ index 0e134ef..4504d50 100644
   #define SCAN_SUSPEND  0x0102
   #endif
   
-@@ -673,7 +1532,7 @@ index e3e4619..32e1838 100644
-  //
-  // Physical input = a SimpleTextIn instance that sits on a device path; the
-  // ConSplitter's virtual handle has none.
+@@ -670,79 +1633,367 @@ index e3e4619..32e1838 100644
+ +  return gBS->WaitForEvent (EventCount, Events, Signaled);
+ +}
+ +
+- //
+- // Physical input = a SimpleTextIn instance that sits on a device path; the
+- // ConSplitter's virtual handle has none.
 -@@ -62,20 +81,36 @@ VOID
+- DrawCountdown (
+-   IN UNIXNU_UI      *Ui,
+-   IN UNIXNU_CONFIG  *Config,
+--  IN INTN       RemainingMs,
+--  IN BOOLEAN    HasInput
+-+  IN UINTN          TargetIndex,
+-+  IN BOOLEAN        Terminal,
+-+  IN BOOLEAN        HasInput,
+-+  IN INTN           RemainingMs
+-   )
+- {
+-   CHAR16  Line[128];
+- 
+-+  if (UniXNUUiPickerIsActive (Ui)) {
+-+    UniXNUUiPickerDrawCountdown (Ui, Config, TargetIndex, Terminal, HasInput, RemainingMs);
+-+    return;
++ //
++ // Physical input = a SimpleTextIn instance that sits on a device path; the
++ // ConSplitter's virtual handle has none.
 +@@ -62,20 +83,40 @@ VOID
-  DrawCountdown (
-    IN UNIXNU_UI      *Ui,
-    IN UNIXNU_CONFIG  *Config,
-@@ -687,62 +1546,301 @@ index e3e4619..32e1838 100644
-  {
-    CHAR16  Line[128];
-  
++ DrawCountdown (
++   IN UNIXNU_UI      *Ui,
++   IN UNIXNU_CONFIG  *Config,
++-  IN INTN       RemainingMs,
++-  IN BOOLEAN    HasInput
+++  IN UINTN          TargetIndex,
+++  IN BOOLEAN        Terminal,
+++  IN BOOLEAN        HasInput,
+++  IN INTN           RemainingMs
++   )
++ {
++   CHAR16  Line[128];
++ 
 ++  if (UniXNUUiMinimalIsActive (Ui)) {
 ++    UniXNUUiMinimalDrawCountdown (Ui, Config, TargetIndex, Terminal, HasInput, RemainingMs);
 ++    return;
 ++  }
- +  if (UniXNUUiPickerIsActive (Ui)) {
- +    UniXNUUiPickerDrawCountdown (Ui, Config, TargetIndex, Terminal, HasInput, RemainingMs);
- +    return;
- +  }
- +
--   if (RemainingMs >= 0) {
---    UnicodeSPrint (
---      Line,
---      sizeof (Line),
---      L"Booting %s in %u s",
---      Config->Entries[Config->DefaultIndex].Title,
---      (UINT32)((RemainingMs + 999) / 1000)
---      );
--+    if (Terminal) {
--+      UnicodeSPrint (
--+        Line,
--+        sizeof (Line),
--+        L"Entering recovery in %u s",
--+        (UINT32)((RemainingMs + 999) / 1000)
--+        );
--+    } else {
--+      UnicodeSPrint (
--+        Line,
--+        sizeof (Line),
--+        L"Booting %s in %u s",
--+        Config->Entries[TargetIndex].Title,
--+        (UINT32)((RemainingMs + 999) / 1000)
--+        );
--+    }
--   } else {
--     UnicodeSPrint (Line, sizeof (Line), L"Select an entry");
--   }
--@@ -83,40 +118,101 @@ DrawCountdown (
--   UniXNUUiDrawStatus (Ui, 0, Line);
-- }
-- 
+++  if (UniXNUUiPickerIsActive (Ui)) {
+++    UniXNUUiPickerDrawCountdown (Ui, Config, TargetIndex, Terminal, HasInput, RemainingMs);
+++    return;
+++  }
+++
 +   if (RemainingMs >= 0) {
 +-    UnicodeSPrint (
 +-      Line,
@@ -8866,7 +9503,7 @@ index 0e134ef..4504d50 100644
 +   } else {
 +     UnicodeSPrint (Line, sizeof (Line), L"Select an entry");
 +   }
-+@@ -83,40 +124,340 @@ DrawCountdown (
++@@ -83,40 +124,389 @@ DrawCountdown (
 +   UniXNUUiDrawStatus (Ui, 0, Line);
 + }
 + 
@@ -8878,13 +9515,8 @@ index 0e134ef..4504d50 100644
 ++STATIC BOOLEAN
 ++IsMinimalUtilEntry (
 ++  IN CONST UNIXNU_ENTRY  *E
-+   )
-+ {
-+-  EFI_STATUS     Status;
-+-  EFI_EVENT      Timer;
-+-  EFI_EVENT      Events[2];
-+-  UINTN          EventCount;
-+-  UINTN          Signaled;
+++  )
+++{
 ++  return (E->Type == UniXNUEntryAction) &&
 ++         ((E->Action == UniXNUActionReset) || (E->Action == UniXNUActionShutdown) ||
 ++          (E->Action == UniXNUActionFastboot) || (E->Action == UniXNUActionEdl) ||
@@ -8905,6 +9537,40 @@ index 0e134ef..4504d50 100644
 ++         (AsciiStrCmp (E->Id, BOOT_INSTALLER_ENTRY) == 0);
 ++}
 ++
+++STATIC VOID
+++MenuApplyTheme (
+++  IN OUT UNIXNU_UI      *Ui,
+++  IN     UNIXNU_CONFIG  *Config,
+++  IN     BOOLEAN        IsTools,
+++  OUT    BOOLEAN        *PickerOut,
+++  OUT    BOOLEAN        *MinimalOut,
+++  OUT    BOOLEAN        *GraphicalOut,
+++  OUT    UINTN          *FocusCountOut
+++  )
+++{
+++  if (!IsTools && (Ui->Mode == UniXNUUiGraphics) && (Ui->Gop != NULL)) {
+++    Ui->Theme = Config->Theme;
+++    if (Ui->Theme == UniXNUThemeMinimal) {
+++      UniXNUUiMinimalInit (Config, Ui);
+++      if (!UniXNUUiMinimalIsActive (Ui)) {
+++        Ui->Theme = UniXNUThemeDefault;
+++      }
+++    } else if (Ui->Theme == UniXNUThemePicker) {
+++      UniXNUUiPickerInit (Config, Ui);
+++      if (!UniXNUUiPickerIsActive (Ui)) {
+++        Ui->Theme = UniXNUThemeDefault;
+++      }
+++    }
+++    if ((Ui->Theme == UniXNUThemePicker) || (Ui->Theme == UniXNUThemeMinimal)) {
+++      Ui->Scale = 1;
+++    }
+++  }
+++  *PickerOut     = !IsTools && UniXNUUiPickerIsActive (Ui);
+++  *MinimalOut    = !IsTools && UniXNUUiMinimalIsActive (Ui);
+++  *GraphicalOut  = (*PickerOut) || (*MinimalOut);
+++  *FocusCountOut = (*GraphicalOut) ? (Config->EntryCount + 2) : Config->EntryCount;
+++}
+++
 ++STATIC BOOLEAN
 ++MenuRunSettings (
 ++  IN     UNIXNU_UI                      *Ui,
@@ -8912,13 +9578,21 @@ index 0e134ef..4504d50 100644
 ++  IN     EFI_ABSOLUTE_POINTER_PROTOCOL  *Touch OPTIONAL,
 ++  IN OUT BOOLEAN                        *TouchDown,
 ++  IN     BOOLEAN                        OpenedByKey
-++  )
-++{
++   )
++ {
++-  EFI_STATUS     Status;
++-  EFI_EVENT      Timer;
++-  EFI_EVENT      Events[2];
++-  UINTN          EventCount;
++-  UINTN          Signaled;
 ++  UINTN          OsEntryIdx[MINIMAL_MAX_OS];
 ++  UINTN          OsCount       = 0;
-++  UINTN          SelOsPos      = 0;
-++  UINTN          SelTimeoutIdx = 1;
-++  BOOLEAN        SelInvert     = Config->Invert;
+++  UINTN          SelOsPos      = 0; /* 0 = Last OS (remember_last), 1..OsCount = fixed OS */
+++  UINTN          FallbackOsPos = 0;
+++  UINTN          SelTimeoutIdx = 3; /* default highlight 10 s */
+++  UINT8          SelUiStyle    = (Config->Theme == UniXNUThemePicker)
+++                                   ? (UINT8)MINIMAL_UI_PICKER
+++                                   : (Config->Invert ? (UINT8)MINIMAL_UI_DARK : (UINT8)MINIMAL_UI_LIGHT);
 ++  BOOLEAN        OrigInvert    = Config->Invert;
 ++  INTN           FocusIdx      = OpenedByKey ? 0 : -1;
 ++  EFI_EVENT      Timer         = NULL;
@@ -8938,18 +9612,20 @@ index 0e134ef..4504d50 100644
 ++  for (UINTN i = 0; (i < Config->EntryCount) && (OsCount < MINIMAL_MAX_OS); ++i) {
 ++    if (IsAutoDefaultEntry (&Config->Entries[i])) {
 ++      if (i == Config->DefaultIndex) {
-++        SelOsPos = OsCount;
+++        FallbackOsPos = OsCount;
 ++      }
 ++      OsEntryIdx[OsCount++] = i;
 ++    }
 ++  }
+++  SelOsPos = Config->RememberLast ? 0 : (FallbackOsPos + 1);
 ++
-++  if ((OsCount == 0) || !UniXNUUiMinimalSettingsInit (Ui, OsCount)) {
+++  if ((OsCount == 0) || !UniXNUUiMinimalSettingsInit (Config, Ui, OsCount)) {
 ++    return FALSE;
 ++  }
 ++
 ++  ItemCount = UniXNUUiMinimalSettingsItemCount ();
 ++  if (ItemCount == 0) {
+++    UniXNUUiMinimalSettingsEnd ();
 ++    return FALSE;
 ++  }
 ++
@@ -8967,6 +9643,7 @@ index 0e134ef..4504d50 100644
 ++  }
 ++
 ++  if (EFI_ERROR (gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Timer))) {
+++    UniXNUUiMinimalSettingsEnd ();
 ++    return FALSE;
 ++  }
 ++  gBS->SetTimer (Timer, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (TICK_MS));
@@ -8990,7 +9667,7 @@ index 0e134ef..4504d50 100644
 ++        OsCount,
 ++        SelOsPos,
 ++        SelTimeoutIdx,
-++        SelInvert,
+++        SelUiStyle,
 ++        FocusIdx,
 ++        StatusText
 ++        );
@@ -9071,7 +9748,7 @@ index 0e134ef..4504d50 100644
 ++      }
 ++      StatusText = NULL;
 ++      if (Kind == MINIMAL_SET_OS) {
-++        if (Val < OsCount) {
+++        if (Val <= OsCount) {
 ++          SelOsPos    = Val;
 ++          NeedsRedraw = TRUE;
 ++        }
@@ -9081,23 +9758,31 @@ index 0e134ef..4504d50 100644
 ++          NeedsRedraw   = TRUE;
 ++        }
 ++      } else if (Kind == MINIMAL_SET_THEME) {
-++        SelInvert   = (Val != 0);
-++        NeedsRedraw = TRUE;
+++        if (Val < MINIMAL_THEME_COUNT) {
+++          SelUiStyle  = Val;
+++          NeedsRedraw = TRUE;
+++        }
 ++      } else if (Kind == MINIMAL_SET_BACK) {
 ++        break;
 ++      } else if (Kind == MINIMAL_SET_SAVE) {
-++        CONST CHAR8  *DefId = Config->Entries[OsEntryIdx[SelOsPos]].Id;
-++        EFI_STATUS   SaveSt = UniXNUConfigSavePrefs (
-++                                Config,
-++                                DefId,
-++                                (INTN)gMinimalTimeoutChoices[SelTimeoutIdx],
-++                                UniXNUUiMinimalGetLang (),
-++                                SelInvert
-++                                );
+++        BOOLEAN       SaveRemember = (SelOsPos == 0);
+++        UINTN         DefEntryIdx  = SaveRemember ? OsEntryIdx[FallbackOsPos] : OsEntryIdx[SelOsPos - 1];
+++        CONST CHAR8   *DefId       = Config->Entries[DefEntryIdx].Id;
+++        UNIXNU_THEME  SaveTheme    = (SelUiStyle == MINIMAL_UI_PICKER) ? UniXNUThemePicker : UniXNUThemeMinimal;
+++        BOOLEAN       SaveInvert   = (SelUiStyle == MINIMAL_UI_DARK) ? TRUE : FALSE;
+++        EFI_STATUS    SaveSt       = UniXNUConfigSavePrefs (
+++                                       Config,
+++                                       DefId,
+++                                       SaveRemember,
+++                                       (INTN)gMinimalTimeoutChoices[SelTimeoutIdx],
+++                                       SaveTheme,
+++                                       UniXNUUiMinimalGetLang (),
+++                                       SaveInvert
+++                                       );
 ++        if (!EFI_ERROR (SaveSt)) {
 ++          Saved      = TRUE;
 ++          StatusText = UniXNUUiMinimalSavedStr ();
-++          UniXNUUiMinimalSettingsDraw (Ui, Config, OsEntryIdx, OsCount, SelOsPos, SelTimeoutIdx, SelInvert, FocusIdx, StatusText);
+++          UniXNUUiMinimalSettingsDraw (Ui, Config, OsEntryIdx, OsCount, SelOsPos, SelTimeoutIdx, SelUiStyle, FocusIdx, StatusText);
 ++          gBS->Stall (600000);
 ++          break;
 ++        } else {
@@ -9110,12 +9795,44 @@ index 0e134ef..4504d50 100644
 ++
 ++  gBS->SetTimer (Timer, TimerCancel, 0);
 ++  gBS->CloseEvent (Timer);
+++  UniXNUUiMinimalSettingsEnd ();
 ++  if (!Saved) {
 ++    UniXNUUiMinimalSetInvert (OrigInvert);
-++  }
+ +  }
 ++  return Saved;
 ++}
-++
+ +
+-   if (RemainingMs >= 0) {
+--    UnicodeSPrint (
+--      Line,
+--      sizeof (Line),
+--      L"Booting %s in %u s",
+--      Config->Entries[Config->DefaultIndex].Title,
+--      (UINT32)((RemainingMs + 999) / 1000)
+--      );
+-+    if (Terminal) {
+-+      UnicodeSPrint (
+-+        Line,
+-+        sizeof (Line),
+-+        L"Entering recovery in %u s",
+-+        (UINT32)((RemainingMs + 999) / 1000)
+-+        );
+-+    } else {
+-+      UnicodeSPrint (
+-+        Line,
+-+        sizeof (Line),
+-+        L"Booting %s in %u s",
+-+        Config->Entries[TargetIndex].Title,
+-+        (UINT32)((RemainingMs + 999) / 1000)
+-+        );
+-+    }
+-   } else {
+-     UnicodeSPrint (Line, sizeof (Line), L"Select an entry");
+-   }
+-@@ -83,40 +118,101 @@ DrawCountdown (
+-   UniXNUUiDrawStatus (Ui, 0, Line);
+- }
+- 
  +STATIC
 - UINTN
 --UniXNUMenuRun (
@@ -9142,7 +9859,7 @@ index 0e134ef..4504d50 100644
  +  EFI_STATUS                     Status;
  +  EFI_EVENT                      Timer;
  +  EFI_EVENT                      Events[3];
-@@ -754,6 +1852,8 @@ index e3e4619..32e1838 100644
+@@ -754,6 +2005,8 @@ index e3e4619..32e1838 100644
  +  EFI_ABSOLUTE_POINTER_PROTOCOL  *Touch;
  +  BOOLEAN                        TouchDown;
  +  BOOLEAN                        Picker;
@@ -9151,23 +9868,23 @@ index 0e134ef..4504d50 100644
  +  UINTN                          FocusCount;
  +  UINTN                          Selected;
     UINTN          Previous;
-@@ -783,7 +1883,9 @@ index e3e4619..32e1838 100644
+@@ -783,7 +2036,9 @@ index e3e4619..32e1838 100644
  +
  +  Count             = Config->EntryCount;
  +  Picker            = !IsTools && UniXNUUiPickerIsActive (Ui);
 -+  FocusCount        = Picker ? (Count + 1) : Count;
 ++  Minimal           = !IsTools && UniXNUUiMinimalIsActive (Ui);
 ++  Graphical         = Picker || Minimal;
-++  FocusCount        = Minimal ? (Count + 2) : (Picker ? (Count + 1) : Count);
+++  FocusCount        = Graphical ? (Count + 2) : Count;
  +  Selected          = Config->DefaultIndex;
  +  Touch             = NULL;
  +  TouchEvent        = 0;
-@@ -842,11 +1944,11 @@ index e3e4619..32e1838 100644
+@@ -842,11 +2097,11 @@ index e3e4619..32e1838 100644
     }
   
     RotateMs = Config->RotateSeconds * 1000;
 -@@ -124,17 +220,23 @@ UniXNUMenuRun (
-+@@ -124,17 +465,23 @@ UniXNUMenuRun (
++@@ -124,17 +514,23 @@ UniXNUMenuRun (
       RotateMs = DEFAULT_ROTATE_SEC * 1000;
     }
   
@@ -9176,7 +9893,7 @@ index 0e134ef..4504d50 100644
  +    Selected = CountdownTarget;
  +  }
  +
-@@ -862,7 +1964,7 @@ index e3e4619..32e1838 100644
+@@ -862,7 +2117,7 @@ index e3e4619..32e1838 100644
  -    HasInput ? L"Up/Down: select    Enter: boot    1-9: boot entry    Esc: stop timer"
  -             : L"No input device: the default entry boots when the timer ends"
  -    );
@@ -9185,12 +9902,12 @@ index 0e134ef..4504d50 100644
  +    UniXNUUiDrawStatus (
  +      Ui,
  +      1,
-@@ -873,14 +1975,14 @@ index e3e4619..32e1838 100644
+@@ -873,14 +2128,14 @@ index e3e4619..32e1838 100644
     if (Ui->Notice[0] != L'\0') {
       UniXNUUiDrawStatus (Ui, 2, Ui->Notice);
     }
 -@@ -149,23 +251,46 @@ UniXNUMenuRun (
-+@@ -149,23 +496,46 @@ UniXNUMenuRun (
++@@ -149,23 +545,46 @@ UniXNUMenuRun (
       (UINT32)RotateMs
       );
   
@@ -9202,34 +9919,34 @@ index 0e134ef..4504d50 100644
  +    //
  +    // Touch starts behind the drawn menu, on the countdown's time. The timer starts only afterwards, so no tick that
  +    // came due meanwhile goes ahead of a key pressed meanwhile.
-@@ -924,7 +2026,7 @@ index e3e4619..32e1838 100644
+@@ -924,7 +2179,7 @@ index e3e4619..32e1838 100644
   
     UserActive      = FALSE;
     RotateAccum     = 0;
 -@@ -174,11 +299,11 @@ UniXNUMenuRun (
-+@@ -174,11 +544,11 @@ UniXNUMenuRun (
++@@ -174,11 +593,11 @@ UniXNUMenuRun (
       INTN  Second = (RemainingMs < 0) ? -1 : (RemainingMs + 999) / 1000;
   
       if (Second != LastShownSecond) {
-@@ -938,7 +2040,7 @@ index e3e4619..32e1838 100644
+@@ -938,7 +2193,7 @@ index e3e4619..32e1838 100644
       if (EFI_ERROR (Status)) {
         break;
       }
 -@@ -188,10 +313,47 @@ UniXNUMenuRun (
-+@@ -188,10 +558,47 @@ UniXNUMenuRun (
++@@ -188,10 +607,47 @@ UniXNUMenuRun (
         if (RemainingMs > 0) {
           RemainingMs -= TICK_MS;
           if (RemainingMs <= 0) {
-@@ -988,7 +2090,7 @@ index e3e4619..32e1838 100644
+@@ -988,7 +2243,7 @@ index e3e4619..32e1838 100644
         }
   
         if (!UserActive && (RotateMs > 0) && (Count > 1)) {
 -@@ -201,29 +363,66 @@ UniXNUMenuRun (
-+@@ -201,29 +608,109 @@ UniXNUMenuRun (
++@@ -201,29 +657,124 @@ UniXNUMenuRun (
             Selected    = (Selected + 1) % Count;
           }
         }
-@@ -1004,27 +2106,70 @@ index e3e4619..32e1838 100644
+@@ -1004,27 +2259,85 @@ index e3e4619..32e1838 100644
  +        continue;
  +      }
  +      TouchDown = TRUE;
@@ -9280,6 +9997,7 @@ index 0e134ef..4504d50 100644
 ++        if (Mact == MINIMAL_TAP_SETTINGS) {
 ++          BOOLEAN  WasSaved = MenuRunSettings (Ui, Config, Touch, &TouchDown, FALSE);
 ++          if (WasSaved) {
+++            MenuApplyTheme (Ui, Config, IsTools, &Picker, &Minimal, &Graphical, &FocusCount);
 ++            CountdownTarget = Config->DefaultIndex;
 ++            Selected        = Config->DefaultIndex;
 ++          }
@@ -9296,7 +10014,7 @@ index 0e134ef..4504d50 100644
 ++        }
 ++        Selected = (UINTN)Hit;
 ++      } else {
-++        enum picker_tap_act  Act = picker_resolve_tap ((pkr_u32)Selected, (int)Hit, (pkr_u32)Count);
+++        enum picker_tap_act  Act = picker_resolve_tap ((pkr_u32)Selected, (int)Hit, (pkr_u32)Count, (pkr_u32)(Count + 1));
 ++        if (Act == PICKER_TAP_NONE) {
 ++          continue;
 ++        }
@@ -9306,6 +10024,20 @@ index 0e134ef..4504d50 100644
 ++        CountdownTerminal = FALSE;
 ++        if (Act == PICKER_TAP_LANG) {
 ++          UniXNUUiPickerToggleLang (Ui, Config, Selected);
+++          LastShownSecond = -2;
+++          continue;
+++        }
+++        if (Act == PICKER_TAP_SETTINGS) {
+++          BOOLEAN  WasSaved = MenuRunSettings (Ui, Config, Touch, &TouchDown, FALSE);
+++          if (WasSaved) {
+++            MenuApplyTheme (Ui, Config, IsTools, &Picker, &Minimal, &Graphical, &FocusCount);
+++            CountdownTarget = Config->DefaultIndex;
+++            Selected        = Config->DefaultIndex;
+++          }
+++          UniXNUUiDrawFrame (Ui, Config);
+++          for (Index = 0; Index < FocusCount; Index++) {
+++            UniXNUUiDrawEntry (Ui, Config, Index, Index == Selected);
+++          }
 ++          LastShownSecond = -2;
 ++          continue;
 ++        }
@@ -9319,7 +10051,7 @@ index 0e134ef..4504d50 100644
  +    } else if ((KeyEvent != 0) && (Signaled == KeyEvent)) {
         if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
           continue;
-@@ -1043,7 +2188,7 @@ index e3e4619..32e1838 100644
+@@ -1043,7 +2356,7 @@ index e3e4619..32e1838 100644
  -        Selected    = Config->DefaultIndex;
  +        UserActive        = TRUE;
  +        RemainingMs       = -1;
@@ -9328,16 +10060,16 @@ index 0e134ef..4504d50 100644
  +        CountdownTerminal = FALSE;
  +      } else if (RemainingMs >= 0) {
  +        RemainingMs       = -1;
-@@ -1064,7 +2209,7 @@ index e3e4619..32e1838 100644
+@@ -1064,7 +2377,7 @@ index e3e4619..32e1838 100644
         } else if ((Key.UnicodeChar >= L'1') && (Key.UnicodeChar <= L'9') && ((UINTN)(Key.UnicodeChar - L'1') < Count)) {
           Selected = Key.UnicodeChar - L'1';
           UniXNULog ("menu: key %c, booting %u", Key.UnicodeChar, (UINT32)Selected);
 -@@ -231,6 +430,11 @@ UniXNUMenuRun (
-+@@ -231,6 +718,29 @@ UniXNUMenuRun (
++@@ -231,6 +782,30 @@ UniXNUMenuRun (
         } else if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||
                    (Key.UnicodeChar == L' ') || (Key.ScanCode == SCAN_RIGHT) || (Key.ScanCode == SCAN_SUSPEND))
         {
-@@ -1072,11 +2217,29 @@ index e3e4619..32e1838 100644
+@@ -1072,11 +2385,30 @@ index e3e4619..32e1838 100644
  +          UniXNUUiPickerToggleLang (Ui, Config, Selected);
  +          LastShownSecond = -2;
  +          continue;
@@ -9347,9 +10079,10 @@ index 0e134ef..4504d50 100644
 ++          LastShownSecond = -2;
 ++          continue;
 ++        }
-++        if (Minimal && (Selected == Count + 1)) {
+++        if (Graphical && (Selected == Count + 1)) {
 ++          BOOLEAN  WasSaved = MenuRunSettings (Ui, Config, Touch, &TouchDown, TRUE);
 ++          if (WasSaved) {
+++            MenuApplyTheme (Ui, Config, IsTools, &Picker, &Minimal, &Graphical, &FocusCount);
 ++            CountdownTarget = Config->DefaultIndex;
 ++            Selected        = Config->DefaultIndex;
 ++          }
@@ -9364,29 +10097,29 @@ index 0e134ef..4504d50 100644
           break;
         }
 -@@ -244,9 +448,22 @@ UniXNUMenuRun (
-+@@ -244,9 +754,22 @@ UniXNUMenuRun (
++@@ -244,9 +819,22 @@ UniXNUMenuRun (
   
     gBS->SetTimer (Timer, TimerCancel, 0);
     gBS->CloseEvent (Timer);
-@@ -1099,7 +2262,7 @@ index e3e4619..32e1838 100644
+@@ -1099,7 +2431,7 @@ index e3e4619..32e1838 100644
   //
   // The Tools submenu reuses the ordinary menu loop against a temporary config
   // whose entries are the installed menu plugins plus a leading Back entry. The
 -@@ -365,7 +582,7 @@ UniXNUMenuRunTools (
-+@@ -365,7 +888,7 @@ UniXNUMenuRunTools (
++@@ -365,7 +953,7 @@ UniXNUMenuRunTools (
     CopyMem (SavedNotice, Ui->Notice, sizeof (SavedNotice));
     Ui->Notice[0] = L'\0';
     for ( ; ;) {
-@@ -1108,7 +2271,7 @@ index e3e4619..32e1838 100644
+@@ -1108,7 +2440,7 @@ index e3e4619..32e1838 100644
       if ((Selected == 0) || (Selected > PluginCount)) {
         break;
       }
 -@@ -403,19 +620,38 @@ Done:
-+@@ -403,19 +926,38 @@ Done:
++@@ -403,19 +991,38 @@ Done:
   
   BOOLEAN
   UniXNUMenuConfirm (
-@@ -1151,14 +2314,14 @@ index e3e4619..32e1838 100644
+@@ -1151,14 +2483,14 @@ index e3e4619..32e1838 100644
  +  *Choice   = 0;
  +  Touch     = NULL;
  +  TouchDown = FALSE;
@@ -9399,33 +10132,11 @@ index 0e134ef..4504d50 100644
       return FALSE;
     }
 -@@ -428,39 +664,118 @@ UniXNUMenuConfirm (
-+@@ -428,39 +970,130 @@ UniXNUMenuConfirm (
++@@ -428,39 +1035,130 @@ UniXNUMenuConfirm (
   
     UnicodeSPrint (Line, sizeof (Line), L"%s", Entry->Confirm);
     UniXNUUiDrawStatus (Ui, 0, Line);
-@@ -1182,8 +2345,8 @@ index e3e4619..32e1838 100644
- +  }
- +  if (Touch != NULL) {
- +    Touch->Reset (Touch, FALSE);
--   }
-- 
-++  }
-++
- +  Timer  = NULL;
- +  Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Timer);
- +  if (EFI_ERROR (Status)) {
-@@ -1193,8 +2356,8 @@ index e3e4619..32e1838 100644
- +  if (EFI_ERROR (Status)) {
- +    gBS->CloseEvent (Timer);
- +    return FALSE;
--+  }
--+
-+   }
-+ 
- +  EventCount = 0;
- +  KeyEvent   = 0;
- +  TouchEvent = 0;
-@@ -1220,7 +2383,7 @@ index e3e4619..32e1838 100644
+@@ -1220,7 +2552,7 @@ index e3e4619..32e1838 100644
  -      UniXNUUiDrawStatus (Ui, 1, L"");
  +    if (NeedsRedraw) {
  +      if (Items > 0) {
@@ -9434,30 +10145,7 @@ index 0e134ef..4504d50 100644
  +        UnicodeSPrint (Line, sizeof (Line), L"<  %s  >", (Shown + 1 == Items) ? CancelStr : Entry->ConfirmTitles[Shown]);
  +        UniXNUUiDrawStatus (Ui, 1, Line);
  +      } else {
-@@ -1233,18 +2396,18 @@ index e3e4619..32e1838 100644
- -      return FALSE;
- +    if (EFI_ERROR (MenuWait (EventCount, Events, &Signaled))) {
- +      break;
--+    }
--+
-+     }
-+ 
-+-    if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
- +    if (Signaled == 0) {
- +      IdleMs += TICK_MS;
- +      if (IdleMs >= IdleLimitMs) {
- +        UniXNULog ("menu: confirmation timed out, cancelled");
- +        break;
- +      }
--+      continue;
-+       continue;
-      }
-  
---    if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
- +    if ((TouchEvent != 0) && (Signaled == TouchEvent)) {
- +      EFI_ABSOLUTE_POINTER_STATE  Pt;
- +      if (EFI_ERROR (Touch->GetState (Touch, &Pt))) {
-@@ -1256,8 +2419,20 @@ index e3e4619..32e1838 100644
+@@ -1256,8 +2588,20 @@ index e3e4619..32e1838 100644
  +        continue;
  +      }
  +      TouchDown = TRUE;
@@ -9480,29 +10168,16 @@ index 0e134ef..4504d50 100644
  +      ZeroMem (&Key, sizeof (Key));
  +      if (Za == PICKER_CFM_PREV) {
  +        Key.ScanCode = SCAN_UP;
-@@ -1269,9 +2444,9 @@ index e3e4619..32e1838 100644
- +        Key.ScanCode = SCAN_ESC;
- +      }
- +    } else if ((KeyEvent == 0) || EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
--       continue;
--     }
-- 
-++      continue;
-++    }
-++
- +    IdleMs = 0;
- +
-      if (Items > 0) {
-@@ -1289,7 +2464,7 @@ index e3e4619..32e1838 100644
+@@ -1289,7 +2633,7 @@ index e3e4619..32e1838 100644
           continue;
         }
       }
 -@@ -468,16 +783,21 @@ UniXNUMenuConfirm (
-+@@ -468,16 +1101,21 @@ UniXNUMenuConfirm (
++@@ -468,16 +1166,21 @@ UniXNUMenuConfirm (
       if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED)) {
         if (Items > 0) {
           if (Shown + 1 == Items) {
-@@ -1315,39 +2490,49 @@ index e3e4619..32e1838 100644
+@@ -1315,39 +2659,49 @@ index e3e4619..32e1838 100644
  +  return Confirmed;
   }
  diff --git a/package/UniXNUPkg/Library/UniXNULib/Ui.c b/package/UniXNUPkg/Library/UniXNULib/Ui.c
@@ -9559,7 +10234,7 @@ index 0e134ef..4504d50 100644
  +  if (UniXNUUiPickerIsActive (Ui)) {
  +    UniXNUUiPickerDrawFrame (Ui, Config);
  +    return;
-@@ -1356,10 +2541,15 @@ index 30cbb96..ef206f2 100644
+@@ -1356,10 +2710,15 @@ index 30cbb96..ef206f2 100644
     if (Ui->Theme == UniXNUThemeOcLike) {
       UniXNUUiOcLikeDrawFrame (Ui, Config);
       return;
@@ -9576,7 +10251,7 @@ index 0e134ef..4504d50 100644
  +  if (UniXNUUiPickerIsActive (Ui)) {
  +    UniXNUUiPickerDrawEntry (Ui, Config, Index, Selected);
  +    return;
-@@ -1368,10 +2558,15 @@ index 30cbb96..ef206f2 100644
+@@ -1368,10 +2727,15 @@ index 30cbb96..ef206f2 100644
     if (Index >= Ui->VisibleRows) {
       return;
     }
@@ -9593,7 +10268,7 @@ index 0e134ef..4504d50 100644
  +  if (UniXNUUiPickerIsActive (Ui)) {
  +    UniXNUUiPickerDrawStatus (Ui, Line, Text);
  +    return;
-@@ -1381,14 +2576,15 @@ index 30cbb96..ef206f2 100644
+@@ -1381,14 +2745,15 @@ index 30cbb96..ef206f2 100644
       UniXNUUiOcLikeDrawStatus (Ui, Line, Text);
       return;
  diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
@@ -9611,7 +10286,7 @@ index 0e134ef..4504d50 100644
     Volume.c
  +  ErhaiBootBridge.c
  +  ErhaiTouch.c
-@@ -1411,7 +2607,7 @@ index 2128590..e35ae48 100644
+@@ -1411,7 +2776,7 @@ index 2128590..e35ae48 100644
     MemoryAllocationLib
     PcdLib
     PrintLib
@@ -9620,7 +10295,7 @@ index 0e134ef..4504d50 100644
     gEfiFileInfoGuid                ## CONSUMES
     gFdtTableGuid                   ## SOMETIMES_CONSUMES ## SOMETIMES_PRODUCES
     gLinuxEfiInitrdMediaGuid        ## SOMETIMES_PRODUCES
-@@ -1419,3 +2615,358 @@ index 2128590..e35ae48 100644
+@@ -1419,3 +2784,358 @@ index 2128590..e35ae48 100644
     gUniXNUBlockSliceGuid        ## SOMETIMES_PRODUCES
   
   [Protocols]
@@ -11069,10 +11744,10 @@ index 0000000..5621626
 +    raise SystemExit(main())
 diff --git a/tools/gen-minimal-assets.py b/tools/gen-minimal-assets.py
 new file mode 100644
-index 0000000..9323d86
+index 00000000..eac6c9af
 --- /dev/null
 +++ b/tools/gen-minimal-assets.py
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,400 @@
 +#!/usr/bin/env python3
 +# SPDX-License-Identifier: BSD-2-Clause-Patent
 +"""Deterministically generate firmware/boot-manager/generated/MinimalAssets.h.
@@ -11136,6 +11811,8 @@ index 0000000..9323d86
 +    ("MINIMAL_STR_SET_SAVED",       "Saved",                      "已保存"),
 +    ("MINIMAL_STR_SET_SAVE_ERR",    "Save failed",                "保存失败"),
 +    ("MINIMAL_STR_SET_SEC_SUF",     " s",                         " 秒"),
++    ("MINIMAL_STR_SET_LAST_OS",     "Last OS",                    "上次启动"),
++    ("MINIMAL_STR_SET_PICKER",      "Picker",                     "Picker 模式"),
 +]
 +
 +# Extra CJK characters kept in LG tier for custom OS entry titles.
