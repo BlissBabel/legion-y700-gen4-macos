@@ -52,7 +52,34 @@ DRIVER_RE = re.compile(rb"org\.erhai\.driver\.[A-Za-z0-9_]+")
 
 # User-tunable profile boot-arg keys: matched by key presence + dedicated format/safety range
 # validation rather than brittle exact default value equality (allows regional Wi-Fi country,
-# safer higher audio attenuation >= 107, 12 GB RAM reserve tuning, DP/SDHC/DPU mode selection).
+# audio attenuation >= 53 with HAGC RMS or >= 107 open-loop, 12 GB RAM reserve tuning, DP/SDHC/DPU mode selection).
+AW88461_HAGC_RMS_MARKER = b"EldenAw88461: stereo running, hagc=rms"
+
+
+def _kernel_payload_slice(blob: bytes) -> bytes:
+    """Slice BOOT.BIN to the Mach-O MH_FILESET kernelcollection payload when present."""
+    pos = blob.find(b"\xcf\xfa\xed\xfe", 0, min(len(blob), 65536))
+    while pos >= 0 and pos + 32 <= len(blob):
+        _magic, _cpu, _sub, ftype, ncmds, _scmds, _fl, _r = struct.unpack_from("<IIIIIIII", blob, pos)
+        if ftype == 12:  # MH_FILESET
+            end = 0
+            off = pos + 32
+            for _ in range(ncmds):
+                if off + 8 > len(blob):
+                    break
+                cmd, csz = struct.unpack_from("<II", blob, off)
+                if csz < 8:
+                    break
+                if cmd == 0x19 and off + 56 <= len(blob):  # LC_SEGMENT_64
+                    foff, fsz = struct.unpack_from("<QQ", blob, off + 40)
+                    end = max(end, foff + fsz)
+                off += csz
+            if end > 0 and pos + end <= len(blob):
+                return blob[: pos + end]
+        pos = blob.find(b"\xcf\xfa\xed\xfe", pos + 4, min(len(blob), 65536))
+    return blob
+
+
 TUNABLE_PROFILE_BOOT_ARG_KEYS = frozenset({
     "sm8750-wifi-country",
     "elden-audio-atten",
@@ -671,12 +698,21 @@ def check_boot_bin(
         for dpu_s in token_map.get("sm8750-dpu-still", []):
             if dpu_s not in ("0", "1"):
                 errors.append(f"FORBIDDEN: unsupported sm8750-dpu-still={dpu_s} (only 0 or 1 allowed)")
-        for atten_raw in token_map.get("elden-audio-atten", []):
+        kc_audio_blob = _kernel_payload_slice(data)
+        has_hw_rms_agc = AW88461_HAGC_RMS_MARKER in kc_audio_blob
+        min_audio_atten = 53 if has_hw_rms_agc else 107
+        atten_floor_desc = "Hardware RMS AGC floor" if has_hw_rms_agc else "~-9 dB anti-burnout floor"
+        atten_list = token_map.get("elden-audio-atten", [])
+        if len(atten_list) > 1:
+            errors.append(
+                f"AUDIO SAFETY REDLINE: duplicate elden-audio-atten arguments ({', '.join(atten_list)})!"
+            )
+        for atten_raw in atten_list:
             try:
                 atten_v = int(atten_raw, 0)
-                if atten_v < 107 or atten_v > 255:
+                if atten_v < min_audio_atten or atten_v > 255:
                     errors.append(
-                        f"AUDIO SAFETY REDLINE: elden-audio-atten={atten_v} outside safe range 107..255 (~-9 dB anti-burnout floor)!"
+                        f"AUDIO SAFETY REDLINE: elden-audio-atten={atten_v} outside safe range {min_audio_atten}..255 ({atten_floor_desc})!"
                     )
             except ValueError:
                 errors.append(f"Unparseable elden-audio-atten={atten_raw}")
@@ -1166,16 +1202,27 @@ def check_boot_bin(
             amode_vals = [t.split("=", 1)[1] for t in tokens if t.startswith("elden-audio=")]
             if not amode_vals or amode_vals[0] not in ("1", "2"):
                 errors.append(f"AUDIO SAFETY REDLINE: require_elden_aw88461 profile must set elden-audio=1 or 2 (got {amode_vals})")
-            atten_vals = [t.split("=", 1)[1] for t in tokens if t.startswith("elden-audio-atten=")]
-            if atten_vals:
+            has_hw_rms_agc = AW88461_HAGC_RMS_MARKER in _kernel_payload_slice(data)
+            min_audio_atten = 53 if has_hw_rms_agc else 107
+            atten_floor_desc = "Hardware RMS AGC floor" if has_hw_rms_agc else "~-9 dB anti-burnout floor"
+            atten_vals = [t.split("=", 1)[1] for t in info["boot_args_tokens"] if t.startswith("elden-audio-atten=")]
+            if len(atten_vals) > 1:
+                errors.append(
+                    f"AUDIO SAFETY REDLINE: duplicate elden-audio-atten arguments ({', '.join(atten_vals)})!"
+                )
+            for atten_s in atten_vals:
                 try:
-                    atten_n = int(atten_vals[0], 0)
-                    if atten_n < 107:
+                    atten_n = int(atten_s, 0)
+                    if atten_n < min_audio_atten:
                         errors.append(
-                            f"AUDIO SAFETY REDLINE: elden-audio-atten={atten_n} < 107 (~-9 dB anti-burnout floor)!"
+                            f"AUDIO SAFETY REDLINE: elden-audio-atten={atten_n} < {min_audio_atten} ({atten_floor_desc})!"
+                        )
+                    elif atten_n > 255:
+                        errors.append(
+                            f"AUDIO SAFETY REDLINE: elden-audio-atten={atten_n} > 255 (outside safe range {min_audio_atten}..255)!"
                         )
                 except ValueError:
-                    errors.append(f"Unparseable elden-audio-atten={atten_vals[0]}")
+                    errors.append(f"Unparseable elden-audio-atten={atten_s}")
 
     # Track aw88461_speakers_dmic capture gate: elden-audio-mic=1 enables WCD9395 AMIC1+AMIC4
     # (BOB1+L15B, GPIO 101 reset retry; no VA-DMIC, no OnePlus ldoi2) and requires EldenAw88461.
@@ -1250,28 +1297,6 @@ def check_boot_bin(
     # - Scope SmartSens marker scan to the Mach-O MH_FILESET kernelcollection payload (excluding appended
     #   project.img APFS NOTICE/LICENSE prose); synthetic buffers without MH_FILESET scan the full buffer.
     # - elden-cam must be 0 or 1; 1 requires Sm8750Camera + EldenCameraGC08A8: marker.
-    def _kernel_payload_slice(blob: bytes) -> bytes:
-        pos = blob.find(b"\xcf\xfa\xed\xfe", 0, min(len(blob), 65536))
-        while pos >= 0 and pos + 32 <= len(blob):
-            _magic, _cpu, _sub, ftype, ncmds, _scmds, _fl, _r = struct.unpack_from("<IIIIIIII", blob, pos)
-            if ftype == 12:  # MH_FILESET
-                end = 0
-                off = pos + 32
-                for _ in range(ncmds):
-                    if off + 8 > len(blob):
-                        break
-                    cmd, csz = struct.unpack_from("<II", blob, off)
-                    if csz < 8:
-                        break
-                    if cmd == 0x19 and off + 56 <= len(blob):  # LC_SEGMENT_64
-                        foff, fsz = struct.unpack_from("<QQ", blob, off + 40)
-                        end = max(end, foff + fsz)
-                    off += csz
-                if end > 0 and pos + end <= len(blob):
-                    return blob[: pos + end]
-            pos = blob.find(b"\xcf\xfa\xed\xfe", pos + 4, min(len(blob), 65536))
-        return blob
-
     has_sm8750_cam = "org.erhai.driver.Sm8750Camera" in info["drivers"]
     kc_blob_board = _kernel_payload_slice(data)
     if "org.erhai.driver.Sm8750Dpu" in drivers_set and b"Tianma NT36532" in kc_blob_board:

@@ -386,7 +386,7 @@ id = 31
 workspace_ids = [33]
 severity = "P0"
 subsystem = "audio_aw88461"
-summary = "Dual AW88461 speaker bring-up must compile Aw88461.o only (never OnePlus Aw88261.o whose GPIO 72/73 I2C collides with elden LCD bias VSP/VSN), route Secondary MI2S SD1 (0x0700100A / 0x08001019), pin Lenovo aw882xx_acf.bin (9f2a14b4), and clamp hardware attenuation >= 107"
+summary = "Dual AW88461 speaker bring-up must compile Aw88461.o only (never OnePlus Aw88261.o whose GPIO 72/73 I2C collides with elden LCD bias VSP/VSN), route Secondary MI2S SD1 (0x0700100A / 0x08001019), pin Lenovo aw882xx_acf.bin (9f2a14b4), and clamp hardware attenuation >= 53 with on-chip Hardware RMS AGC (HAGCE=1, RMSE=1, hagc=rms) or >= 107 open-loop"
 enforcement = "automated_guard"
 guards = [
   "patch_invariants.py::check_aw88461_audio_patch",

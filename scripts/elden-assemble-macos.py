@@ -1990,8 +1990,8 @@ def compute_boot_args(
             raise ValueError(f"Invalid --gpu-ws-reserve-mib {gpu_ws_reserve_mib} (allowed 0..4096)")
         _override_arg("sm8750-gpu-mem-ws-reserve-mib", str(gpu_ws_reserve_mib))
     if audio_atten is not None:
-        if not (107 <= audio_atten <= 255):
-            raise ValueError(f"Invalid --audio-atten {audio_atten} (safety floor requires 107..255)")
+        if not (53 <= audio_atten <= 255):
+            raise ValueError(f"Invalid --audio-atten {audio_atten} (safety floor requires 53..255)")
         _override_arg("elden-audio-atten", str(audio_atten))
 
     guard_s = int(prof.get("boot_guard_s", 300))
@@ -1999,6 +1999,48 @@ def compute_boot_args(
     boot_args = " ".join(base_args + extra + tail)
     hidpi_portrait = "native-gop-display-rotate=90" not in extra
     return boot_args, mods, allow_aw, hidpi_portrait
+
+
+def reconcile_boot_args_for_hydrated_audio(
+    boot_args: str,
+    hydrated_out: Path,
+    *,
+    allow_aw: bool,
+    explicit_audio_atten: int | None = None,
+) -> str:
+    """Keep legacy open-loop prebuilt Aw88461.o (without hagc=rms) >= 107 automatically."""
+    if not allow_aw:
+        return boot_args
+    aw_obj = hydrated_out / "native-kexts/ErhaiAudio/Aw88461.o"
+    if not aw_obj.is_file():
+        return boot_args
+    if b"EldenAw88461: stereo running, hagc=rms" in aw_obj.read_bytes():
+        return boot_args
+    if explicit_audio_atten is not None and explicit_audio_atten < 107:
+        raise ValueError(
+            f"--audio-atten {explicit_audio_atten} < 107 requires Hardware RMS AGC Aw88461.o (hagc=rms); "
+            f"hydrated prebuilt {aw_obj} is legacy open-loop (allowed 107..255)"
+        )
+    out_tokens: list[str] = []
+    clamped_from: int | None = None
+    for tok in boot_args.split():
+        if tok.startswith("elden-audio-atten="):
+            try:
+                val = int(tok.split("=", 1)[1], 0)
+            except ValueError:
+                out_tokens.append(tok)
+                continue
+            if val < 107:
+                clamped_from = val
+                out_tokens.append("elden-audio-atten=110")
+                continue
+        out_tokens.append(tok)
+    if clamped_from is not None:
+        print(
+            f"    [INFO] Legacy open-loop Aw88461.o detected (no hagc=rms); "
+            f"clamped elden-audio-atten={clamped_from} -> 110 for prebuilt compatibility."
+        )
+    return " ".join(out_tokens)
 
 
 def prepare_sensor_pack_for_release(
@@ -2100,7 +2142,7 @@ def main() -> int:
     ap.add_argument("--no-toolbox", action="store_true", help="Skip preinstalling EldenToolbox.app into Data:/Applications")
     ap.add_argument("--wifi-country", default=None, help="Optional 2-letter Wi-Fi country code override (e.g. CN, US, JP)")
     ap.add_argument("--gpu-ws-reserve-mib", type=int, default=None, help="Optional GPU WindowServer reserve MiB (0..4096; e.g. 1024 on 12 GB RAM)")
-    ap.add_argument("--audio-atten", type=int, default=None, help="Optional AW88461 hardware attenuation (107..255, higher = quieter)")
+    ap.add_argument("--audio-atten", type=int, default=None, help="Optional AW88461 hardware attenuation (53..255 with HAGC RMS, 107..255 legacy open-loop; higher = quieter)")
     ap.add_argument("--strict-firmware-pins", action="store_true", help="Require exact registered SHA-256 pins (disable unlisted Lenovo PIL cert-chain auto-accept)")
     ap.add_argument("--verbose-boot", action="store_true")
     ap.add_argument("--skip-verify", action="store_true", help="Skip final scripts/verify_release.py check")
@@ -2208,6 +2250,9 @@ def main() -> int:
     hydrated_out = work / "out"
     print("==> [2/7] Hydrating verified prebuilt archives...")
     prebuilt_manifest = prebuilt_mod.hydrate_prebuilt(args.prebuilt, hydrated_out, cfg)
+    boot_args = reconcile_boot_args_for_hydrated_audio(
+        boot_args, hydrated_out, allow_aw=allow_aw, explicit_audio_atten=args.audio_atten
+    )
     rev_short = (prebuilt_manifest.get("upstream_commit") or "")[:12]
     if rev_short and not os.environ.get("PROJECT_REVISION"):
         os.environ["PROJECT_REVISION"] = rev_short

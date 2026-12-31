@@ -182,6 +182,16 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
             self.assertEqual(r.returncode, 0, f"Expected valid BOOT.BIN to pass: {r.stdout}\n{r.stderr}")
             self.assertIn("PASS:", r.stdout)
 
+            hagc_ok_img = _make_sparse_boot_bin(
+                tdir / "ok_hagc.bin",
+                boot_args_head=base_head.replace("elden-audio-atten=110", "elden-audio-atten=58"),
+                boot_args_adt=base_adt,
+                markers=base_markers + ("EldenAw88461: stereo running, hagc=rms",),
+            )
+            r_hagc = self._run_verify(hagc_ok_img)
+            self.assertEqual(r_hagc.returncode, 0, f"Expected hagc=rms atten=58 BOOT.BIN to pass: {r_hagc.stdout}\n{r_hagc.stderr}")
+            self.assertIn("PASS:", r_hagc.stdout)
+
             # Symlink to valid BOOT.BIN must also pass (not fail with symlink length)
             sym = tdir / "KNOWN_GOOD.BOOT.BIN"
             sym.symlink_to(ok_img)
@@ -197,6 +207,10 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
                 ("duplicate_sdhc", base_head + " elden-sdhc=1", base_adt, base_markers, "duplicate elden-sdhc"),
                 ("missing_sdhc", base_head, base_adt, tuple(m for m in base_markers if m != "EldenSdhc:"), "EldenSdhc:"),
                 ("low_atten", base_head.replace("elden-audio-atten=110", "elden-audio-atten=50"), base_adt, base_markers, "elden-audio-atten=50 < 107"),
+                ("open_loop_58", base_head.replace("elden-audio-atten=110", "elden-audio-atten=58"), base_adt, base_markers, "elden-audio-atten=58 < 107"),
+                ("spoof_bootarg_hagc", base_head.replace("elden-audio-atten=110", "elden-audio-atten=58 hagc=rms"), base_adt, base_markers, "elden-audio-atten=58 < 107"),
+                ("dup_atten", base_head + " elden-audio-atten=10", base_adt, base_markers, "duplicate elden-audio-atten"),
+                ("hagc_low_52", base_head.replace("elden-audio-atten=110", "elden-audio-atten=52"), base_adt, base_markers + ("EldenAw88461: stereo running, hagc=rms",), "elden-audio-atten=52 < 53"),
                 ("usb_bit1", base_head.replace("sm8750-usb-cold-steps=0x15", "sm8750-usb-cold-steps=0x17"), base_adt, base_markers, "kStepRepeater"),
                 ("short_guard", base_head.replace("erhai-boot-guard=360", "erhai-boot-guard=60"), base_adt, base_markers, "too short"),
                 ("missing_haptics", base_head, base_adt, tuple(m for m in base_markers if m != "EldenHaptics:"), "EldenHaptics:"),

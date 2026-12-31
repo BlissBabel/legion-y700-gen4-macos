@@ -681,7 +681,7 @@ func validateBootBin(_ path: URL, expectedSha: String?) throws -> String {
         }
     }
 
-    // 6. Dual AW88461 audio redlines: marker + mode + elden-audio-atten >= 107 (~-9 dB floor)
+    // 6. Dual AW88461 audio redlines: marker + mode + elden-audio-atten (>= 53 with hagc=rms, else >= 107)
     let hasAudioDrv = containsAscii(data, "org.erhai.driver.ErhaiAudio") || containsAscii(data, "org.erhai.driver.ErhaiAudioOutput")
     let audioModes = tokenValues(tokens, prefix: "elden-audio=")
     let audioActive = hasAudioDrv || audioModes.contains(where: { $0 != "0" })
@@ -694,12 +694,22 @@ func validateBootBin(_ path: URL, expectedSha: String?) throws -> String {
         } else if audioModes.isEmpty && hasAudioDrv {
             throw OtaError.safetyCheckFailed("AUDIO SAFETY REDLINE: ErhaiAudio present without elden-audio=1 or 2")
         }
+        let kcAudioData = kernelPayloadSlice(data)
+        let hasHwRmsAgc = containsAscii(kcAudioData, "EldenAw88461: stereo running, hagc=rms")
+        let minAtten = hasHwRmsAgc ? 53 : 107
+        let floorDesc = hasHwRmsAgc ? "Hardware RMS AGC floor" : "~-9 dB anti-burnout floor"
         let attenVals = tokenValues(tokens, prefix: "elden-audio-atten=")
-        guard let attenRaw = attenVals.first, let attenN = parseIntAuto(attenRaw) else {
-            throw OtaError.safetyCheckFailed("AUDIO SAFETY REDLINE: missing/unparseable elden-audio-atten (require >= 107 anti-burnout floor)")
+        if attenVals.count > 1 {
+            throw OtaError.safetyCheckFailed("AUDIO SAFETY REDLINE: duplicate elden-audio-atten arguments (\(attenVals.joined(separator: ", ")))")
         }
-        if attenN < 107 {
-            throw OtaError.safetyCheckFailed("AUDIO SAFETY REDLINE: elden-audio-atten=\(attenN) < 107 (~-9 dB anti-burnout floor)!")
+        guard let attenRaw = attenVals.first, let attenN = parseIntAuto(attenRaw) else {
+            throw OtaError.safetyCheckFailed("AUDIO SAFETY REDLINE: missing/unparseable elden-audio-atten (require >= \(minAtten) \(floorDesc))")
+        }
+        if attenN < minAtten {
+            throw OtaError.safetyCheckFailed("AUDIO SAFETY REDLINE: elden-audio-atten=\(attenN) < \(minAtten) (\(floorDesc))!")
+        }
+        if attenN > 255 {
+            throw OtaError.safetyCheckFailed("AUDIO SAFETY REDLINE: elden-audio-atten=\(attenN) > 255 (outside safe range \(minAtten)..255)!")
         }
     }
 

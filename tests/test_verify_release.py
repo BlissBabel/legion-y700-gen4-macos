@@ -67,7 +67,10 @@ def build_synthetic_boot_bin(
         parts.append(bytes.fromhex(fw["vpu35_mbn_sha256"]))
         parts.append(fw["vpu35_mbn_name"].encode("ascii") + b"\x00")
     if prof.get("require_elden_aw88461"):
-        parts.append(b"EldenAw88461: stereo AW88461\x00")
+        if "v017" in profile_name:
+            parts.append(b"EldenAw88461: stereo running, hagc=rms\x00")
+        else:
+            parts.append(b"EldenAw88461: stereo AW88461\x00")
         parts.append(bytes.fromhex(fw["aw88461_acf_sha256"]))
     if "elden-charge-ctrl=1" in args_str.split():
         parts.append(b"EldenChargeLimit: enabled\x00")
@@ -1121,6 +1124,64 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             p.write_bytes(bad_atten)
             errs, _, _ = vr.check_boot_bin(p, self.cfg, "gpu_touch_wifi_usb_s4b6b_audio")
             self.assertTrue(any("elden-audio-atten=50 < 107" in e for e in errs))
+
+        # 5. v1.1.0-elden patch carries Hardware RMS AGC (kMinHardwareAtten=53u, kHagcRmsMask, hagc=rms)
+        v11_patch = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.1.0-elden")
+        self.assertEqual(vr.check_aw88461_audio_patch(v11_patch), [])
+        self.assertTrue(
+            any("hagc=rms" in e for e in vr.check_aw88461_audio_patch(v11_patch.replace("hagc=rms", "hagc=off"))),
+            "Stripping hagc=rms marker from Aw88461.cpp must fail check_aw88461_audio_patch",
+        )
+
+        # 6. Dual-mode binary gate: hagc=rms accepts atten=53/58 and blocks 52; open-loop blocks atten=53 (< 107)
+        v17_clean = build_synthetic_boot_bin(
+            self.cfg,
+            "gpu_touch_wifi_usb_v017_dpuflip",
+            extra_blobs=[
+                b"EldenDpFsa4480: started\x00",
+                b"sm8750-backlight\x00",
+                b"sm8750-touch\x00",
+                b"UCSI: power-only PD charger\x00",
+                b"long-edge device (power-only PD charger)\x00",
+            ],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            p_ok = td_p / "BOOT_HAGC_OK.BIN"
+            p_ok.write_bytes(v17_clean)
+            errs_ok, _, _ = vr.check_boot_bin(p_ok, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertEqual(errs_ok, [], errs_ok)
+
+            p_58 = td_p / "BOOT_HAGC_58.BIN"
+            p_58.write_bytes(v17_clean.replace(b"elden-audio-atten=53", b"elden-audio-atten=58"))
+            errs_58, _, _ = vr.check_boot_bin(p_58, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertEqual(errs_58, [], errs_58)
+
+            p_52 = td_p / "BOOT_HAGC_52.BIN"
+            p_52.write_bytes(v17_clean.replace(b"elden-audio-atten=53", b"elden-audio-atten=52"))
+            errs_52, _, _ = vr.check_boot_bin(p_52, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertTrue(any("elden-audio-atten=52 < 53" in e for e in errs_52), errs_52)
+
+            p_no_hagc = td_p / "BOOT_NO_HAGC_53.BIN"
+            p_no_hagc.write_bytes(v17_clean.replace(b"hagc=rms", b"hagc=off"))
+            errs_no_hagc, _, _ = vr.check_boot_bin(p_no_hagc, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertTrue(any("elden-audio-atten=53 < 107" in e for e in errs_no_hagc), errs_no_hagc)
+
+            # Spoofing bare 'hagc=rms' in boot-args must NOT downgrade the open-loop floor
+            p_spoof = td_p / "BOOT_SPOOF_HAGC.BIN"
+            p_spoof.write_bytes(
+                v17_clean
+                .replace(b"EldenAw88461: stereo running, hagc=rms", b"EldenAw88461: stereo running, hagc=off")
+                .replace(b"elden-audio-atten=53", b"elden-audio-atten=53 hagc=rms")
+            )
+            errs_spoof, _, _ = vr.check_boot_bin(p_spoof, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertTrue(any("elden-audio-atten=53 < 107" in e for e in errs_spoof), errs_spoof)
+
+            # Duplicate elden-audio-atten tokens must be blocked even if the first one looks safe
+            p_dup = td_p / "BOOT_DUP_ATTEN.BIN"
+            p_dup.write_bytes(v17_clean.replace(b"elden-audio-atten=53", b"elden-audio-atten=110 elden-audio-atten=10"))
+            errs_dup, _, _ = vr.check_boot_bin(p_dup, self.cfg, "gpu_touch_wifi_usb_v017_dpuflip")
+            self.assertTrue(any("duplicate elden-audio-atten" in e for e in errs_dup), errs_dup)
 
     def test_powerkey_prelock_defer_and_offconsole_invariants(self) -> None:
         """Pitfall #32: Plan A lock-first power-key defer/ack + OFFCONSOLE sync + mid-sleep screenIsLocked guard."""
@@ -3004,7 +3065,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             blob_tuned = (
                 blob10
                 .replace(b"sm8750-wifi-country=CN", b"sm8750-wifi-country=US")
-                .replace(b"elden-audio-atten=110", b"elden-audio-atten=115")
+                .replace(b"elden-audio-atten=53", b"elden-audio-atten=115")
                 .replace(b"sm8750-gpu-mem-ws-reserve-mib=1536", b"sm8750-gpu-mem-ws-reserve-mib=1024")
                 .replace(b"sm8750-dp=1", b"sm8750-dp=2")
                 .replace(b"elden-sdhc=2", b"elden-sdhc=1")

@@ -418,7 +418,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--existing-desktop-collection", type=Path, help="Reuse decompressed desktop_collection.bin")
     ap.add_argument("--wifi-country", default=None, help="Optional 2-letter Wi-Fi country code override (e.g. CN, US, JP)")
     ap.add_argument("--gpu-ws-reserve-mib", type=int, default=None, help="Optional GPU WindowServer reserve MiB (0..4096; e.g. 1024 on 12 GB RAM)")
-    ap.add_argument("--audio-atten", type=int, default=None, help="Optional AW88461 hardware attenuation (107..255, higher = quieter)")
+    ap.add_argument("--audio-atten", type=int, default=None, help="Optional AW88461 hardware attenuation (53..255 with HAGC RMS, 107..255 legacy open-loop; higher = quieter)")
     ap.add_argument("--strict-firmware-pins", action="store_true", help="Require exact registered SHA-256 pins (disable unlisted Lenovo PIL cert-chain auto-accept)")
     ap.add_argument("--verbose-boot", action="store_true")
     ap.add_argument("--skip-verify", action="store_true", help="Skip final scripts/verify_release.py check")
@@ -536,6 +536,9 @@ def main(argv: list[str] | None = None) -> int:
     hydrated_out = work / "out"
     print("==> [2/7] Hydrating verified prebuilt archives...")
     prebuilt_manifest = prebuilt_mod.hydrate_prebuilt(args.prebuilt, hydrated_out, cfg)
+    boot_args = shared_asm.reconcile_boot_args_for_hydrated_audio(
+        boot_args, hydrated_out, allow_aw=allow_aw, explicit_audio_atten=args.audio_atten
+    )
     rev_short = (prebuilt_manifest.get("upstream_commit") or "")[:12]
     if rev_short and not os.environ.get("PROJECT_REVISION"):
         os.environ["PROJECT_REVISION"] = rev_short

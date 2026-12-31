@@ -53,10 +53,10 @@ index 319d5d8f..e942991c 100644
 +    [stage, repo / 'drivers/soc/audio', source, drivers['INCLUDE']], defines=defines, descriptor=local / 'ErhaiAudioOutput.json')
 diff --git a/drivers/soc/audio/Aw88461.cpp b/drivers/soc/audio/Aw88461.cpp
 new file mode 100644
-index 00000000..478ab472
+index 00000000..d0ca5a30
 --- /dev/null
 +++ b/drivers/soc/audio/Aw88461.cpp
-@@ -0,0 +1,426 @@
+@@ -0,0 +1,428 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Dual Awinic AW88461 (PID 0x2308) SmartPA driver for Lenovo Legion Y700 Gen 4 (TB322FC / elden).
 +// SE9 I2C on GPIO 4/5 (0x34, 0x37) + Secondary MI2S SD1 on GPIO 121..124.
@@ -403,7 +403,7 @@ index 00000000..478ab472
 +        parkAll(ops);
 +        return false;
 +    }
-+    IOLog("EldenAw88461: stereo AW88461 (0x2308/0x2308) configured & muted, acf=%02x%02x%02x%02x, atten=%u (floor>=%u)\n",
++    IOLog("EldenAw88461: stereo AW88461 (0x2308/0x2308) configured & muted, hagc=rms, acf=%02x%02x%02x%02x, atten=%u (floor>=%u)\n",
 +          elden_aw88461_acf_digest_pin[0], elden_aw88461_acf_digest_pin[1],
 +          elden_aw88461_acf_digest_pin[2], elden_aw88461_acf_digest_pin[3],
 +          eldenAudioAtten(), kMinHardwareAtten);
@@ -442,12 +442,14 @@ index 00000000..478ab472
 +    // Detect register loss across s2idle state=3 power collapse and replay Lenovo ACF profile automatically.
 +    bool needReconfig = false;
 +    for (unsigned ch = 0; ch < 2u; ++ch) {
-+        uint16_t i2s = 0u, intm = 0u;
-+        if (!ops.read(ch, kRegI2sctrl1, i2s) || !ops.read(ch, kRegSysintm, intm)) {
++        uint16_t i2s = 0u, intm = 0u, ctl = 0u, daccfg1 = 0u;
++        if (!ops.read(ch, kRegI2sctrl1, i2s) || !ops.read(ch, kRegSysintm, intm) ||
++            !ops.read(ch, kRegSysctrl, ctl) || !ops.read(ch, kRegDaccfg1, daccfg1)) {
 +            parkAll(ops);
 +            return -1;
 +        }
-+        if (i2s != gExpectedI2s[ch] || intm != 0xffffu) {
++        if (i2s != gExpectedI2s[ch] || intm != 0xffffu ||
++            (ctl & kHagcRmsMask) != kHagcRmsMask || !isSafeDaccfg1(daccfg1)) {
 +            needReconfig = true;
 +            break;
 +        }
@@ -478,17 +480,17 @@ index 00000000..478ab472
 +    }
 +    gActiveAtten = atten;
 +    gRunning = true;
-+    IOLog("EldenAw88461: stereo running, SYSST=%04x/%04x, atten=%u\n", st[0], st[1], atten);
++    IOLog("EldenAw88461: stereo running, hagc=rms, SYSST=%04x/%04x, atten=%u\n", st[0], st[1], atten);
 +    return 0;
 +}
 +
 +}  // namespace erhai
 diff --git a/drivers/soc/audio/Aw88461Logic.h b/drivers/soc/audio/Aw88461Logic.h
 new file mode 100644
-index 00000000..f0cd0c41
+index 00000000..81a4b8fa
 --- /dev/null
 +++ b/drivers/soc/audio/Aw88461Logic.h
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,354 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Pure, host-testable register and power-sequencing logic for dual Awinic AW88461 (PID 0x2308)
 +// SmartPAs on Lenovo Legion Y700 Gen 4 (TB322FC / elden).
@@ -511,6 +513,10 @@ index 00000000..f0cd0c41
 +constexpr uint8_t kRegSysctrl  = 0x04u;
 +constexpr uint8_t kRegSysctrl2 = 0x05u;
 +constexpr uint8_t kRegI2sctrl1 = 0x06u;
++constexpr uint8_t kRegDaccfg1  = 0x09u;
++constexpr uint8_t kRegDaccfg2  = 0x0au;
++constexpr uint8_t kRegDaccfg3  = 0x0bu;
++constexpr uint8_t kRegDaccfg4  = 0x0cu;
 +constexpr uint8_t kRegNgctrl3  = 0x5eu;
 +
 +constexpr uint16_t kChipId        = 0x2308u;
@@ -519,9 +525,18 @@ index 00000000..f0cd0c41
 +constexpr uint16_t kBitPwdn       = 0x0001u;
 +constexpr uint16_t kBitAmppd      = 0x0002u;
 +constexpr uint16_t kBitHmute      = 0x0100u;
++constexpr uint16_t kBitHagce      = 0x0400u;
++constexpr uint16_t kBitRmse       = 0x0800u;
 +constexpr uint16_t kBitTxen       = 0x2000u;
 +constexpr uint16_t kBitUlsHmute   = 0x8000u;
++constexpr uint16_t kHagcRmsMask   = kBitHagce | kBitRmse; // 0x0c00: Hardware RMS AGC
 +constexpr uint16_t kParkedMask    = kBitPwdn | kBitAmppd | kBitHmute | kBitUlsHmute; // 0x8103
++
++constexpr uint16_t kDefaultDaccfg1 = 0x3940u; // RVTH=0x39, AVTH=0x40 (pre-VOL P0=2.482 W @ 8 ohm)
++constexpr uint16_t kDefaultDaccfg2 = 0x0030u; // ATTH=48 * 20.8 us = 0.998 ms
++constexpr uint16_t kDefaultDaccfg3 = 0x01e0u; // RTTH=480 * 20.8 us = 9.984 ms
++constexpr uint16_t kDefaultDaccfg4 = 0x0064u; // HOLDTH=100 * 1.33 ms = 133 ms
++constexpr uint16_t kMaxSafeAgcAvth = 0x60u;   // Cap RMS AGC AVTH <= 37.5% FS
 +
 +constexpr uint16_t kVolMask       = 0x03ffu;
 +constexpr uint16_t kMuteVol       = 0x03ffu; // 1023 = -96.23 dB (full mute)
@@ -532,13 +547,16 @@ index 00000000..f0cd0c41
 +constexpr uint16_t kSysstFaults     = 0x080au; // BIT(11) | BIT(3) | BIT(1) (sticky HW faults)
 +constexpr uint16_t kNgEnableBit     = 0x0001u;
 +
-+// Anti-burnout hardware attenuation ceiling (raw SYSCTRL2.VOL steps, ~0.094 dB/step):
-+// Stock Music profile is 11 (~-1.0 dB). Without ADSP IV-sense thermal/excursion protection,
-+// clamp hardware attenuation to >= 107 (11 + 96, ~-9 dB below stock) unconditionally,
-+// and default conservatively to 171 (11 + 160, ~-15 dB below stock).
++// Anti-burnout hardware attenuation ceiling (raw SYSCTRL2.VOL steps, ~0.0940625 dB/step):
++// Stock Music profile is 11 (-1.03 dB, managed by closed-source ADSP SKTune IV-sense).
++// With AW88461 on-chip Hardware RMS AGC enabled (SYSCTRL.HAGCE=1, RMSE=1, DACCFG1=0x3940),
++// continuous thermal RMS power after downstream VOL attenuation is hardware-clamped while allowing
++// natural transients: floor >= 53 (-4.99 dB: 3.15 W @ 8 ohm peak, <= 0.79 W @ 8 ohm continuous RMS),
++// default 80 (-7.52 dB) if boot-args omit elden-audio-atten. Legacy open-loop floor was 107.
 +constexpr uint16_t kProfileDefaultAtten  = 11u;
-+constexpr uint16_t kMinHardwareAtten     = 107u;
-+constexpr uint16_t kDefaultHardwareAtten = 171u;
++constexpr uint16_t kLegacyOpenLoopAtten  = 107u;
++constexpr uint16_t kMinHardwareAtten     = 53u;
++constexpr uint16_t kDefaultHardwareAtten = 80u;
 +constexpr uint16_t kFadeStep             = 64u;
 +
 +constexpr uint32_t kAcfMagic        = 0x0a15f908u;
@@ -589,10 +607,20 @@ index 00000000..f0cd0c41
 +    return uint16_t(requested);
 +}
 +
++constexpr bool isSafeDaccfg1(uint16_t daccfg1) {
++    const uint16_t avth = uint16_t(daccfg1 & 0xffu);
++    const uint16_t rvth = uint16_t(daccfg1 >> 8);
++    return avth != 0u && avth <= kMaxSafeAgcAvth && rvth != 0u && rvth <= avth;
++}
++
 +constexpr uint16_t sanitizeProfileReg(uint16_t reg, uint16_t value) {
 +    if (reg == kRegSysintm) return 0xffffu;
-+    if (reg == kRegSysctrl) return uint16_t((value | kParkedMask) & ~kBitTxen);
++    if (reg == kRegSysctrl) return uint16_t((value | kParkedMask | kHagcRmsMask) & ~kBitTxen);
 +    if (reg == kRegSysctrl2) return uint16_t((value & ~kVolMask) | kMuteVol);
++    if (reg == kRegDaccfg1) return isSafeDaccfg1(value) ? value : kDefaultDaccfg1;
++    if (reg == kRegDaccfg2) return (value == 0u) ? kDefaultDaccfg2 : value;
++    if (reg == kRegDaccfg3) return (value == 0u) ? kDefaultDaccfg3 : value;
++    if (reg == kRegDaccfg4) return ((value & 0xffu) == 0u) ? kDefaultDaccfg4 : value;
 +    return value;
 +}
 +
@@ -642,6 +670,12 @@ index 00000000..f0cd0c41
 +    }
 +    if (!ops.write(ch, kRegId, kSoftResetVal)) return false;
 +    ops.sleepMs(2u);
++    if (!ops.write(ch, kRegDaccfg1, kDefaultDaccfg1) ||
++        !ops.write(ch, kRegDaccfg2, kDefaultDaccfg2) ||
++        !ops.write(ch, kRegDaccfg3, kDefaultDaccfg3) ||
++        !ops.write(ch, kRegDaccfg4, kDefaultDaccfg4)) {
++        return false;
++    }
 +    uint16_t expectedI2s = 0u;
 +    uint16_t profileTxen = 0u;
 +    bool sawI2s = false;
@@ -653,11 +687,13 @@ index 00000000..f0cd0c41
 +        if (!ops.write(ch, uint8_t(r), sanitizeProfileReg(r, raw))) return false;
 +    }
 +    if (!sawI2s) return false;
-+    uint16_t ctl = 0u, i2s = 0u, intm = 0u;
-+    if (!ops.read(ch, kRegSysctrl, ctl) || !ops.read(ch, kRegI2sctrl1, i2s) || !ops.read(ch, kRegSysintm, intm)) {
++    uint16_t ctl = 0u, i2s = 0u, intm = 0u, daccfg1 = 0u;
++    if (!ops.read(ch, kRegSysctrl, ctl) || !ops.read(ch, kRegI2sctrl1, i2s) ||
++        !ops.read(ch, kRegSysintm, intm) || !ops.read(ch, kRegDaccfg1, daccfg1)) {
 +        return false;
 +    }
-+    if ((ctl & kParkedMask) != kParkedMask || (ctl & kBitTxen) != 0u || i2s != expectedI2s || intm != 0xffffu) {
++    if ((ctl & kParkedMask) != kParkedMask || (ctl & kHagcRmsMask) != kHagcRmsMask ||
++        (ctl & kBitTxen) != 0u || i2s != expectedI2s || intm != 0xffffu || !isSafeDaccfg1(daccfg1)) {
 +        return false;
 +    }
 +    if (outExpectedI2s) *outExpectedI2s = expectedI2s;
@@ -728,12 +764,23 @@ index 00000000..f0cd0c41
 +    const uint16_t need = readyMaskForNoiseGate(ng);
 +    if (!pollSysst(ops, ch, need, 12u, outSysst, outFaulted)) return false;
 +
++    // Verify Hardware RMS AGC (HAGCE=1, RMSE=1) and DACCFG1 bounds BEFORE unmuting or ramping volume.
++    uint16_t preCtl = 0u, preDac1 = 0u;
++    if (!ops.read(ch, kRegSysctrl, preCtl) || !ops.read(ch, kRegDaccfg1, preDac1)) return false;
++    if ((preCtl & kHagcRmsMask) != kHagcRmsMask || !isSafeDaccfg1(preDac1)) return false;
++
 +    if (!updateBits(ops, ch, kRegSysctrl, kBitTxen | kBitHmute | kBitUlsHmute, profileTxen)) return false;
 +    if (!fadeVolume(ops, ch, kMuteVol, target, 150u)) return false;
 +
-+    uint16_t ctl = 0u, vol = 0u;
-+    if (!ops.read(ch, kRegSysctrl, ctl) || !ops.read(ch, kRegSysctrl2, vol)) return false;
-+    if ((ctl & kParkedMask) != 0u || (vol & kVolMask) != target) return false;
++    uint16_t ctl = 0u, vol = 0u, daccfg1 = 0u;
++    if (!ops.read(ch, kRegSysctrl, ctl) || !ops.read(ch, kRegSysctrl2, vol) ||
++        !ops.read(ch, kRegDaccfg1, daccfg1)) {
++        return false;
++    }
++    if ((ctl & kParkedMask) != 0u || (ctl & kHagcRmsMask) != kHagcRmsMask ||
++        (vol & kVolMask) != target || !isSafeDaccfg1(daccfg1)) {
++        return false;
++    }
 +    return true;
 +}
 +
@@ -866,7 +913,7 @@ index 8c45c80c..e747bbd9 100644
      if(first) memcpy(dst,fifo[rd],first*sizeof(fifo[0]));
      if(n>first) memcpy(dst+first*channels,fifo,(n-first)*sizeof(fifo[0]));
 diff --git a/drivers/soc/audio/ErhaiAudio.cpp b/drivers/soc/audio/ErhaiAudio.cpp
-index 48313c33..e21a048d 100644
+index 48313c33..a118e424 100644
 --- a/drivers/soc/audio/ErhaiAudio.cpp
 +++ b/drivers/soc/audio/ErhaiAudio.cpp
 @@ -11,7 +11,9 @@
@@ -1061,7 +1108,7 @@ index 48313c33..e21a048d 100644
      IOLockLock(lock);
      *shown=display;
      const bool there=sound!=kSm8750DpSoundNone;
-@@ -462,6 +514,11 @@ public:
+@@ -462,6 +514,12 @@ public:
      }
      bool start(IOService *provider) override {
          if(!IOService::start(provider)||service) return false;
@@ -1069,6 +1116,7 @@ index 48313c33..e21a048d 100644
 +        setProperty("EldenAudioAmp", "AW88461");
 +        setProperty("EldenAudioMode", uint64_t(eldenAudioMode()), 32);
 +        setProperty("EldenAudioAtten", uint64_t(eldenAudioAtten()), 32);
++        setProperty("EldenAudioHagc", "rms");
 +#endif
          lock=IOLockAlloc(); if(!lock) return false;
          static const Sm8750AdspClient client={linkState,receive};
@@ -1697,13 +1745,14 @@ index 85f00589..7f5cf8b7 100644
 +)
 diff --git a/drivers/soc/audio/tests/aw88461_host.cpp b/drivers/soc/audio/tests/aw88461_host.cpp
 new file mode 100644
-index 00000000..d7cd157e
+index 00000000..7174862f
 --- /dev/null
 +++ b/drivers/soc/audio/tests/aw88461_host.cpp
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,315 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
-+// Host unit tests for Aw88461Logic.h: attenuation ceiling, register sanitization,
-+// Noise-Gate SYSST mask, sticky fault abort, soft-reset configure, and pop-free fade stop.
++// Host unit tests for Aw88461Logic.h: Hardware RMS AGC (HAGCE=1, RMSE=1), DACCFG1..4 safety bounds,
++// attenuation ceiling, register sanitization, Noise-Gate SYSST mask, sticky fault abort,
++// soft-reset configure, and pop-free fade stop.
 +#include "../Aw88461Logic.h"
 +#include <cassert>
 +#include <cstdio>
@@ -1748,10 +1797,16 @@ index 00000000..d7cd157e
 +};
 +
 +int main() {
-+    // 1. Hardware attenuation anti-burnout floor clamp
++    // 1. Hardware attenuation anti-burnout floor clamp (Hardware RMS AGC floor = 53, default = 80)
++    assert(kMinHardwareAtten == 53u);
++    assert(kDefaultHardwareAtten == 80u);
++    assert(kLegacyOpenLoopAtten == 107u);
 +    assert(clampAttenuation(0) == kMinHardwareAtten);
 +    assert(clampAttenuation(11) == kMinHardwareAtten);
-+    assert(clampAttenuation(106) == kMinHardwareAtten);
++    assert(clampAttenuation(52) == kMinHardwareAtten);
++    assert(clampAttenuation(53) == 53u);
++    assert(clampAttenuation(58) == 58u);
++    assert(clampAttenuation(80) == 80u);
 +    assert(clampAttenuation(107) == 107u);
 +    assert(clampAttenuation(171) == 171u);
 +    assert(clampAttenuation(9999) == kMuteVol);
@@ -1765,10 +1820,22 @@ index 00000000..d7cd157e
 +    assert(!isAllowedProfileReg(0x70));
 +    assert(!isAllowedProfileReg(0xff));
 +
-+    // 3. Profile sanitization forces muted & powered-down state
++    // 3. Profile sanitization forces muted & powered-down state + Hardware RMS AGC (HAGCE=1, RMSE=1)
 +    assert(sanitizeProfileReg(kRegSysintm, 0x0000) == 0xffffu);
-+    assert(sanitizeProfileReg(kRegSysctrl, 0xf240) == uint16_t((0xf240u | kParkedMask) & ~kBitTxen));
++    assert(sanitizeProfileReg(kRegSysctrl, 0xf240) == uint16_t((0xf240u | kParkedMask | kHagcRmsMask) & ~kBitTxen));
++    assert((sanitizeProfileReg(kRegSysctrl, 0xf240) & kHagcRmsMask) == kHagcRmsMask);
 +    assert((sanitizeProfileReg(kRegSysctrl2, 0x000b) & kVolMask) == kMuteVol);
++    // Stock TB322FC DACCFG1..4 values pass verbatim; unsafe/zero thresholds clamp to Lenovo stock defaults
++    assert(sanitizeProfileReg(kRegDaccfg1, 0x3940) == 0x3940u);
++    assert(sanitizeProfileReg(kRegDaccfg1, 0x0000) == kDefaultDaccfg1);
++    assert(sanitizeProfileReg(kRegDaccfg1, 0x39ff) == kDefaultDaccfg1); // AVTH > 0x60 rejected
++    assert(sanitizeProfileReg(kRegDaccfg1, 0x5040) == kDefaultDaccfg1); // RVTH > AVTH rejected
++    assert(sanitizeProfileReg(kRegDaccfg2, 0x0030) == 0x0030u);
++    assert(sanitizeProfileReg(kRegDaccfg2, 0x0000) == kDefaultDaccfg2);
++    assert(sanitizeProfileReg(kRegDaccfg3, 0x01e0) == 0x01e0u);
++    assert(sanitizeProfileReg(kRegDaccfg3, 0x0000) == kDefaultDaccfg3);
++    assert(sanitizeProfileReg(kRegDaccfg4, 0x0064) == 0x0064u);
++    assert(sanitizeProfileReg(kRegDaccfg4, 0x0000) == kDefaultDaccfg4);
 +
 +    // 4. Noise-gate-aware SYSST ready mask & sticky fault classification
 +    assert(readyMaskForNoiseGate(0x0651) == 0x0211u); // NG enabled -> switching bit not required
@@ -1792,13 +1859,18 @@ index 00000000..d7cd157e
 +    assert(fake.softResetSeen[0]);
 +    assert(expI2s == 0x24e8 && txen == kBitTxen);
 +    assert((fake.regs[0][kRegSysctrl] & kParkedMask) == kParkedMask);
++    assert((fake.regs[0][kRegSysctrl] & kHagcRmsMask) == kHagcRmsMask);
++    assert(fake.regs[0][kRegDaccfg1] == kDefaultDaccfg1);
++    assert(fake.regs[0][kRegDaccfg2] == kDefaultDaccfg2);
++    assert(fake.regs[0][kRegDaccfg3] == kDefaultDaccfg3);
++    assert(fake.regs[0][kRegDaccfg4] == kDefaultDaccfg4);
 +    assert((fake.regs[0][kRegSysctrl2] & kVolMask) == kMuteVol);
 +
 +    // Reject eFuse register in profile
 +    const RegPair badProfile[] = {{0x74, 0x1234}};
 +    assert(!configureAmp(fake, 0, badProfile, 1, &expI2s, &txen));
 +
-+    // Normal start with attempted illegal atten=0 -> clamped to kMinHardwareAtten (107)
++    // Normal start with attempted illegal atten=0 -> clamped to kMinHardwareAtten (53), keeps HAGC RMS active
 +    fake.sysstSeq[0][0] = 0x0011; // PLL lock
 +    fake.sysstSeq[0][1] = 0x0211; // Boost ready (NG on)
 +    fake.sysstLen[0] = 2;
@@ -1808,14 +1880,16 @@ index 00000000..d7cd157e
 +    assert(!faulted && st == 0x0211u);
 +    assert((fake.regs[0][kRegSysctrl2] & kVolMask) == kMinHardwareAtten);
 +    assert((fake.regs[0][kRegSysctrl] & kBitTxen) == kBitTxen);
++    assert((fake.regs[0][kRegSysctrl] & kHagcRmsMask) == kHagcRmsMask);
 +    assert((fake.regs[0][kRegSysctrl] & kParkedMask) == 0u);
 +    assert(fake.volWrites[0].size() > 5); // monotonically faded in
 +
-+    // Pop-free stop checks 10ms mute settle + 1ms TXEN settle + parked state
++    // Pop-free stop checks 10ms mute settle + 1ms TXEN settle + parked state (preserving HAGC RMS bits)
 +    const unsigned sleepBefore = fake.totalSleepMs;
 +    assert(stopAmp(fake, 0, kMinHardwareAtten));
 +    assert(fake.totalSleepMs - sleepBefore >= 11u);
 +    assert((fake.regs[0][kRegSysctrl] & kParkedMask) == kParkedMask);
++    assert((fake.regs[0][kRegSysctrl] & kHagcRmsMask) == kHagcRmsMask);
 +    assert((fake.regs[0][kRegSysctrl] & kBitTxen) == 0u);
 +    assert((fake.regs[0][kRegSysctrl2] & kVolMask) == kMuteVol);
 +
@@ -1823,9 +1897,30 @@ index 00000000..d7cd157e
 +    fake.sysstIdx[0] = 0;
 +    fake.sysstSeq[0][0] = 0x0011 | 0x0008; // fault bit 3 set
 +    fake.sysstLen[0] = 1;
-+    assert(!startAmp(fake, 0, 171u, txen, &st, &faulted));
++    assert(!startAmp(fake, 0, 58u, txen, &st, &faulted));
 +    assert(faulted);
 +
++    // 6b. Start refuses BEFORE unmuting/fading if HAGC RMS bits or DACCFG1 bounds are invalid
++    const uint16_t savedCtl = fake.regs[0][kRegSysctrl];
++    fake.regs[0][kRegSysctrl] = uint16_t(savedCtl & ~kHagcRmsMask);
++    fake.sysstIdx[0] = 0;
++    fake.sysstSeq[0][0] = 0x0011;
++    fake.sysstSeq[0][1] = 0x0211;
++    fake.sysstLen[0] = 2;
++    const size_t volWritesBeforeHagc = fake.volWrites[0].size();
++    assert(!startAmp(fake, 0, 58u, txen, &st, &faulted));
++    assert(fake.volWrites[0].size() == volWritesBeforeHagc); // blocked while still muted
++    assert((fake.regs[0][kRegSysctrl] & (kBitHmute | kBitUlsHmute)) == (kBitHmute | kBitUlsHmute));
++
++    fake.regs[0][kRegSysctrl] = savedCtl;
++    fake.regs[0][kRegDaccfg1] = 0x39ffu; // AVTH > 0x60 unsafe
++    fake.sysstIdx[0] = 0;
++    fake.sysstLen[0] = 2;
++    const size_t volWritesBeforeDac = fake.volWrites[0].size();
++    assert(!startAmp(fake, 0, 58u, txen, &st, &faulted));
++    assert(fake.volWrites[0].size() == volWritesBeforeDac); // blocked while still muted
++    assert((fake.regs[0][kRegSysctrl] & (kBitHmute | kBitUlsHmute)) == (kBitHmute | kBitUlsHmute));
++    fake.regs[0][kRegDaccfg1] = kDefaultDaccfg1;
 +
 +    // 7. Runtime ACF v1 parser tests (synthetic 1792-byte stereo AW88461 ACF + negative rejection)
 +    auto buildSyntheticAcf = []() {
@@ -1883,8 +1978,6 @@ index 00000000..d7cd157e
 +        // Wrong chip name (aw88261)
 +        bad = valid; bad[68u + 4u + 4u] = uint8_t(0x32u); // '2'
 +        assert(!parseAcfProfile(bad.data(), bad.size(), parsed));
-+        // Helper: recompute inner byte-sum then outer descriptor CRC-8/MAXIM for ch0
-+        // so semantic-rejection cases pass integrity checks and actually reach the semantic guards.
 +        auto recomputeCh0Checksums = [](std::vector<uint8_t> &buf) {
 +            const uint32_t payloadOff = 256u;
 +            const uint32_t payloadLen = 64u + 4u * (kProfileRegCount + 1u);
@@ -1898,24 +1991,24 @@ index 00000000..d7cd157e
 +            buf[68u + 41u] = buf[68u + 42u] = buf[68u + 43u] = 0u;
 +        };
 +
-+        // Missing sentinel (with valid checksums -> exercises sentinel guard)
++        // Missing sentinel
 +        bad = valid; bad[256u + 64u + 4u * kProfileRegCount] = 0xfe;
 +        recomputeCh0Checksums(bad);
 +        assert(!parseAcfProfile(bad.data(), bad.size(), parsed));
-+        // Out-of-range eFuse register (0x74, with valid checksums -> exercises isAllowedProfileReg guard)
++        // Out-of-range eFuse register (0x74)
 +        bad = valid; bad[256u + 64u + 4u * 5u] = 0x74;
 +        recomputeCh0Checksums(bad);
 +        assert(!parseAcfProfile(bad.data(), bad.size(), parsed));
-+        // Bad SYSCTRL2 attenuation (0 instead of 11, with valid checksums -> exercises attenuation guard)
++        // Bad SYSCTRL2 attenuation (0 instead of 11)
 +        bad = valid; bad[256u + 64u + 4u * 2u + 2u] = 0u;
 +        recomputeCh0Checksums(bad);
 +        assert(!parseAcfProfile(bad.data(), bad.size(), parsed));
-+        // Corrupted entry CRC-8/MAXIM @ entry+40 (low byte or non-zero upper bytes) must be rejected
++        // Corrupted entry CRC-8/MAXIM @ entry+40
 +        bad = valid; bad[68u + 40u] ^= 0x01u;
 +        assert(!parseAcfProfile(bad.data(), bad.size(), parsed));
 +        bad = valid; bad[68u + 41u] = 0x01u;
 +        assert(!parseAcfProfile(bad.data(), bad.size(), parsed));
-+        // Corrupted inner reg-bin byte-sum @ payload+0 (with valid outer CRC-8) must be rejected
++        // Corrupted inner reg-bin byte-sum @ payload+0 (with valid outer CRC-8)
 +        bad = valid; bad[256u] ^= 0x01u;
 +        {
 +            const uint32_t payloadLen = 64u + 4u * (kProfileRegCount + 1u);
@@ -1926,7 +2019,8 @@ index 00000000..d7cd157e
 +        assert(!parseAcfProfile(bad.data(), bad.size(), parsed));
 +        // Truncated buffer
 +        assert(!parseAcfProfile(valid.data(), 64u, parsed));
-+        // Optional live stock ACF verification when ELDEN_ACF_PATH is set
++        // Optional live stock ACF verification when ELDEN_ACF_PATH is set:
++        // verifies parse + full stereo configure -> start(58) -> stop on real 2x74 Lenovo TB322FC registers!
 +        if (const char *p = std::getenv("ELDEN_ACF_PATH")) {
 +            FILE *fp = std::fopen(p, "rb");
 +            assert(fp != nullptr);
@@ -1937,6 +2031,25 @@ index 00000000..d7cd157e
 +            RegPair realParsed[2][kProfileRegCount] = {};
 +            assert(parseAcfProfile(real.data(), real.size(), realParsed));
 +            assert(realParsed[0][0].reg >= 0x03u && realParsed[1][0].reg >= 0x03u);
++
++            FakeAmp realAmp;
++            for (unsigned ch = 0; ch < 2u; ++ch) {
++                uint16_t eI2s = 0, pTx = 0, outSt = 0;
++                bool flt = false;
++                assert(configureAmp(realAmp, ch, realParsed[ch], kProfileRegCount, &eI2s, &pTx));
++                assert(realAmp.regs[ch][kRegDaccfg1] == 0x3940u);
++                assert(realAmp.regs[ch][kRegDaccfg2] == 0x0030u);
++                assert(realAmp.regs[ch][kRegDaccfg3] == 0x01e0u);
++                assert(realAmp.regs[ch][kRegDaccfg4] == 0x0064u);
++                assert((realAmp.regs[ch][kRegSysctrl] & kHagcRmsMask) == kHagcRmsMask);
++                realAmp.sysstSeq[ch][0] = 0x0011u;
++                realAmp.sysstSeq[ch][1] = 0x0211u;
++                realAmp.sysstLen[ch] = 2u;
++                assert(startAmp(realAmp, ch, 58u, pTx, &outSt, &flt));
++                assert(!flt && (realAmp.regs[ch][kRegSysctrl2] & kVolMask) == 58u);
++                assert((realAmp.regs[ch][kRegSysctrl] & kHagcRmsMask) == kHagcRmsMask);
++                assert(stopAmp(realAmp, ch, 58u));
++            }
 +        }
 +    }
 +    // Constant-time SHA-256 helper check
@@ -1948,7 +2061,7 @@ index 00000000..d7cd157e
 +        assert(!sameSha256(a, b));
 +    }
 +
-+    std::puts("PASS aw88461_host: all attenuation, fault, soft-reset, and fade-stop invariants verified");
++    std::puts("PASS aw88461_host: all HAGC RMS, attenuation, fault, soft-reset, and fade-stop invariants verified");
 +    return 0;
 +}
 diff --git a/drivers/soc/audio/tests/output_volume.cpp b/drivers/soc/audio/tests/output_volume.cpp

@@ -415,6 +415,9 @@ class DeviceOps:
         cfg_toml = tomllib.loads((elden_repo / "config/elden_config.toml").read_text(encoding="utf-8"))
         asm_mod = _load_mod("elden_assemble_macos", elden_repo / "scripts/elden-assemble-macos.py")
         boot_args, mods, allow_aw, hidpi_portrait = asm_mod.compute_boot_args(cfg_toml, self.cfg.profile, False)
+        _reconcile_audio = getattr(asm_mod, "reconcile_boot_args_for_hydrated_audio", None)
+        if _reconcile_audio is not None:
+            boot_args = _reconcile_audio(boot_args, hydrated_out, allow_aw=allow_aw)
 
         # check_assembly initialized this installer process with the embedded board and revision.
         import apfs_vm  # type: ignore

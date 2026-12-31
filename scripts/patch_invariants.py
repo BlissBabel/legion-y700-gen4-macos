@@ -238,29 +238,44 @@ def check_policy_sleep_transition_guard(patch_text: str) -> list[str]:
 
 
 def check_aw88461_audio_patch(patch_text: str) -> list[str]:
-    """Verify dual AW88461 + Secondary MI2S SD1 audio patch enforces anti-burnout attenuation >= 107,
+    """Verify dual AW88461 + Secondary MI2S SD1 audio patch enforces anti-burnout attenuation
+    (>= 53 with on-chip Hardware RMS AGC HAGCE=1|RMSE=1 + hagc=rms, or >= 107 legacy open-loop),
     sticky fault detection (0x080a), soft-reset recovery (0x55aa), and I2S Sink 0x0700100A / PRM 0x102."""
     errors: list[str] = []
     logic = _extract_patch_section(patch_text, "drivers/soc/audio/Aw88461Logic.h")
+    aw_cpp = _extract_patch_section(patch_text, "drivers/soc/audio/Aw88461.cpp")
+    uses_hw_rms_agc = bool(logic and "kHagcRmsMask" in logic)
     if not logic:
         errors.append("AUDIO PATCH REDLINE: missing drivers/soc/audio/Aw88461Logic.h in source patch")
     else:
-        for tok in (
+        req_toks = [
             "kChipId        = 0x2308u",
             "kSoftResetVal  = 0x55aau",
             "kSysstFaults     = 0x080au",
-            "kMinHardwareAtten     = 107u",
             "clampAttenuation(",
             "parseAcfProfile(",
             "sameSha256(",
-        ):
+        ]
+        if uses_hw_rms_agc:
+            req_toks.extend([
+                "kMinHardwareAtten     = 53u",
+                "kBitHagce      = 0x0400u",
+                "kBitRmse       = 0x0800u",
+                "kHagcRmsMask   = kBitHagce | kBitRmse",
+                "kDefaultDaccfg1 = 0x3940u",
+                "isSafeDaccfg1(",
+            ])
+        else:
+            req_toks.append("kMinHardwareAtten     = 107u")
+        for tok in req_toks:
             if tok not in logic:
                 errors.append(f"AUDIO PATCH REDLINE: Aw88461Logic.h missing {tok}")
-    aw_cpp = _extract_patch_section(patch_text, "drivers/soc/audio/Aw88461.cpp")
     if aw_cpp:
         for tok in ("loadRuntimeAcf(", "vnode_lookup("):
             if tok not in aw_cpp:
                 errors.append(f"AUDIO PATCH REDLINE: Aw88461.cpp missing runtime VFS ACF loader {tok}")
+        if uses_hw_rms_agc and "EldenAw88461: stereo running, hagc=rms" not in aw_cpp:
+            errors.append("AUDIO PATCH REDLINE: Aw88461.cpp missing 'EldenAw88461: stereo running, hagc=rms' binary gate marker for Hardware RMS AGC")
     aw_py = _extract_patch_section(patch_text, "drivers/soc/audio/aw-profile.py")
     if aw_py:
         if "elden_aw88461_acf_path" not in aw_py:
