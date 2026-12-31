@@ -33,7 +33,7 @@ class ContributorsTests(unittest.TestCase):
         self.assertFalse(update_contributors.add_credit(data, "testuser-1", "hw-test", "Verified microSD soak", "#34"))
         self.assertTrue(update_contributors.add_credit(data, "TestUser-1", "docs", "Added troubleshooting guide", "#40"))
 
-        user_entry = next(c for c in data["contributors"] if c["github"] == "TestUser-1")
+        user_entry = next(c for c in data["contributors"] if c.get("github") == "TestUser-1")
         self.assertEqual(user_entry["roles"], ["hw-test", "docs"])
         self.assertEqual(len(user_entry["highlights"]), 2)
         self.assertEqual(update_contributors.validate_data(data), [])
@@ -90,7 +90,7 @@ class ContributorsTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 current = tomllib.loads(toml_p.read_text(encoding='utf-8'))
                 self.assertEqual(update_contributors.validate_data(current), [])
-                return next(c for c in current['contributors'] if c['github'] == 'AutoTestUser')
+                return next(c for c in current['contributors'] if c.get('github') == 'AutoTestUser')
 
             entry = run('9001', '--docs title', [{'filename': 'docs/a.txt'}, {'filename': 'README.md'}])
             self.assertEqual(entry['roles'], ['docs'])
@@ -339,6 +339,25 @@ class ContributorsTests(unittest.TestCase):
             env["RUNNER_TEMP"] = str(td_path)
             proc = subprocess.run([node, str(harness_p)], env=env, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+
+    def test_community_name_only_contributor_roundtrip(self) -> None:
+        base = tomllib.loads((REPO_ROOT / "config/contributors.toml").read_text(encoding="utf-8"))
+        data = copy.deepcopy(base)
+        data["contributors"].append({
+            "name": "community.tester@example.com",
+            "roles": ["hw-test"],
+            "highlights": [{"summary": "Verified hardware matrix", "ref": ""}],
+        })
+        self.assertEqual(update_contributors.validate_data(data), [])
+        with tempfile.TemporaryDirectory() as td:
+            toml_p = Path(td) / "contributors.toml"
+            md_p = Path(td) / "CONTRIBUTORS.md"
+            toml_p.write_text(update_contributors.serialize_toml(data), encoding="utf-8")
+            self.assertEqual(update_contributors.main(["--toml", str(toml_p), "--md", str(md_p)]), 0)
+            rendered = md_p.read_text(encoding="utf-8")
+            self.assertIn("| 👤 | `community.tester@example.com` |", rendered)
+            self.assertNotIn("https://github.com/community.tester@example.com", rendered)
+            self.assertEqual(update_contributors.main(["--toml", str(toml_p), "--md", str(md_p), "--check"]), 0)
 
 
 if __name__ == "__main__":
