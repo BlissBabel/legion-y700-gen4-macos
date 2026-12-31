@@ -81,6 +81,13 @@ struct ShortcutButton<Content: View>: View {
 }
 
 struct ShortcutPad: View {
+    var right = false
+    private var shortcuts: [Shortcut] {
+        guard model.prefs.split else { return model.prefs.shortcuts }
+        return model.prefs.shortcuts.enumerated().compactMap { index, item in
+            index % 2 == (right ? 1 : 0) ? item : nil
+        }
+    }
     @ObservedObject var model: KeyboardState
     var body: some View {
         GeometryReader { geo in
@@ -89,7 +96,7 @@ struct ShortcutPad: View {
             let height = max(52, min(112, (geo.size.height - 16 - CGFloat(rows - 1) * 8) / CGFloat(rows)))
             ScrollView {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: columns), spacing: 8) {
-                    ForEach(model.prefs.shortcuts) { item in
+                    ForEach(shortcuts) { item in
                         ShortcutButton(model: model, shortcut: item) {
                             VStack(spacing: 3) {
                                 Text(item.name).font(.system(size: 16, weight: .medium))

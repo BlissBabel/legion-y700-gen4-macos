@@ -206,9 +206,9 @@ qdl -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml flash_stage2b_multib
 
 ### 8.1 怎么切换系统？
 - **3K 图形化开机选单（触控 + 按键双支持）**：
-  - 开机自动弹出 `3040×1904` 暗色中英双语大卡片菜单（也可在开机瞬间按住音量键强制呼出）。
-  - 若打包时传入了 `--touch-fw`（本机触控固件已安装到 `/EFI/UniXNU/touch.bin`），**直接轻点卡片选中、再点一次启动**，右上角/底部胶囊支持中英文切换、重启、关机与 Fastboot；未放触控固件时自动使用 **音量加/减选择、电源键确认**。
-  - **可选极简黑白主题（`theme = "minimal"`）**：在 `unixnu.toml` 的 `[ui]` 下设置 `theme = "minimal"`（可用 `invert = false` 白底黑字或 `invert = true` 黑底白字，同时兼容 `rotation = 90 | 270`），或生成菜单时传入 `--theme minimal [--invert] [--rotation 270] [--include-edl]`，即可切换为左对齐极简黑白 3K 触控界面，并支持点按右上角齿轮进入机内设置页修改默认启动系统、等待时间（3/5/8/10/15 秒）与白黑配色并经 TOML 校验后持久化写回 `unixnu.toml`（保留既有 `rotation` 等字段）。
+  - 开机自动弹出 `3040×1904` 暗色中英双语大卡片菜单（默认 10 秒倒计时，并默认开启 `remember_last = true` 自动记住上一次启动的系统于 `macos_nvram` 独立槽位 2；单系统仍保持 0 秒直进；也可在开机瞬间按住音量键强制呼出）。
+  - 若打包时传入了 `--touch-fw`（本机触控固件已安装到 `/EFI/UniXNU/touch.bin`），**直接轻点卡片选中、再点一次启动**，底部胶囊支持中英文切换、重启、关机与 Fastboot；未放触控固件时自动使用 **音量加/减选择、电源键确认**。
+  - **机内引导设置页与自选 UI 风格**：默认图标版（`theme = "picker"`）与极简黑白主题（`theme = "minimal"`）右上角均提供 **⚙ 齿轮按钮**，点按进入统一触控设置页，可自由选择第一启动位（**上次启动** / 固定系统）、等待时间（3/5/8/10/15 秒）与界面风格（**Picker 模式** / **白底黑字** / **黑底白字**），保存时经 TOML 校验并走 `.tmp`/`.bak` 容灾写回 `unixnu.toml`（保留既有 `rotation = 90 | 270` 等字段）且**当场热切换生效**。离线生成菜单也可通过 `--theme picker|minimal [--invert] [--rotation 270] [--no-remember-last] [--timeout 10] [--include-edl]` 预设。
 - **macOS 菜单栏免密一键切换（推荐）**：
   - 打开菜单栏 **EldenStatus** 弹窗底部的「**多系统切换**」区域，直接点选 **Android** / **Linux** / **启动菜单**（无需终端、无需 `sudo` 密码），弹窗可选择「立即重启」「稍后重启」或随时点击「取消切换」。
 - **命令行一键指定下次启动目标**（macOS 镜像内置 `/usr/local/bin/boot-switch`，Linux 侧按 7.3 安装后同样可用）：
@@ -218,7 +218,7 @@ qdl -s ufs <prog_firehose_ddr.elf> flash_gpt0_multiboot.xml flash_stage2b_multib
   sudo boot-switch next linux     # 下次重启进 Linux
   sudo boot-switch next menu      # 下次重启强制停留启动菜单（用于选 iPadOS / Windows 实验项等）
   ```
-- **修改默认启动项**：也可离线更新 `unixnu.toml`：`python3 scripts/elden_multiboot.py menu set-default <esp/EFI/UniXNU/unixnu.toml> macos`。
+- **修改默认启动项**：也可离线更新 `unixnu.toml`：`python3 scripts/elden_multiboot.py menu set-default <esp/EFI/UniXNU/unixnu.toml> macos`（设为固定系统，自动关闭 `remember_last`）或传 `last` 重新开启「记住上次启动的系统」。
 
 ---
 

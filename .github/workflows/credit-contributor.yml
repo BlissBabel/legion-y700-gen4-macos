@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: "Optional merged PR number to backfill (leave empty to scan recent 20 merged PRs)"
+        description: "Optional merged PR number to backfill (leave empty to scan recent 50 merged PRs)"
         required: false
         type: string
 
@@ -231,6 +231,10 @@ jobs:
           script: |
             const fs = require('fs');
             const path = require('path');
+            const { execFileSync } = require('child_process');
+
+            const RECENT_SCAN_PER_PAGE = 50;
+            const PUSH_MERGED_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
 
             const isEligiblePr = (pr) => {
               if (!pr || !pr.merged_at) return false;
@@ -247,6 +251,35 @@ jobs:
               if (isEligiblePr(pr)) {
                 byNumber.set(pr.number, pr);
               }
+            };
+
+            const loadExistingCreditKeys = async () => {
+              const { data: fileData } = await github.rest.repos.getContent({
+                ...context.repo,
+                path: 'config/contributors.toml',
+                ref: 'main',
+              });
+              if (!fileData || Array.isArray(fileData) || typeof fileData.content !== 'string') {
+                throw new Error('Unexpected repos.getContent response for config/contributors.toml');
+              }
+              const tomlText = Buffer.from(fileData.content, 'base64').toString('utf8');
+              const pyCode = [
+                'import json, sys, tomllib',
+                'data = tomllib.loads(sys.stdin.read())',
+                'keys = []',
+                'for c in data.get("contributors", []):',
+                '    user = str(c.get("github", "")).strip().lower()',
+                '    for h in c.get("highlights", []):',
+                '        ref = str(h.get("ref", "")).strip()',
+                '        if user and ref:',
+                '            keys.append(f"{user}:{ref}")',
+                'print(json.dumps(keys))',
+              ].join('\n');
+              const stdout = execFileSync('python3', ['-c', pyCode], {
+                input: tomlText,
+                encoding: 'utf8',
+              });
+              return new Set(JSON.parse(stdout));
             };
 
             if (context.eventName === 'workflow_dispatch') {
@@ -268,7 +301,7 @@ jobs:
                   base: 'main',
                   sort: 'updated',
                   direction: 'desc',
-                  per_page: 20,
+                  per_page: RECENT_SCAN_PER_PAGE,
                 });
                 for (const pr of closedPrs) {
                   collect(pr);
@@ -282,6 +315,7 @@ jobs:
               }
               if (context.sha) shaSet.add(context.sha);
 
+              const seenCommitPrNumbers = new Set();
               const fetchAssociated = async (sha) => {
                 const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
                   ...context.repo,
@@ -289,6 +323,7 @@ jobs:
                   per_page: 20,
                 });
                 for (const pr of prs) {
+                  if (pr && pr.number) seenCommitPrNumbers.add(pr.number);
                   collect(pr);
                 }
               };
@@ -300,28 +335,65 @@ jobs:
               // Guard against brief GitHub commit->PR indexing lag immediately after merge.
               const headMsg = String((context.payload.head_commit && context.payload.head_commit.message) || '');
               const match = headMsg.match(/^Merge pull request #([1-9][0-9]*)\b/m) || headMsg.match(/\(#([1-9][0-9]*)\)(?:\s|$)/);
-              if (byNumber.size === 0 && match && context.sha) {
+              const headPrNumber = match ? Number(match[1]) : null;
+              if (headPrNumber && !seenCommitPrNumbers.has(headPrNumber) && context.sha) {
                 await new Promise((resolve) => setTimeout(resolve, 3000));
                 await fetchAssociated(context.sha);
-                if (byNumber.size === 0) {
+                if (!seenCommitPrNumbers.has(headPrNumber)) {
                   try {
                     const { data: pr } = await github.rest.pulls.get({
                       ...context.repo,
-                      pull_number: Number(match[1]),
+                      pull_number: headPrNumber,
                     });
                     if (pr.merge_commit_sha === context.sha) {
+                      seenCommitPrNumbers.add(pr.number);
                       collect(pr);
                     }
                   } catch (err) {
-                    core.info(`Fallback pulls.get(#${match[1]}) skipped: ${err.message}`);
+                    core.info(`Fallback pulls.get(#${headPrNumber}) skipped: ${err.message}`);
                   }
                 }
               }
+
+              // Reconcile recently merged PRs so rapid merge bursts (evicted from single pending queue) self-heal.
+              const cutoffMs = Date.now() - PUSH_MERGED_LOOKBACK_MS;
+              const { data: recentClosedPrs } = await github.rest.pulls.list({
+                ...context.repo,
+                state: 'closed',
+                base: 'main',
+                sort: 'updated',
+                direction: 'desc',
+                per_page: RECENT_SCAN_PER_PAGE,
+              });
+              for (const pr of recentClosedPrs) {
+                const mergedMs = pr && pr.merged_at ? Date.parse(pr.merged_at) : NaN;
+                if (!Number.isFinite(mergedMs) || mergedMs < cutoffMs) continue;
+                collect(pr);
+              }
             }
 
-            const ordered = Array.from(byNumber.values()).sort((a, b) => a.number - b.number);
-            if (ordered.length === 0) {
+            if (byNumber.size === 0) {
               core.info('No eligible merged external PRs to credit.');
+              core.setOutput('has_candidates', 'false');
+              return;
+            }
+
+            let existingKeys = new Set();
+            try {
+              existingKeys = await loadExistingCreditKeys();
+            } catch (err) {
+              core.warning(`Pre-filter load of config/contributors.toml failed, falling back to full check: ${err.message}`);
+            }
+
+            const ordered = Array.from(byNumber.values())
+              .filter((pr) => !existingKeys.has(`${pr.user.login.toLowerCase()}:#${pr.number}`))
+              .sort((a, b) => {
+                const diff = Date.parse(a.merged_at) - Date.parse(b.merged_at);
+                return (Number.isFinite(diff) && diff !== 0) ? diff : (a.number - b.number);
+              });
+
+            if (ordered.length === 0) {
+              core.info(`All ${byNumber.size} eligible merged PR(s) are already credited in config/contributors.toml.`);
               core.setOutput('has_candidates', 'false');
               return;
             }
@@ -351,7 +423,7 @@ jobs:
 
             const outPath = path.join(process.env.RUNNER_TEMP, 'credit-merged-prs.json');
             fs.writeFileSync(outPath, JSON.stringify(records));
-            core.info(`Discovered ${records.length} candidate merged PR(s): ${records.map((r) => '#' + r.number).join(', ')}`);
+            core.info(`Discovered ${records.length} uncredited merged PR(s): ${records.map((r) => '#' + r.number).join(', ')}`);
             core.setOutput('has_candidates', 'true');
 
       - name: Checkout trusted main branch

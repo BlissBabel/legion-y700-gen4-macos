@@ -70,6 +70,7 @@ github = "LolveyRuby"
 roles = ["code"]
 highlights = [
   { summary = "外接实体键盘时暂停触控键盘自动弹出", ref = "#22" },
+  { summary = "feat(keyboard): 支持双拇指分体布局，统一布局切换并改进焦点显隐", ref = "#102" },
 ]
 
 [[contributors]]
@@ -100,6 +101,9 @@ highlights = [
   { summary = "feat(dpu): add external VIG2/VIG3 QSEED4 scaling and optional NV12 scanout (#38)", ref = "#94" },
   { summary = "fix(platform): dynamically report full physical DRAM size (12GB/16GB/24GB) via hw.memsize", ref = "#82" },
   { summary = "feat(display): expand UBWC 5.0-safe HiDPI/1x modes and shorten About product name", ref = "#79" },
+  { summary = "feat(status,diag): add Wi-Fi low-latency toggle and LoginWindow VirtualDisplay deadlock guard (Pitfall #157)", ref = "#57" },
+  { summary = "perf(wifi): lower DP MSI coalescing, double TX ring/BSD queue, and add traffic-aware bgscan control", ref = "#80" },
+  { summary = "feat(usb,power): support dual USB-C concurrent charging and short-edge device mode", ref = "#91" },
 ]
 
 [[contributors]]

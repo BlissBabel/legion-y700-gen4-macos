@@ -17,7 +17,7 @@ struct FocusPolicy<Element: Equatable> {
     enum Action { case show, hide, none }
     private var current: Element?
     private var dismissed: Element?
-    private var automatic = false
+    private(set) var automatic = false
     private var missed = 0
     private var timeouts = 0
 
@@ -78,6 +78,21 @@ struct FocusPolicy<Element: Equatable> {
     }
 }
 
+// Only a short press followed by release can dismiss a retained chat editor.
+struct EditorTap {
+    private var down: CGPoint?
+    mutating func start(_ point: CGPoint) { down = point }
+    mutating func cancel() { down = nil }
+    mutating func moved(_ point: CGPoint) {
+        if let down, hypot(point.x-down.x, point.y-down.y) > 12 { cancel() }
+    }
+    mutating func finish(_ point: CGPoint) -> Bool {
+        moved(point)
+        defer { cancel() }
+        return down != nil
+    }
+}
+
 /// Evaluates whether a screen click point belongs to the focused editor.
 /// Uses the element's AX frame (expanded by `margin`) when available, and otherwise falls back
 /// to an explicit AX hit-test callback. Never treats an unresolvable frame as a hit.
@@ -123,6 +138,13 @@ struct RetapTracker<Element: Equatable> {
         return candidate
     }
 
+    // A missing frame and a failed hit test do not prove an outside tap.
+    mutating func consumeOutside(_ candidate: Candidate, now: TimeInterval) -> Bool {
+        guard activeCandidate(now: now)?.seq == candidate.seq else { return false }
+        clear()
+        return true
+    }
+
     /// Validates an async probe result on the main actor before clearing dismissed state.
     /// Re-verifies sequence match, expiry, hit confirmation, and dismissed element identity.
     /// Never clears a newer pending click when an older probe completes late.
@@ -133,9 +155,11 @@ struct RetapTracker<Element: Equatable> {
             pending = nil
             return false
         }
-        guard hitEditor, policy.isDismissed(sampled) else { return false }
-        pending = nil
-        return true
+        guard hitEditor else { return false }
+        // Once an automatic editor was hit, a later frame change cannot turn it into an outside tap.
+        let reopen = policy.isDismissed(sampled)
+        if policy.automatic || reopen { pending = nil }
+        return reopen
     }
 }
 

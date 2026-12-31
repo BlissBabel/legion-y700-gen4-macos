@@ -235,6 +235,144 @@ class TestEldenWizardCore(unittest.TestCase):
             fetch_pb.assert_not_called()
             run_cmd_pc.assert_not_called()
 
+    def test_p1_a_read_9008_backup_allows_unexpanded_userdata_and_preserves_boot(self):
+        """P1-A: Unexpanded 3rd-party ROM userdata (sda1..sda15 intact, sda16 last_lba > last_usable)
+        must still back up LUN4 gpt_main4.bin and boot_{slot}.img while leaving state.gpt_main0 blank."""
+        import struct
+        import elden_gpt_carve as gpt
+        from _gpt_fixtures import make_gpt4, make_synthetic_android_v4_boot, make_synthetic_stock_lun0_gpt
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = wiz.WizardState(work_dir=td)
+            fh = root / "loader"
+            fh.write_bytes(make_loader())
+
+            # Build stock LUN0 GPT then push sda16 userdata last_lba past last_usable_lba (Issue #69)
+            stock_pri = bytearray(make_synthetic_stock_lun0_gpt())
+            info0 = gpt.inspect_lun0_gpt(bytes(stock_pri))
+            esz = info0["num_entries"] * info0["entry_size"]
+            p16_off = 2 * gpt.SECTOR_SIZE + 15 * gpt.GPT_ENTRY_SIZE
+            struct.pack_into("<Q", stock_pri, p16_off + 40, info0["last_usable_lba"] + 10000)
+            gpt._refresh_gpt_crc(stock_pri, 2 * gpt.SECTOR_SIZE, gpt.SECTOR_SIZE, esz)
+            # Construct matching backup GPT mirror
+            bak = bytearray(stock_pri[2 * gpt.SECTOR_SIZE : 6 * gpt.SECTOR_SIZE])
+            hdr = bytearray(stock_pri[gpt.SECTOR_SIZE : 2 * gpt.SECTOR_SIZE])
+            struct.pack_into("<QQ", hdr, 24, info0["backup_lba"], 1)
+            struct.pack_into("<Q", hdr, 72, info0["last_usable_lba"] + 1)
+            bak_blob = bak + hdr
+            gpt._refresh_gpt_crc(bak_blob, 0, 4 * gpt.SECTOR_SIZE, esz)
+
+            def fake_read(cmd, *, cwd, **kwargs):
+                if "0/0+6" in cmd:
+                    (cwd / "gpt_main0.bin").write_bytes(bytes(stock_pri))
+                    make_gpt4(cwd / "gpt_main4.bin", "a")
+                else:
+                    (cwd / "gpt_backup0.bin").write_bytes(bytes(bak_blob))
+                    (cwd / "boot_b_head.bin").write_bytes(bytes(4096))
+                    with (cwd / "boot_a.img").open("wb") as stream:
+                        stream.write(make_synthetic_android_v4_boot()[0])
+                        stream.truncate(96 << 20)
+
+            bdir = wiz.read_9008_backup(state, fh, slot="a", qdl="qdl", dry_run=False,
+                                        run=fake_read, progress=lambda *_: None)
+            meta = json.loads((bdir / "backup_meta.json").read_text(encoding="utf-8"))
+            self.assertFalse(meta["partition_overlap"])
+            self.assertIn("userdata 分区范围超出可用空间", meta["lun0_range_error"])
+            self.assertEqual(state.gpt_main0, "")
+            self.assertEqual(state.gpt_backup0, "")
+            self.assertEqual(Path(state.gpt_main4), bdir / "gpt_main4.bin")
+            self.assertEqual(Path(state.stock_boot), bdir / "boot_a.img")
+            self.assertTrue(Path(state.stock_boot).is_file())
+            self.assertEqual(state.slot, "a")
+
+    def test_p2_b_cli_tablet_installer_boot_rescue_and_oem_resign(self):
+        """P2-B: CLI flow_tablet_installer auto-rescues stock Android seed boot and supports
+        .259/.358 zero-downgrade OEM testkey resign without exiting to manual Stage A instructions."""
+        import struct
+        from _gpt_fixtures import make_gpt4, make_synthetic_android_v4_boot
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wd = root / "work"
+            bdir = wd / "backups/20261231-000001-orig"
+            bdir.mkdir(parents=True)
+            # 1. Local intact stock Android boot (~36 MiB) for rescue
+            stock_v4, _ = make_synthetic_android_v4_boot()
+            rescue = bdir / "boot_a.img"
+            with rescue.open("wb") as f:
+                f.write(stock_v4)
+                f.truncate(36 << 20)
+
+            # 2. Seedless macOS single UEFI boot selected as current boot_a.img
+            uefi_k = bytearray(8192)
+            uefi_k[56:60] = b"ARMd"
+            uefi_k[128 : 128 + len(b"UEFI SHIM armed")] = b"UEFI SHIM armed"
+            hdr = bytearray(4096)
+            struct.pack_into("<8sIIII", hdr, 0, b"ANDROID!", len(uefi_k), 0, 0, 1584)
+            struct.pack_into("<I", hdr, 40, 4)
+            single_boot = root / "single_uefi_boot_a.img"
+            single_boot.write_bytes(bytes(hdr) + bytes(uefi_k))
+
+            gpt4 = root / "gpt_main4.bin"
+            make_gpt4(gpt4, "a")
+            fake_inst = root / "elden-installer-gki-v4.img"
+            fake_inst.write_bytes(b"INST")
+            fake_key = root / "testkey.pem"
+            fake_key.write_bytes(b"KEY")
+
+            # Subtest 1: auto-rescue passes --android-seed-boot <rescue>
+            st1 = wiz.WizardState(work_dir=str(wd), slot="a", stock_boot=str(single_boot), gpt_main4=str(gpt4))
+            captured_cmds: list[list[str]] = []
+            with (
+                mock.patch.object(wiz, "ask_choice", return_value="a"),
+                mock.patch.object(wiz, "ask_firehose", return_value=None),
+                mock.patch.object(wiz, "ask_yes_no", side_effect=[True, True]),
+                mock.patch.object(wiz, "ask_path", side_effect=[single_boot, gpt4]),
+                mock.patch.object(wiz, "inspect_stock_boot", return_value={"pubkey_sha1": wiz.AOSP_TESTKEY_PUB_SHA1, "rollback_index": 0, "passed": True}),
+                mock.patch.object(wiz, "ensure_on_device_installer_image", return_value=fake_inst),
+                mock.patch.object(wiz, "ensure_aosp_testkey", return_value=fake_key),
+                mock.patch.object(wiz, "run_cmd", side_effect=lambda cmd, **kw: captured_cmds.append(list(cmd))),
+                redirect_stdout(io.StringIO()) as out1,
+            ):
+                rc1 = wiz.flow_tablet_installer(st1, {"os": "Darwin", "tools": {}}, dry_run=False)
+            self.assertEqual(rc1, 0)
+            self.assertIn("自动救援", out1.getvalue())
+            prep_cmd = captured_cmds[0]
+            self.assertIn("--android-seed-boot", prep_cmd)
+            self.assertEqual(Path(prep_cmd[prep_cmd.index("--android-seed-boot") + 1]).resolve(), rescue.resolve())
+
+            # Subtest 2: .259/.358 OEM boot in locked BL runs stage_oem_resign_installer_bundle directly
+            vb = root / "vbmeta_a.img"
+            vb.write_bytes(b"VBMETA")
+            abl = root / "abl_testkey.elf"
+            abl.write_bytes(b"\x7fELF" + b"\x00" * 64)
+            st2 = wiz.WizardState(work_dir=str(wd), slot="a", stock_boot=str(rescue), gpt_main4=str(gpt4))
+            oem_helper_res = {
+                "needed": True,
+                "stock_vbmeta": str(vb),
+                "testkey_abl": str(abl),
+                "auto_found_abl": str(abl),
+                "abl_ok": True,
+                "abl_msg": "ok",
+            }
+            with (
+                mock.patch.object(wiz, "ask_choice", side_effect=["a", "oem_resign"]),
+                mock.patch.object(wiz, "ask_firehose", return_value=None),
+                mock.patch.object(wiz, "ask_yes_no", return_value=True),
+                mock.patch.object(wiz, "ask_path", side_effect=[rescue, gpt4]),
+                mock.patch.object(wiz, "inspect_stock_boot", return_value={"pubkey_sha1": "8fcb864f" + "0" * 32, "rollback_index": 1738713600, "passed": False}),
+                mock.patch.object(wiz, "ensure_on_device_installer_image", return_value=fake_inst),
+                mock.patch.object(wiz, "ensure_aosp_testkey", return_value=fake_key),
+                mock.patch.object(wiz, "inspect_files_oem_resign_helper", return_value=oem_helper_res),
+                mock.patch.object(wiz, "stage_oem_resign_installer_bundle", return_value={"qdl_xml": {"flash_xml": "flash_testkey_chain_lun4.xml"}}) as stage_oem,
+                redirect_stdout(io.StringIO()) as out2,
+            ):
+                rc2 = wiz.flow_tablet_installer(st2, {"os": "Darwin", "tools": {}}, dry_run=False)
+            self.assertEqual(rc2, 0)
+            stage_oem.assert_called_once()
+            self.assertIn("免降级三分区绿锁替换链", out2.getvalue())
+
     def test_select_prebuilt_release_assets(self):
         rel = {
             "tag_name": "v1.0.0-elden",

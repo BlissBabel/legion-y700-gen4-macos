@@ -271,10 +271,41 @@ class TestMenuBuilder(unittest.TestCase):
         self.assertTrue(v3["passed"], v3)
         self.assertIn("/EFI/UniXNU/Ext4Dxe.efi", v3["summary"]["driver_paths"])
         self.assertEqual(v3["summary"]["default"], "macos")
+        self.assertEqual(v3["summary"]["timeout"], 10)
+        self.assertIs(v3["summary"]["remember_last"], True)
 
-        # Update default in place
+        # Single-OS stays instant 0 s boot with remember_last disabled
+        toml_1 = generate_multiboot_unixnu_toml(["macos"])
+        v1 = validate_unixnu_toml(toml_1)
+        self.assertTrue(v1["passed"], v1)
+        self.assertEqual(v1["summary"]["timeout"], 0)
+        self.assertIs(v1["summary"]["remember_last"], False)
+
+        # Explicit --no-remember-last / fixed default disables remember_last cleanly
+        toml_fixed = generate_multiboot_unixnu_toml(["android", "macos"], remember_last=False)
+        v_fixed = validate_unixnu_toml(toml_fixed)
+        self.assertTrue(v_fixed["passed"], v_fixed)
+        self.assertIs(v_fixed["summary"]["remember_last"], False)
+        self.assertEqual(v_fixed["summary"]["timeout"], 10)
+
+        # Update default in place: fixed OS clears remember_last; 'last' re-enables remember_last
         toml_3_lin = set_default_in_toml(toml_3, "linux")
-        self.assertEqual(validate_unixnu_toml(toml_3_lin)["summary"]["default"], "linux")
+        v3_lin = validate_unixnu_toml(toml_3_lin)
+        self.assertEqual(v3_lin["summary"]["default"], "linux")
+        self.assertIs(v3_lin["summary"]["remember_last"], False)
+        toml_3_last = set_default_in_toml(toml_3_lin, "last")
+        v3_last = validate_unixnu_toml(toml_3_last)
+        self.assertEqual(v3_last["summary"]["default"], "linux")
+        self.assertIs(v3_last["summary"]["remember_last"], True)
+
+        # Invalid non-boolean remember_last must be rejected
+        bad_rl = (
+            'version = 1\n[boot]\ndefault = "macos"\nremember_last = "yes"\ntimeout = 10\nfallback_timeout = 15\n'
+            '[[entry]]\nid = "macos"\ntitle = "macOS"\ntype = "xnu"\npath = "/EFI/DARWIN/BOOT.BIN"\n'
+        )
+        v_bad_rl = validate_unixnu_toml(bad_rl)
+        self.assertFalse(v_bad_rl["passed"])
+        self.assertTrue(any("remember_last" in e for e in v_bad_rl["errors"]))
 
         # 5-OS menu now supports theme='picker' (upgraded PICKER_MAX_OS=6 on 3040x1904 rotated GOP)
         toml_5 = generate_multiboot_unixnu_toml(

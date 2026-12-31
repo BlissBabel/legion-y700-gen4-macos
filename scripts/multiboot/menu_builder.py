@@ -27,7 +27,7 @@ from typing import Sequence
 from .os_catalog import OS_ORDER, TIER_EXPERIMENTAL, TIER_RESEARCH, OS_CATALOG, normalize_systems
 
 SCHEMA_VERSION = 1
-DEFAULT_MULTI_TIMEOUT = 5
+DEFAULT_MULTI_TIMEOUT = 10
 DEFAULT_FALLBACK_TIMEOUT = 15
 MAX_SAFE_FALLBACK_TIMEOUT = 15  # Gunyah watchdog bark = 30 s
 PICKER_MAX_OS = 6
@@ -119,6 +119,7 @@ def generate_multiboot_unixnu_toml(
     systems: Sequence[str],
     *,
     default: str | None = None,
+    remember_last: bool | None = None,
     timeout: int | None = None,
     fallback_timeout: int = DEFAULT_FALLBACK_TIMEOUT,
     title: str = "Lenovo Legion Y700 Gen 4",
@@ -152,6 +153,13 @@ def generate_multiboot_unixnu_toml(
         chosen_default = default.strip().lower()
         if chosen_default not in installed:
             raise ValueError(f"Default system {default!r} is not in installed systems {installed}")
+
+    if remember_last is None:
+        chosen_remember_last = len(installed) > 1
+    else:
+        if not isinstance(remember_last, bool):
+            raise ValueError("remember_last must be a boolean")
+        chosen_remember_last = remember_last
 
     if timeout is None:
         chosen_timeout = 0 if (len(installed) == 1 and not inst_spec.enabled) else DEFAULT_MULTI_TIMEOUT
@@ -205,6 +213,10 @@ def generate_multiboot_unixnu_toml(
         "",
         "[boot]",
         f"default = {_toml_quote(chosen_default, 'boot.default')}",
+    ]
+    if chosen_remember_last or len(installed) > 1:
+        lines.append(f"remember_last = {'true' if chosen_remember_last else 'false'}")
+    lines.extend([
         f"timeout = {chosen_timeout}",
         f"fallback_timeout = {fallback_timeout}",
         "connect_all = true",
@@ -215,7 +227,7 @@ def generate_multiboot_unixnu_toml(
         'layout = "auto"',
         f"theme = {_toml_quote(chosen_theme, 'ui.theme')}",
         f"lang = {_toml_quote(chosen_lang, 'ui.lang')}",
-    ]
+    ])
     if rotation is not None:
         lines.append(f"rotation = {rotation}")
     if invert is not None:
@@ -336,6 +348,13 @@ def validate_unixnu_toml(text: str) -> dict:
     drivers = doc.get("driver") or []
     entries = doc.get("entry") or []
 
+    remember_last_raw = boot.get("remember_last")
+    if remember_last_raw is not None and not isinstance(remember_last_raw, bool):
+        errors.append(f"[boot].remember_last={remember_last_raw!r} must be a boolean")
+        remember_last_val = False
+    else:
+        remember_last_val = bool(remember_last_raw) if remember_last_raw is not None else False
+
     fb_tmo = boot.get("fallback_timeout", DEFAULT_FALLBACK_TIMEOUT)
     if not isinstance(fb_tmo, int) or fb_tmo < 1 or fb_tmo > MAX_SAFE_FALLBACK_TIMEOUT:
         errors.append(
@@ -430,6 +449,7 @@ def validate_unixnu_toml(text: str) -> dict:
         "warnings": warnings,
         "summary": {
             "default": default_id,
+            "remember_last": remember_last_val,
             "timeout": boot.get("timeout"),
             "fallback_timeout": fb_tmo,
             "theme": ui_theme,
@@ -463,20 +483,35 @@ def _collect_esp_paths(doc: dict) -> list[str]:
 
 
 _DEFAULT_LINE_RE = re.compile(r'^(\s*default\s*=\s*)(?:"(?:\\.|[^"\\])*"|\'[^\']*\')(\s*(?:#.*)?)$', re.M)
+_REMEMBER_LAST_LINE_RE = re.compile(r'^(\s*remember_last\s*=\s*)(?:true|false)(\s*(?:#.*)?)$', re.M)
 
 
 def set_default_in_toml(text: str, system_id: str) -> str:
-    """Update [boot].default in place while preserving comments and formatting."""
+    """Update [boot].default (or enable remember_last when system_id=='last') in place."""
     check = validate_unixnu_toml(text)
     if not check["passed"]:
         raise ValueError(f"Invalid unixnu.toml: {check['errors']}")
     target = system_id.strip().lower()
+    if target == "last":
+        if _REMEMBER_LAST_LINE_RE.search(text):
+            updated = _REMEMBER_LAST_LINE_RE.sub(r"\g<1>true\g<2>", text, count=1)
+        else:
+            updated, count = _DEFAULT_LINE_RE.subn(r"\g<0>\nremember_last = true", text, count=1)
+            if count != 1:
+                raise ValueError('Could not locate [boot] default = "..." line in unixnu.toml')
+        recheck = validate_unixnu_toml(updated)
+        if not recheck["passed"] or not recheck["summary"]["remember_last"]:
+            raise ValueError(f"Updated unixnu.toml failed re-validation: {recheck['errors']}")
+        return updated
+
     if target not in check["summary"]["os_ids"]:
         raise ValueError(f"System {system_id!r} not in unixnu.toml OS entries {check['summary']['os_ids']}")
     updated, count = _DEFAULT_LINE_RE.subn(rf'\g<1>{_toml_quote(target, "default")}\g<2>', text, count=1)
     if count != 1:
         raise ValueError("Could not locate [boot] default = \"...\" line in unixnu.toml")
+    if _REMEMBER_LAST_LINE_RE.search(updated):
+        updated = _REMEMBER_LAST_LINE_RE.sub(r"\g<1>false\g<2>", updated, count=1)
     recheck = validate_unixnu_toml(updated)
-    if not recheck["passed"] or recheck["summary"]["default"] != target:
+    if not recheck["passed"] or recheck["summary"]["default"] != target or recheck["summary"]["remember_last"]:
         raise ValueError(f"Updated unixnu.toml failed re-validation: {recheck['errors']}")
     return updated

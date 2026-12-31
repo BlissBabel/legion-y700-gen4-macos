@@ -86,41 +86,9 @@ def get_bundled_aosp_key_status() -> dict[str, Any]:
 
 
 classify_boot_image_content = backup.classify_boot_image_content
-
-
-def find_local_stock_android_boot(work_dir: Path, *, exclude: Path | None = None) -> Path | None:
-    """Search local backup directories for an intact stock Android boot_a/b.img (~96 MiB)."""
-    excl = exclude.resolve() if exclude and exclude.exists() else None
-    roots = [
-        work_dir / "backups",
-        REPO_ROOT.parent / "elden-9008",
-        REPO_ROOT.parent / "elden-9008/stage2b",
-        Path.home() / "Downloads",
-        Path.home() / "Desktop",
-    ]
-    seen: set[Path] = set()
-    for root in roots:
-        if not root.is_dir():
-            continue
-        patterns = ("boot*.img", "*boot_a*.img", "*boot_b*.img", "*stock*boot*.img")
-        for pat in patterns:
-            for cand in list(root.glob(pat)) + list(root.glob(f"*/{pat}")):
-                if not cand.is_file():
-                    continue
-                rc = cand.resolve()
-                if rc in seen or (excl is not None and rc == excl):
-                    continue
-                seen.add(rc)
-                try:
-                    sz = rc.stat().st_size
-                    if not (32 * 1024 * 1024 <= sz <= 110 * 1024 * 1024):
-                        continue
-                except OSError:
-                    continue
-                cls = classify_boot_image_content(rc)
-                if cls["kind"] == "stock_android":
-                    return rc
-    return None
+find_local_stock_android_boot = backup.find_local_stock_android_boot
+_find_local_testkey_abl = backup._find_local_testkey_abl
+inspect_files_oem_resign_helper = backup.inspect_files_oem_resign_helper
 
 
 def scan_rom_directory(dir_path: Path, *, slot: str = "a") -> dict[str, Any]:
@@ -279,166 +247,7 @@ def clean_wizard_cache(work_dir: Path) -> dict[str, Any]:
 
 
 def _load_script_mod(name: str, filename: str):
-    spec = importlib.util.spec_from_file_location(name, SCRIPTS_DIR / filename)
-    if not spec or not spec.loader:
-        raise RuntimeError(f"Cannot load {filename}")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _find_local_testkey_abl(search_dirs: list[Path]) -> Path | None:
-    """Locate a verified AOSP-testkey abl (pubkey 2597c218...) in common user folders, regardless of filename."""
-    diag_mod = _load_script_mod("elden_avb_diag_gui", "elden_avb_downgrade_diag.py")
-    seen: set[Path] = set()
-    skip_tokens = ("firehose", "devprg", "xbl", "vbmeta", "dtbo", "boot", "recovery", "persist", "gpt_")
-
-    def _iter_candidates(base: Path) -> list[Path]:
-        raw_files: list[Path] = []
-        try:
-            for item in sorted(base.iterdir()):
-                if item.is_file():
-                    raw_files.append(item)
-                elif item.is_dir() and not item.name.startswith("."):
-                    try:
-                        for sub in sorted(item.iterdir()):
-                            if sub.is_file():
-                                raw_files.append(sub)
-                    except OSError:
-                        continue
-        except OSError:
-            return []
-        preferred: list[Path] = []
-        fallback: list[Path] = []
-        for f in raw_files:
-            ln = f.name.lower()
-            if ln.endswith(".x") or any(tok in ln for tok in skip_tokens):
-                continue
-            if not ln.endswith((".elf", ".img", ".bin", ".mbn", ".melf")):
-                continue
-            try:
-                sz = f.stat().st_size
-                if not (64 * 1024 <= sz <= 8 * 1024 * 1024):
-                    continue
-                with f.open("rb") as fh:
-                    magic = fh.read(4)
-                if magic != b"\x7fELF" and magic[:2] != b"MZ":
-                    continue
-            except OSError:
-                continue
-            if "abl" in ln:
-                preferred.append(f)
-            else:
-                fallback.append(f)
-        return preferred + fallback
-
-    for base in search_dirs:
-        if not base or not base.is_dir():
-            continue
-        for cand in _iter_candidates(base):
-            rc = cand.resolve()
-            if rc in seen:
-                continue
-            seen.add(rc)
-            try:
-                info = diag_mod.inspect_abl_image(cand)
-                if info.get("linuxloader_found") and info.get("avb_key_sha1") == keys.AOSP_TESTKEY_PUB_SHA1:
-                    return cand
-            except Exception:
-                continue
-    return None
-
-
-def inspect_files_oem_resign_helper(
-    stock_boot: Path,
-    *,
-    slot: str,
-    work_dir: Path,
-    firehose_path: str = "",
-    stock_vbmeta_raw: str = "",
-    testkey_abl_raw: str = "",
-) -> dict[str, Any]:
-    """Resolve and validate vbmeta_{slot} and AOSP-testkey abl.elf for .259/.358 zero-downgrade resign."""
-    vb_path = Path(stock_vbmeta_raw).expanduser() if stock_vbmeta_raw else None
-    if not (vb_path and vb_path.is_file()):
-        meta_p = stock_boot.parent / "backup_meta.json"
-        if meta_p.is_file():
-            try:
-                m = json.loads(meta_p.read_text(encoding="utf-8"))
-                cand = Path(m.get("stock_vbmeta", ""))
-                if cand.is_file():
-                    vb_path = cand
-            except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
-                print(f"[WARN] 读取 {meta_p} 失败（已回退目录搜索 vbmeta）：{exc}", file=sys.stderr)
-        if not (vb_path and vb_path.is_file()):
-            for nm in (f"vbmeta_{slot}.img", "vbmeta_a.img", "vbmeta.img"):
-                c = stock_boot.parent / nm
-                if c.is_file():
-                    vb_path = c
-                    break
-
-    abl_path = Path(testkey_abl_raw).expanduser() if testkey_abl_raw else None
-    auto_abl: Path | None = None
-    if not (abl_path and abl_path.is_file()):
-        dirs = [stock_boot.parent, work_dir]
-        if firehose_path:
-            dirs.insert(0, Path(firehose_path).expanduser().parent)
-        auto_abl = _find_local_testkey_abl(dirs)
-        if auto_abl is not None:
-            abl_path = auto_abl
-
-    abl_ok = False
-    abl_msg = ""
-    if abl_path and abl_path.is_file():
-        try:
-            diag_mod = _load_script_mod("elden_avb_diag_gui", "elden_avb_downgrade_diag.py")
-            info = diag_mod.inspect_abl_image(abl_path)
-            key_sha1 = info.get("avb_key_sha1")
-            ln = abl_path.name.lower()
-            if info.get("linuxloader_found") and key_sha1 == keys.AOSP_TESTKEY_PUB_SHA1:
-                abl_ok = True
-                abl_msg = f"绿锁引导核验通过（{abl_path.name} · AOSP testkey {keys.AOSP_TESTKEY_PUB_SHA1[:12]}…）"
-            elif ln.endswith(".x"):
-                abl_msg = (
-                    "所选文件是联想加密的 .x 固件，不能直接改名使用；"
-                    "请选用未加密的旧版 .073/.096/.138 绿锁 abl.elf / abl.img（约 1 MB）。"
-                )
-            elif not info.get("linuxloader_found"):
-                if (
-                    "firehose" in ln
-                    or "devprg" in ln
-                    or str(info.get("sha256") or "").startswith("a3899380")
-                ):
-                    abl_msg = (
-                        "你选成了 9008 线刷协议引导（prog_firehose_ddr.elf / xbl_s_devprg_ns.melf），它不是开机引导 abl！"
-                        "请改选旧版 .073/.096/.138 的 1 MB 绿锁 abl.elf / abl.img。"
-                    )
-                else:
-                    abl_msg = (
-                        f"所选文件（{abl_path.name}）不是有效的安卓启动引导（未找到 LinuxLoader，"
-                        "可能选成了 9008 Firehose 或加密文件）；请改选旧版 .073/.096/.138 的 1 MB abl.elf / abl.img。"
-                    )
-            elif key_sha1 == getattr(diag_mod, "LENOVO_OEM_KEY_SHA1", "8fcb864f11f53ed11284615fb67685522085d3a2"):
-                abl_msg = (
-                    f"所选 {abl_path.name} 是新版 .259/.358 联想正式签名 abl（公钥 {key_sha1[:12]}…），"
-                    "不能用于绿锁替换；请改选旧版 .073/.096/.138 的 AOSP testkey 版 abl.elf / abl.img。"
-                )
-            else:
-                abl_msg = (
-                    f"所选 {abl_path.name} 不是旧版绿锁引导（公钥={key_sha1 or '未知'}，"
-                    f"需要 .073/.096/.138 的 AOSP testkey 版 abl.elf / abl.img）"
-                )
-        except Exception as exc:
-            abl_msg = f"abl 校验失败：{exc}"
-
-    return {
-        "needed": True,
-        "stock_vbmeta": str(vb_path) if (vb_path and vb_path.is_file()) else "",
-        "testkey_abl": str(abl_path) if (abl_path and abl_path.is_file()) else "",
-        "auto_found_abl": str(auto_abl) if auto_abl else "",
-        "abl_ok": abl_ok,
-        "abl_msg": abl_msg,
-    }
+    return backup._load_script_mod(name, filename)
 
 
 def compute_layout_preview(
@@ -954,6 +763,9 @@ class WizardController:
         if not dry_run and meta.get("partition_overlap"):
             job.summary = backup.OVERLAP_NOTICE
             job.log(job.summary)
+        elif not dry_run and meta.get("lun0_range_error"):
+            job.summary = backup.LUN0_RANGE_NOTICE
+            job.log(f"{backup.LUN0_RANGE_NOTICE}（原始检测：{meta['lun0_range_error']}）")
         elif not dry_run and meta.get("shared_data_repair"):
             job.shared_data_repair = True
             job.summary = (
@@ -1319,6 +1131,14 @@ class WizardController:
                     stock_boot = Path(self.state.stock_boot).expanduser().resolve()
                 if self.state.gpt_main4:
                     gpt4 = Path(self.state.gpt_main4).expanduser().resolve()
+                meta_p = bdir / "backup_meta.json"
+                if meta_p.is_file():
+                    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                    if meta.get("lun0_range_error"):
+                        job.log(
+                            "检测到 LUN0 存在未展开 userdata / sda16+ 范围异常（原厂 sda1..sda15 完好），"
+                            "已安全跳过 LUN0 校验并完整备份当前槽 boot；进入 3K 触控安装器后选「深度清理并全新安装」即可一步修好。"
+                        )
                 job.log(f"已自动只读备份当前 {slot.upper()} 槽引导至 {bdir}，本次将随身打包保留当前系统内核。")
 
         if not dry_run and (not unlocked or use_9008_unlocked):
@@ -1385,42 +1205,17 @@ class WizardController:
                 raise ValueError(oem_info["abl_msg"] or "请先在步骤 2 选取旧版绿锁引导 abl.elf（来自 .073/.096/.138，QQ 群文件可下）。")
             if gpt4 is None or not gpt4.is_file():
                 raise ValueError("免降级替换签名链需要 gpt_main4.bin（步骤 2 一键备份会自动生成）。")
-            resign_mod = _load_script_mod("elden_resign_chain_gui", "elden_resign_testkey_chain.py")
-            prep_dir.mkdir(parents=True, exist_ok=True)
-            manifest = resign_mod.build_testkey_chain_bundle(
-                stock_vbmeta=Path(oem_info["stock_vbmeta"]),
+            manifest = backup.stage_oem_resign_installer_bundle(
                 stock_boot=stock_boot,
+                stock_vbmeta=Path(oem_info["stock_vbmeta"]),
                 testkey_abl=Path(oem_info["testkey_abl"]),
                 avb_key=avb_key,
-                out_dir=prep_dir,
-                raw_esp_boot=installer_img,
+                installer_img=installer_img,
                 gpt4=gpt4,
+                out_dir=prep_dir,
                 slot=slot,
+                log_fn=job.log,
             )
-            # Stage original backups beside restore_stock_lun4.xml for instant 1-click rollback
-            shutil.copyfile(stock_boot, prep_dir / f"stock_boot_{slot}.img")
-            shutil.copyfile(Path(oem_info["stock_vbmeta"]), prep_dir / f"stock_vbmeta_{slot}.img")
-            meta_p = stock_boot.parent / "backup_meta.json"
-            staged_stock_abl = False
-            if meta_p.is_file():
-                try:
-                    raw_abl = json.loads(meta_p.read_text(encoding="utf-8")).get("stock_abl", "")
-                except (OSError, json.JSONDecodeError, AttributeError) as exc:
-                    raise RuntimeError(
-                        f"读取回滚元数据 {meta_p} 失败，无法准备原厂 stock_abl_{slot}.elf：{exc}"
-                    ) from exc
-                if raw_abl:
-                    s_abl = Path(raw_abl)
-                    if not s_abl.is_file():
-                        raise FileNotFoundError(
-                            f"backup_meta.json 指向的原厂 abl 备份不存在：{s_abl}，无法生成完整的一键回滚目录。"
-                        )
-                    shutil.copyfile(s_abl, prep_dir / f"stock_abl_{slot}.elf")
-                    staged_stock_abl = True
-            if not staged_stock_abl:
-                job.log(
-                    f"[警告] 未在备份目录找到原厂 stock_abl_{slot}.elf，如需通过 restore_stock_lun4.xml 回滚请确保另行留存原厂 abl。"
-                )
             xml_name = manifest["qdl_xml"]["flash_xml"]
             job.log(f"免降级三分区绿锁替换链生成并通过核验（含回退清单 restore_stock_lun4.xml）：{prep_dir}")
             job.out_dir = str(prep_dir)
