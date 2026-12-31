@@ -77,7 +77,7 @@ trap 'rm -rf "$STAGE_PARENT"' EXIT
 
 mkdir -p "$OUT_DIR" \
   "$STAGE/tools/EldenCenter" "$STAGE/tools/EldenOta" "$STAGE/tools/EldenStatus" "$STAGE/tools/EldenUnlock" "$STAGE/tools/EldenPowerKeySleep" \
-  "$STAGE/scripts/builder" "$STAGE/scripts/installer" "$STAGE/scripts/multiboot" \
+  "$STAGE/tools" "$STAGE/scripts/builder" "$STAGE/scripts/installer" "$STAGE/scripts/multiboot" \
   "$STAGE/config" "$STAGE/boards/elden" "$STAGE/patches" "$STAGE/docs" "$STAGE/templates"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
@@ -219,6 +219,8 @@ cp "$REPO_ROOT/scripts/builder/elden-pack-boot.sh" "$STAGE/scripts/builder/"
 cp "$REPO_ROOT/scripts/builder/elden-pack-prebuilt.py" "$STAGE/scripts/builder/"
 cp "$REPO_ROOT/scripts/installer/"*.py "$STAGE/scripts/installer/"
 cp "$REPO_ROOT/scripts/multiboot/"*.py "$STAGE/scripts/multiboot/"
+cp "$REPO_ROOT/tools/elden-airplay-fix.sh" "$STAGE/tools/elden-airplay-fix.sh"
+chmod 755 "$STAGE/tools/elden-airplay-fix.sh"
 
 cp "$REPO_ROOT/config/elden_config.toml" "$STAGE/config/"
 cp -R "$REPO_ROOT/boards/elden/"* "$STAGE/boards/elden/"

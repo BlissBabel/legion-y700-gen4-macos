@@ -2184,3 +2184,37 @@ guards = [
   "test_update_paths.py::test_companion_uses_the_verified_system_version_across_staging",
   "test_update_paths.py::test_renamed_toolkit_must_match_staged_catalog_before_installer_runs",
 ]
+
+[[pitfalls]]
+id = 160
+workspace_ids = []
+severity = "P1"
+subsystem = "apple_music_hls_fairplay_streaming"
+summary = "Apple Music online playback defaults to HLS plus FairPlay Streaming. lskdd asks mobileactivationd for Secure Enclave SDCRT attestation, and that daemon is disabled on this non-SEP tablet, so streaming fails with -42765. Seed com.apple.Music noHLS=true once through image/system-settings so Music falls back to progressive 256 kbps AAC while keeping FairPlay and subscription checks. Lossless and Dolby Atmos remain HLS-only."
+enforcement = "automated_guard"
+guards = [
+  "scripts/elden-assemble-macos.py::overlay_elden_system_settings",
+  "scripts/elden-assemble-macos.py::overlay_elden_project_links",
+  "scripts/builder/elden-pack-boot.sh::token:overlay_elden_system_settings",
+  "docs/TROUBLESHOOTING.md::token:apple-music-nohls",
+  "test_apple_music_nohls.py::test_overlay_keeps_upstream_nohls_and_adds_it_when_missing",
+  "test_apple_music_nohls.py::test_legacy_project_links_without_system_settings_seeds_nohls",
+  "test_apple_music_nohls.py::test_recipe_and_pack_boot_stage_elden_system_settings",
+]
+
+[[pitfalls]]
+id = 161
+workspace_ids = []
+severity = "P1"
+subsystem = "airplay_receiver_hevc_444_black_screen"
+summary = "MacBook AirPlay extend/mirror to the tablet can connect and then stay black because AVConference UDP mirroring encodes HEVC 4:4:4, while Sm8750VideoHEVC accepts only Main/Main10/Still Picture 4:2:0. Seed receiverSupports444=false once, keep hasUDPMirroringSupport visible, and provide tools/elden-airplay-fix.sh so the MacBook sender can fall back to classic TCP APEndpointStreamScreen plus 4:2:0."
+enforcement = "automated_guard"
+guards = [
+  "scripts/elden-assemble-macos.py::overlay_elden_system_settings",
+  "tools/elden-airplay-fix.sh::token:receiverSupports444 -bool false",
+  "tools/elden-airplay-fix.sh::token:AVConferenceBasedScreenMirroring -int 0",
+  "docs/TROUBLESHOOTING.md::token:airplay-extend-display",
+  "test_airplay_receiver.py::test_overlay_seeds_receiver_supports_444_false_once",
+  "test_airplay_receiver.py::test_legacy_project_links_seeds_receiver_supports_444_false",
+  "test_airplay_receiver.py::test_airplay_fix_tool_keeps_udp_visible_and_documents_sender_fallback",
+]

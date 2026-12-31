@@ -5,7 +5,7 @@
 <!-- AUTO-INDEX:START -->
 ## 快速排障索引（症状 / 报错签名速查）
 
-> **命令行检索**覆盖本文、全部 159 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
+> **命令行检索**覆盖本文、全部 161 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
 > `python3 scripts/elden_kb.py search "<报错码或症状>" --json` · `python3 scripts/elden_kb.py diagnose <黑匣子日志.txt>`
 
 | 章节 | 症状 / 排障主题 | 关联 Pitfall | 跳转 |
@@ -17,14 +17,14 @@
 | §4 | 休眠硬重启、电源键不息屏与蓝牙外设排查（Issue #3） | `#19`, `#63`, `#64`, `#66`, `#113`, `#114` … | [直达](#sleep-powerkey-bt) |
 | §5 | 禁装模块与 `boot-args` 拼写门禁 | — | [直达](#banned-modules) |
 | §6 | 进 9008、快速重启脱困与无损还原原厂安卓 | — | [直达](#recovery) |
-| §6.1 | 刷机中途出现「快速无限重启、无法长按关机、进不去 9008」怎么脱困？（Pitfall #78） | `#7`, `#71`, `#77`, `#78` | L188 |
-| §6.2 | 进 9008 后一键无损还原原厂安卓 | — | L208 |
+| §6.1 | 刷机中途出现「快速无限重启、无法长按关机、进不去 9008」怎么脱困？（Pitfall #78） | `#7`, `#71`, `#77`, `#78` | L190 |
+| §6.2 | 进 9008 后一键无损还原原厂安卓 | — | L210 |
 | §6.3 | 电脑端向导与 9008 握手常见报错（Pitfall #124 / #131 / #139 / #148） | `#124`, `#131`, `#139`, `#148` | [直达](#wizard-and-9008-errors) |
 | §7 | 首次装机黑屏拒挂系统盘与条纹花屏滚代码排查 | — | [直达](#stage2b-store-and-uefi-fb) |
-| §7.1 | 内核串口报 `NativeRamBlock: persistent store refused: the macos partition is sma`… | `#74`, `#118` | L236 |
-| §7.2 | 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75） | `#75` | L249 |
-| §7.3 | 进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfa… | `#76`, `#130` | L256 |
-| §7.4 | 登录后修改密码失败，日志报 `Access token exists and is already bound` / `Failed to add/u`… | `#79` | L264 |
+| §7.1 | 内核串口报 `NativeRamBlock: persistent store refused: the macos partition is sma`… | `#74`, `#118` | L238 |
+| §7.2 | 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75） | `#75` | L251 |
+| §7.3 | 进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfa… | `#76`, `#130` | L258 |
+| §7.4 | 登录后修改密码失败，日志报 `Access token exists and is already bound` / `Failed to add/u`… | `#79` | L266 |
 | §7.5 | 新装机后自动旋转与自动亮度不工作（`sm8750-sensors-pack = no pack`，Pitfall #82） | `#82` | [直达](#fresh-install-sensors-pack) |
 | §7.6 | 多系统切回原厂安卓触发 `188101c.remoteproc-spss` CrashDump（Issue #31 / Pitfall #115） | `#115` | [直达](#multiboot-spss-0700) |
 | §7.6.1 | 双系统缩容后卡拯救者安卓动画、或进 Recovery 被弹回双系统菜单怎么办？（Pitfall #156） | `#156` | [直达](#android-recovery-via-fastboot) |
@@ -32,6 +32,8 @@
 | §7.8 | 机内 3K 触控安装器下载卡死、HTTPS 证书报错与单槽安卓内核缺失（Pitfall #129 / #149 / #150 / #153） | `#129`, `#149`, `#150`, `#153` | [直达](#installer-network-and-seed) |
 | §7.9 | 锁屏/息屏重亮后黑屏无输入界面（第三方 `LoginWindow` `VirtualDisplay` 死锁，Pitfall #157）与远程桌面延迟抖动 | `#157` | [直达](#loginwindow-virtualdisplay-and-wifi-latency) |
 | §7.10 | 机内安装器装机后 Apple ID 登录报「验证失败 发生未知错误」（缺 `EFI/DARWIN/IDENTITY.BIN`，Pitfall #158） | `#158` | [直达](#apple-id-missing-identity) |
+| §7.11 | Apple Music 在线播放失败或自动跳歌（HLS / `-42765`，Pitfall #160） | `#160` | [直达](#apple-music-nohls) |
+| §7.12 | MacBook 把平板当 AirPlay 扩展屏时连接成功但全黑（Pitfall #161） | `#161` | [直达](#airplay-extend-display) |
 | §8 | 双 USB-C 口（长边 / 短边）同时连电脑与充电行为说明 | — | [直达](#dual-usbc-charging) |
 | §8.1 | Windows / 跨平台通过 USB 串口（`ERHAIDBG3`）与 USB NCM / SSH 排障 | `#16` | [直达](#windows-usb-serial-ssh) |
 | §9 | macOS 原生屏幕共享卡在“正在连接”（Issue #27） | — | [直达](#screen-sharing) |
@@ -396,6 +398,35 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
     - **Game Center**：面板登录与配置包缓存正常，但好友/联机等依赖 IDS 批量查询的功能受限。
   - **❌ 平台级硬件限制（无 Apple SEP → 服务端 BAA 拒签 IDS）**：macOS 26.7+/27 对 Apple 芯片机型（`Mac17,11`）的 **IDS 服务注册**强制要求安全隔区（SEP）出具出厂硬件引用密钥证明（BAA）。由于高通平台无 SEP，`identityservicesd` 报 `IDSBAASignerErrorDomain Code=4` / `x-apple-baa-error`，Apple 服务器拒绝注册全部 IDS 服务（`ErrorCode=20 / InternalErrorCode=31`，iMessage 报 `FTErrorDomain Code=6001`）。因此 **iMessage、FaceTime、接力（Handoff）、通用剪贴板、连续互通相机、iPhone 镜像、Apple Pay / 钱包** 均属硬件平台边界，无法通过本机设置绕过。
   - **防账号风控提醒**：**请勿在已确认上述现象后高频反复重试登录 iMessage / FaceTime**，以免触发 Apple 服务器风控限制。
+
+### 7.11 Apple Music 在线播放失败或自动跳歌（HLS / `-42765`，Pitfall #160） {#apple-music-nohls}
+
+- **症状**：登录 Apple Music 后，播放未下载的订阅歌曲会卡在开头、进度条跳动或自动跳到下一首。同一首歌下载为普通 AAC 后可以播放。系统日志常见 `FAILED to create SPC`、`OSStatus -42765`、`ICError -7101`。
+- **根因**：本机没有 Apple Secure Enclave。上游 `disabled-jobs` 会停用 `com.apple.mobileactivationd`。Music 默认走 HLS + FairPlay Streaming，`lskdd` 向该服务请求 SDCRT 硬件证明失败。`noHLS=true` 后改走渐进式 256 kbps AAC（`.m4p`），仍保留 FairPlay 与订阅校验。无损 ALAC 和杜比全景声只有 HLS 路径，仍然不可用。
+- **本仓库做法**：组装 `project.img` 时把 `com.apple.Music noHLS=true` 写入 `opt/erhai/share/system-settings`（仅在尚未设置时写入）。开机 `erhai-project-links` 会应用到 `/Library/Preferences/com.apple.Music`。全新安装、机内安装器和机内 OTA 重拼 `BOOT.BIN` 都会带上该文件。已装用户需完成一次包含本修复的系统更新并重启。
+- **核对**：
+  ```bash
+  defaults read /Library/Preferences/com.apple.Music noHLS
+  ```
+  期望输出 `1`。然后打开「音乐」，播放一首未下载的订阅歌曲，确认进度持续前进。
+
+### 7.12 MacBook 把平板当 AirPlay 扩展屏时连接成功但全黑（Pitfall #161） {#airplay-extend-display}
+
+- **症状**：MacBook 在「系统设置 → 显示器」里能连上平板，丢包很少，但平板画面全黑。iPhone 投屏到平板也可能失败。
+- **根因**：macOS 之间的 AirPlay 镜像默认走 AVConference UDP，并编码 HEVC 4:4:4。本机 `Sm8750VideoHEVC` 只接受 HEVC profile `1/2/3` 且色度为 4:2:0，硬解失败后解码帧数为 0。不要在平板上关闭 `AVConfBasedMirroringReceiverAllowAllDevices`，否则 macOS 27 发送端会因 `/info` 缺少 `hasUDPMirroringSupport` 把平板从显示器列表隐藏。
+- **本仓库做法**：开机默认写入 `com.apple.airplay receiverSupports444=false`（仅在尚未设置时）。MacBook 把平板当扩展屏时，仅改接收端往往不够，还要在 **MacBook** 上强制回到经典 TCP `APEndpointStreamScreen` + 4:2:0。
+- **操作**：
+  1. 平板（接收端）：
+     ```bash
+     sudo bash tools/elden-airplay-fix.sh receiver
+     ```
+  2. MacBook（发送端）：
+     ```bash
+     sudo bash tools/elden-airplay-fix.sh sender
+     ```
+     若 SIP 拦截 `AirPlayXPCHelper` 重启，重启一次 MacBook。
+  3. 回滚：两端分别执行 `sudo bash tools/elden-airplay-fix.sh uninstall`。
+- **核对**：MacBook 再次把平板加为扩展显示器，平板应显示桌面而不是全黑。iPhone 控制中心「屏幕镜像」选择平板后，平板应出现画面。
 
 ---
 

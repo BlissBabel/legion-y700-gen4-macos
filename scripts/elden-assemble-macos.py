@@ -1068,6 +1068,110 @@ def stage_optional_initial_rotation(
     add_fn(plist_p, "System/Library/LaunchAgents/org.elden.initial-rotation.plist", mode=0o644)
 
 
+# Extra /Library/Preferences lines merged into upstream image/system-settings.
+# project-links.sh applies these at boot. "once" writes only while the key is unset.
+ELDEN_SYSTEM_SETTINGS_EXTRAS: tuple[tuple[str, str], ...] = (
+    (
+        "com.apple.Music noHLS",
+        "# Music streams songs as HLS, whose FairPlay Streaming keys need Secure Enclave SDCRT\n"
+        "# attestation from mobileactivationd. That daemon is disabled on this non-SEP tablet and\n"
+        "# online playback fails with -42765. noHLS=true falls back to progressive 256 kbps AAC.\n"
+        "com.apple.Music noHLS bool true once\n",
+    ),
+    (
+        "com.apple.airplay receiverSupports444",
+        "# AirPlay receivers on this tablet use the Iris VPU, which accepts HEVC Main/Main10/Still\n"
+        "# and AVC 8-bit 4:2:0 only. Advertise 4:2:0 so senders that honor receiverSupports444 skip 4:4:4.\n"
+        "# Do not disable AVConfBasedMirroringReceiverAllowAllDevices: macOS 27 senders hide receivers\n"
+        "# whose /info lacks hasUDPMirroringSupport.\n"
+        "com.apple.airplay receiverSupports444 bool false once\n",
+    ),
+)
+
+
+def overlay_elden_system_settings(upstream: Path, work: Path) -> Path:
+    """Merge Elden preference seeds into upstream image/system-settings for project-links.sh."""
+    src = upstream / "image/system-settings"
+    text = src.read_text(encoding="utf-8") if src.is_file() else (
+        "# SPDX-License-Identifier: BSD-2-Clause-Patent\n"
+        "# Elden overlay of tablet system preferences applied by project-links.sh.\n"
+    )
+    for marker, block in ELDEN_SYSTEM_SETTINGS_EXTRAS:
+        if marker not in text:
+            if text and not text.endswith("\n"):
+                text += "\n"
+            text += "\n" + block
+    dest = work / "elden-system-settings"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding="utf-8")
+    return dest
+
+
+def overlay_elden_project_links(upstream: Path, work: Path) -> Path:
+    """Keep upstream project-links.sh, and seed Elden extras when that script has no system-settings loop."""
+    src = upstream / "image/project-links.sh"
+    text = src.read_text(encoding="utf-8")
+    if "/opt/erhai/share/system-settings" not in text:
+        extras = [
+            "",
+            "# Elden preference seeds for upstream project-links.sh that predates image/system-settings.",
+        ]
+        for marker, block in ELDEN_SYSTEM_SETTINGS_EXTRAS:
+            parts = marker.split()
+            domain, key = parts[0], parts[1]
+            seed = next(
+                line for line in block.splitlines() if line.startswith(domain + " ")
+            ).split()
+            value_type, value = seed[2], seed[3]
+            extras.extend(
+                [
+                    f"_elden_pref=/Library/Preferences/{domain}",
+                    f'/usr/bin/defaults read "$_elden_pref" {key} >/dev/null 2>&1 || {{',
+                    f'    /usr/bin/defaults write "$_elden_pref" {key} -{value_type} {value} &&',
+                    f'        printf \'project-links: %s {key}\\n\' "$_elden_pref"',
+                    "}",
+                ]
+            )
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += "\n".join(extras) + "\n"
+    dest = work / "elden-project-links.sh"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding="utf-8")
+    dest.chmod(0o755)
+    return dest
+
+
+def rewrite_desktop_recipe_system_settings(recipe: Path, settings_src: Path, project_links_src: Path | None = None) -> None:
+    """Point a desktop.py recipe at Elden-overlaid system-settings and project-links."""
+    data = tomllib.loads(recipe.read_text(encoding="utf-8"))
+    changed = False
+    for item in data.get("file", []):
+        if item.get("path") == "opt/erhai/share/system-settings":
+            item["source"] = str(settings_src)
+            changed = True
+        elif project_links_src is not None and item.get("path") == "opt/erhai/libexec/erhai-project-links":
+            item["source"] = str(project_links_src)
+            changed = True
+    if not changed:
+        data.setdefault("file", []).append(
+            dict(source=str(settings_src), path="opt/erhai/share/system-settings", volume="Project", mode=0o644)
+        )
+    lines = []
+    if "project_mounts" in data:
+        lines.append("project_mounts = " + json.dumps(data["project_mounts"]))
+        lines.append("")
+    if "settings" in data:
+        lines.append("[settings]")
+        for key, value in data["settings"].items():
+            lines.append(f"{json.dumps(key)} = {json.dumps(value, ensure_ascii=False)}")
+    for item in data.get("file", []):
+        lines.append("\n[[file]]")
+        for key, value in item.items():
+            lines.append(f"{json.dumps(key)} = {json.dumps(value, ensure_ascii=False)}")
+    recipe.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def build_elden_recipe_files(
     *,
     upstream: Path,
@@ -1145,10 +1249,9 @@ def build_elden_recipe_files(
 
     # 4. Upstream static image/launchd helpers
     add(upstream / "userland/firmware-loader/org.unixnu.adreno-firmware.plist", "Library/LaunchDaemons/org.unixnu.adreno-firmware.plist")
-    add(upstream / "image/project-links.sh", "opt/erhai/libexec/erhai-project-links", mode=0o755)
+    add(overlay_elden_project_links(upstream, work), "opt/erhai/libexec/erhai-project-links", mode=0o755)
     add(upstream / "image/disabled-jobs", "opt/erhai/share/disabled-jobs")
-    if (upstream / "image/system-settings").is_file():
-        add(upstream / "image/system-settings", "opt/erhai/share/system-settings")
+    add(overlay_elden_system_settings(upstream, work), "opt/erhai/share/system-settings")
     for name in ("PREBUILT-SHA256SUMS", "prebuilt-manifest.json"):
         if (hydrated_out / name).is_file():
             add(hydrated_out / name, f"opt/erhai/share/elden/{name}")
