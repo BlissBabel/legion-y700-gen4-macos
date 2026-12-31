@@ -1048,6 +1048,7 @@ private final class FullKeyboardCanvasView: NSView {
     var external:((String)->Void)?
     private var group = 0, selecting = false
     private var symbolPage = 0
+    private var imeRequestGen: UInt64 = 0
     private var showingSymbols: Bool { model.board == .symbols && model.panel.isEmpty }
     private let trail = CAShapeLayer()
     private let injector: KeyInjector?
@@ -1933,8 +1934,17 @@ private extension FullKeyboardCanvasView {
         }
         switch model.panel {
         case "表情":
-            let symbols = text(Self.groups[group].1)
-            return [Self.groups.enumerated().map { button($1.0, active: $0 == group) } + [button("返回")]]
+            let activeGroups: [(String, String)] = {
+                if !model.packSnapshot.safeMode,
+                   let custom = model.packSnapshot.activeSymbolsPack?.spec.emojiGroups,
+                   !custom.isEmpty {
+                    return custom.map { ($0.name, $0.chars) }
+                }
+                return Self.groups
+            }()
+            if group >= activeGroups.count { group = 0 }
+            let symbols = text(activeGroups[group].1)
+            return [activeGroups.enumerated().map { button($1.0, active: $0 == group) } + [button("返回")]]
                 + stride(from: 0, to: symbols.count, by: 10).map { Array(symbols.dropFirst($0).prefix(10)) }
                 + [[button("上类"), key("space"), key("bs"), button("下类")]]
         case "选择":
@@ -2033,11 +2043,22 @@ private extension FullKeyboardCanvasView {
                  KeyDef("符号", "符号", w: 1.0, action: .tool("符号"), style: .function)],
             ]
         case .symbols:
-            let marks = SymbolPager.page(symbolPage)
+            let customMarks: [String]? = (!model.packSnapshot.safeMode)
+                ? model.packSnapshot.activeSymbolsPack?.spec.marks.flatMap { $0.count >= 10 ? $0 : nil }
+                : nil
+            let totalPages = customMarks.map { max(1, ($0.count + 29) / 30) } ?? SymbolPager.pageCount
+            if symbolPage >= totalPages { symbolPage = 0 }
+            let marks: [String]
+            if let cm = customMarks {
+                let start = symbolPage * 30
+                marks = Array(cm[start..<min(start + 30, cm.count)])
+            } else {
+                marks = SymbolPager.page(symbolPage)
+            }
             var result = stride(from: 0, to: marks.count, by: 10).map { start in
                 marks[start..<min(start + 10, marks.count)].map { KeyDef($0, $0, action: .text($0)) }
             }
-            let page = KeyDef("标点页码", "\(symbolPage + 1) / \(SymbolPager.pageCount)",
+            let page = KeyDef("标点页码", "\(symbolPage + 1) / \(totalPages)",
                               w: 0.9, action: .tool("标点页码"), style: .function)
             let hint = KeyDef("标点滑动", "← 左右滑动 →", w: 1.6, action: .tool("标点滑动"), style: .function)
             let backToSource = KeyDef("返回", "返回", w: 1.0, action: .tool(model.symbolsFromDigits ? "123" : "ABC"), style: .function)
@@ -2218,9 +2239,35 @@ private extension FullKeyboardCanvasView {
         }
         if model.commitHint != nil { model.commitHint = nil }
         model.page = 0
-        model.choices =
-            model.raw.isEmpty
-            ? [] : lexicon?.lookup(model.raw, rules: model.prefs.fuzzy, traditional: model.prefs.traditional) ?? []
+        guard !model.raw.isEmpty else {
+            imeRequestGen &+= 1
+            model.choices = []
+            return
+        }
+        // Always populate local Lexicon immediately if available as zero-latency fallback.
+        let localChoices = lexicon?.lookup(model.raw, rules: model.prefs.fuzzy, traditional: model.prefs.traditional) ?? []
+        model.choices = localChoices
+        // Route non-secure composition to active external `slot.keyboard.ime` plugin via Broker v2.1.
+        guard !model.secure, !IsSecureEventInputEnabled(), model.packSnapshot.hasCustomImeProvider else {
+            return
+        }
+        imeRequestGen &+= 1
+        let gen = imeRequestGen
+        let rawSnap = model.raw
+        let tradSnap = model.prefs.traditional
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let remote = EldenIMEBrokerClient.compose(
+                raw: rawSnap,
+                nineKey: false,
+                traditional: tradSnap,
+                secure: false
+            )
+            guard let remote, !remote.isEmpty else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.imeRequestGen == gen, self.model.raw == rawSnap, !self.model.secure else { return }
+                self.model.choices = remote.map { Suggestion(text: $0.text, consumed: $0.consumed) }
+            }
+        }
     }
     func resolveComposition() -> Bool {
         while !model.raw.isEmpty {
@@ -2664,8 +2711,15 @@ private func resolveLexiconURL() -> URL? {
 @MainActor
 private func loadLexicon(for cv: FullKeyboardCanvasView) {
     let lexiconURL = resolveLexiconURL()
+    let extraURLs: [URL]
+    if !cv.model.packSnapshot.safeMode,
+       let extra = cv.model.packSnapshot.activeLexiconPack?.dataURL {
+        extraURLs = [extra]
+    } else {
+        extraURLs = []
+    }
     DispatchQueue.global(qos: .userInitiated).async { [weak cv] in
-        let lexicon = lexiconURL.flatMap { try? Lexicon(url: $0) }
+        let lexicon = lexiconURL.flatMap { try? Lexicon(url: $0, extraPackURLs: extraURLs) }
         DispatchQueue.main.async { [weak cv] in
             cv?.lexicon = lexicon
             if CommandLine.arguments.contains("--input-status"), let cv, cv.model.previewText == nil {
@@ -2717,6 +2771,17 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             return
         }
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return }
+        if item.isVoice && !model.packSnapshot.safeMode
+            && model.packSnapshot.activeVoiceProviderId != EldenPluginSlot.slotVoice.defaultBuiltinId {
+            DistributedNotificationCenter.default().postNotificationName(
+                EldenPluginPaths.voiceEventNotificationName,
+                object: "toggle",
+                userInfo: nil,
+                deliverImmediately: true
+            )
+            shortcutNotice("已触发语音插件")
+            return
+        }
         if item.isVoice && model.prefs.localVoice == true, let owner {
             shortcutPress.speech.changed = { [weak self] state in
                 guard let self else { return }
@@ -3625,6 +3690,11 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         }
         model.customLayoutChanged = { [weak self] in
             self?.canvas?.switchPage()
+        }
+        model.contentPacksChanged = { [weak self] _ in
+            guard let self, let cv = self.canvas else { return }
+            loadLexicon(for: cv)
+            cv.switchPage()
         }
         model.refreshOpacity?(model.transparency)
         if preview { cv.switchPage() } else { cv.inputSourceChanged() }

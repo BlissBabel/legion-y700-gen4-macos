@@ -68,7 +68,7 @@ swiftc -O -target arm64-apple-macos15.0 \
   -framework AppKit -framework SwiftUI -framework Foundation -framework IOKit -framework SystemConfiguration \
   -framework Carbon -framework Security -framework CoreAudio -framework AudioToolbox \
   -import-objc-header "$DIR/../EldenLockSwitch.h" \
-  "$DIR/../EldenLockBackdrop.swift" "$DIR/../EldenPluginContract.swift" "$DIR/CenterOverlayPacks.swift" "$DIR/SlotManager.swift" "$DIR/PluginSupervisor.swift" \
+  "$DIR/../EldenLockBackdrop.swift" "$DIR/../EldenPluginContract.swift" "$DIR/CenterOverlayPacks.swift" "$DIR/AutomationEngine.swift" "$DIR/SlotManager.swift" "$DIR/PluginSupervisor.swift" \
   "$DIR/NPU.swift" "$DIR/SleepPolicy.swift" "$DIR/BootSwitch.swift" \
   "$DIR/../SystemUpdate.swift" "$DIR/LockWakeState.swift" "$DIR/EldenStatus.swift" -o "$APP/Contents/MacOS/EldenStatus"
 

@@ -32,6 +32,34 @@
       "min_host_version": "3.1.0"
     },
     {
+      "id": "com.elden.example.ime-shuangpin-demo",
+      "name": "小鹤双拼候选词示例引擎 (Python)",
+      "version": "1.0.0",
+      "author": "Elden Community",
+      "description": "Protocol v2.1 示例：基于 slot.keyboard.ime + ime.compose 提供可替换候选词引擎，密码框物理隔离不透传。",
+      "kind": "slot_provider",
+      "slot": "slot.keyboard.ime",
+      "download_url": "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest/download/ime-shuangpin-demo.eldenpack",
+      "mirror_urls": [],
+      "sha256": "",
+      "capabilities": ["ime.compose"],
+      "min_host_version": "3.1.0"
+    },
+    {
+      "id": "com.elden.example.inline-monitor-demo",
+      "name": "内联状态监视示例 (Python)",
+      "version": "1.0.0",
+      "author": "Elden Community",
+      "description": "Protocol v2.1 示例：演示 EldenCenter 左侧栏内联页（embed: sidebar_inline）、多槽位菜单栏小组件与只读诊断项上报。",
+      "kind": "extension",
+      "slot": "center.page",
+      "download_url": "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest/download/inline-monitor-demo.eldenpack",
+      "mirror_urls": [],
+      "sha256": "",
+      "capabilities": ["telemetry.read", "ui.panel", "ui.statusbar", "diagnostics.read"],
+      "min_host_version": "3.1.0"
+    },
+    {
       "id": "com.elden.example.python-minimal-card",
       "name": "极简卡片模板 (Python)",
       "version": "1.0.0",

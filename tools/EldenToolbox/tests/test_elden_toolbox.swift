@@ -677,18 +677,18 @@ struct TestEldenToolbox {
         if let repoRoot = repoCandidates.first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("registry/plugins-v2.json").path) }) {
             let regData = try Data(contentsOf: repoRoot.appendingPathComponent("registry/plugins-v2.json"))
             let catalog = try JSONDecoder().decode(EldenStoreCatalog.self, from: regData)
-            precondition(catalog.schemaVersion == 2 && catalog.items.count >= 3)
+            precondition(catalog.schemaVersion == 2 && catalog.items.count >= 5)
 
             let emptyDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("elden-tb-empty-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: emptyDir) }
             var totalBuiltinPacks = 0
-            for group in ["keyboard-packs", "center-packs", "overlay-packs", "trackpad-packs", "lockscreen-packs"] {
+            for group in ["keyboard-packs", "center-packs", "overlay-packs", "trackpad-packs", "lockscreen-packs", "automation-packs"] {
                 let gDir = repoRoot.appendingPathComponent("plugins/builtin/\(group)", isDirectory: true)
                 let found = EldenPluginDiscovery.discoverAll(builtinDir: gDir, adminDir: emptyDir, userDir: emptyDir)
                 totalBuiltinPacks += found.count
             }
-            precondition(totalBuiltinPacks == 22, "expected 22 bundled v2 packs (8+3+3+5+3), got \(totalBuiltinPacks)")
+            precondition(totalBuiltinPacks == 31, "expected 31 bundled v2/v2.1 packs (13+3+3+5+3+4), got \(totalBuiltinPacks)")
         } else {
             assertionFailure("could not locate registry/plugins-v2.json from \(cwd.path)")
         }

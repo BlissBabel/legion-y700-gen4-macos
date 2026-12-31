@@ -216,6 +216,9 @@ struct Preferences: Codable, Equatable {
     }
     var themeChanged: ((LoadedTheme) -> Void)?
     var customLayoutChanged: (() -> Void)?
+    var contentPacksChanged: ((KeyboardPackSnapshot) -> Void)?
+    private var lastAppliedLexiconId: String = KeyboardLexiconPackSpec.defaultId
+    private var lastAppliedSymbolsId: String = KeyboardSymbolsPackSpec.defaultId
     var activeTheme: LoadedTheme { packSnapshot.activeTheme }
     var activeCustomLayout: KeyboardLayoutSpec? {
         guard !secure, let cid = activeCustomLayoutId else { return nil }
@@ -287,7 +290,7 @@ struct Preferences: Codable, Equatable {
     var mode: TypingMode {
         if secure { return .system }
         if board == .nine || (previewText != nil && board == .full) { return .pinyin }
-        if sourceMode == .pinyin && !prefs.usesBuiltinPinyin { return .system }
+        if sourceMode == .pinyin && !prefs.usesBuiltinPinyin && !packSnapshot.hasCustomImeProvider { return .system }
         return sourceMode
     }
     var usesNineSize: Bool { !secure && prefs.usesNineSize }
@@ -336,7 +339,34 @@ struct Preferences: Codable, Equatable {
         } else if snap.activeLayoutId == nil {
             lastAppliedLayoutSlotId = nil
         }
+        let lexChanged = snap.activeLexiconId != lastAppliedLexiconId
+        let symChanged = snap.activeSymbolsId != lastAppliedSymbolsId
+        lastAppliedLexiconId = snap.activeLexiconId
+        lastAppliedSymbolsId = snap.activeSymbolsId
+        if lexChanged || symChanged {
+            contentPacksChanged?(snap)
+        }
         themeChanged?(snap.activeTheme)
+    }
+
+    var packShortcuts: [Shortcut] {
+        guard !packSnapshot.safeMode,
+              let items = packSnapshot.activeShortcutsPack?.spec.shortcuts,
+              !items.isEmpty else {
+            return []
+        }
+        return items.enumerated().map { idx, item in
+            Shortcut(
+                id: "pack:\(packSnapshot.activeShortcutsId):\(idx)",
+                name: item.name,
+                key: item.key,
+                command: item.command ?? false,
+                shift: item.shift ?? false,
+                option: item.option ?? false,
+                control: item.control ?? false,
+                hold: item.hold
+            )
+        }
     }
 
     func selectTheme(_ themeId: String) {
@@ -350,7 +380,15 @@ struct Preferences: Codable, Equatable {
             activeThemeId: snap.themes.contains(where: { $0.id == themeId }) ? themeId : KeyboardThemeSpec.defaultGlassId,
             enabledLayoutIds: snap.enabledLayoutIds,
             safeMode: snap.safeMode,
-            activeLayoutId: snap.activeLayoutId
+            activeLayoutId: snap.activeLayoutId,
+            lexiconPacks: snap.lexiconPacks,
+            symbolPacks: snap.symbolPacks,
+            shortcutPacks: snap.shortcutPacks,
+            activeLexiconId: snap.activeLexiconId,
+            activeSymbolsId: snap.activeSymbolsId,
+            activeShortcutsId: snap.activeShortcutsId,
+            activeImeProviderId: snap.activeImeProviderId,
+            activeVoiceProviderId: snap.activeVoiceProviderId
         )
         packSnapshot = updated
         themeChanged?(updated.activeTheme)
@@ -376,7 +414,16 @@ struct Preferences: Codable, Equatable {
             layouts: packSnapshot.layouts,
             activeThemeId: packSnapshot.activeThemeId,
             enabledLayoutIds: finalIds,
-            safeMode: packSnapshot.safeMode
+            safeMode: packSnapshot.safeMode,
+            activeLayoutId: packSnapshot.activeLayoutId,
+            lexiconPacks: packSnapshot.lexiconPacks,
+            symbolPacks: packSnapshot.symbolPacks,
+            shortcutPacks: packSnapshot.shortcutPacks,
+            activeLexiconId: packSnapshot.activeLexiconId,
+            activeSymbolsId: packSnapshot.activeSymbolsId,
+            activeShortcutsId: packSnapshot.activeShortcutsId,
+            activeImeProviderId: packSnapshot.activeImeProviderId,
+            activeVoiceProviderId: packSnapshot.activeVoiceProviderId
         )
         packSnapshot = updated
         if let cid = activeCustomLayoutId,

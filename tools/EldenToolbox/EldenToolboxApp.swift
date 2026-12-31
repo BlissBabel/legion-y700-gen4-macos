@@ -129,6 +129,7 @@ final class ToolboxViewModel: ObservableObject {
     @Published var confirmRestoreLock = false
     @Published var confirmEnsureIdentity = false
     @Published var selectedSection: ToolboxSection? = .overview
+    @Published var selectedInlinePluginId: String? = nil
     @Published var permissionFilter: PermissionFilter = .ungrantedOnly
     @Published var package = ComponentPackage.bundled()
     @Published var componentMessage = ""
@@ -244,6 +245,10 @@ final class ToolboxViewModel: ObservableObject {
         let panelSubtitle: String?
         let panelSymbol: String?
         let panelMode: String?
+        let panelEmbedMode: String?
+        let panelSpec: EldenPluginCardSpec?
+        let menubarItem: EldenPluginMenubarItem?
+        let diagnosticChecks: [EldenPluginDiagnosticCheck]
         let allowSecureField: Bool
 
         var id: String { plugin.id }
@@ -257,6 +262,40 @@ final class ToolboxViewModel: ObservableObject {
         DistributedNotificationCenter.default().postNotificationName(
             EldenPluginPaths.openPanelNotificationName,
             object: pluginId,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+    }
+
+    func dispatchInlinePluginAction(pluginId: String, actionId: String, value: Any?) {
+        var payload: [String: Any] = ["plugin_id": pluginId, "action_id": actionId]
+        if let value { payload["value"] = value }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else { return }
+        DistributedNotificationCenter.default().postNotificationName(
+            EldenPluginPaths.inlineActionNotificationName,
+            object: json,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+    }
+
+    func toggleMenubarWidget(_ pluginId: String) {
+        var st = EldenSlotSelectionStore.load()
+        if let idx = st.enabledMenubarWidgets.firstIndex(of: pluginId) {
+            st.enabledMenubarWidgets.remove(at: idx)
+        } else {
+            if st.enabledMenubarWidgets.count >= 4 {
+                showBanner("菜单栏小组件最多同时显示 4 个，请先关闭其他项。", isError: true)
+                return
+            }
+            st.enabledMenubarWidgets.append(pluginId)
+        }
+        try? st.save()
+        slotStore = st
+        DistributedNotificationCenter.default().postNotificationName(
+            EldenPluginPaths.reloadSlotsNotificationName,
+            object: nil,
             userInfo: nil,
             deliverImmediately: true
         )
@@ -507,6 +546,10 @@ final class ToolboxViewModel: ObservableObject {
                 panelSubtitle: rt?.panelSubtitle,
                 panelSymbol: rt?.panelSymbol,
                 panelMode: rt?.panelMode,
+                panelEmbedMode: rt?.panelEmbedMode,
+                panelSpec: rt?.panelSpec,
+                menubarItem: rt?.menubarItem,
+                diagnosticChecks: rt?.diagnosticChecks ?? [],
                 allowSecureField: store.isSecureFieldExplicitlyApproved(for: p)
             )
         }
@@ -1036,17 +1079,30 @@ private struct ToolboxRootView: View {
                 if !vm.activePluginPanels.isEmpty {
                     Section("插件面板") {
                         ForEach(vm.activePluginPanels) { item in
+                            let isInline = (item.panelEmbedMode == "sidebar_inline")
+                            let isSelected = isInline && (vm.selectedInlinePluginId == item.id)
                             Button {
-                                vm.openPluginPanel(item.id)
+                                if isInline {
+                                    vm.selectedInlinePluginId = item.id
+                                } else {
+                                    vm.openPluginPanel(item.id)
+                                }
                             } label: {
                                 HStack(spacing: 8) {
                                     Label(item.panelTitle ?? item.plugin.manifest.name, systemImage: item.panelSymbol ?? "macwindow")
                                     Spacer()
-                                    Image(systemName: "arrow.up.forward.square")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                    if !isInline {
+                                        Image(systemName: "arrow.up.forward.square")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                                 .padding(.vertical, 2)
+                                .padding(.horizontal, isSelected ? 4 : 0)
+                                .background(
+                                    isSelected ? Color.accentColor.opacity(0.16) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
                             }
                             .buttonStyle(.plain)
                         }
@@ -1075,7 +1131,10 @@ private struct ToolboxRootView: View {
                     Divider()
                 }
 
-                if let snap = vm.snapshot {
+                if let inlineId = vm.selectedInlinePluginId,
+                   let inlineItem = vm.activePluginPanels.first(where: { $0.id == inlineId && $0.panelEmbedMode == "sidebar_inline" }) {
+                    InlinePluginPageView(item: inlineItem, vm: vm)
+                } else if let snap = vm.snapshot {
                     switch vm.selectedSection ?? .overview {
                     case .overview:
                         OverviewPage(snap: snap, vm: vm)
@@ -1114,6 +1173,9 @@ private struct ToolboxRootView: View {
             }
         }
         .frame(minWidth: 780, minHeight: 520)
+        .onChange(of: vm.selectedSection) { _, _ in
+            vm.selectedInlinePluginId = nil
+        }
         .onAppear {
             NSApp.setActivationPolicy(.regular)
             NSApp.activate(ignoringOtherApps: true)
@@ -2008,6 +2070,42 @@ private struct DiagnosticsPage: View {
                 }
             }
 
+            let pluginDiagItems = vm.plugins.filter { $0.runtimeState == .running && !$0.diagnosticChecks.isEmpty }
+            if !pluginDiagItems.isEmpty {
+                Section("插件扩展诊断项") {
+                    ForEach(pluginDiagItems) { item in
+                        ForEach(item.diagnosticChecks, id: \.id) { ch in
+                            let color: Color = {
+                                switch ch.normalizedStatus {
+                                case "pass": return .green
+                                case "warn": return .orange
+                                case "fail": return .red
+                                default: return .blue
+                                }
+                            }()
+                            let sym: String = {
+                                switch ch.normalizedStatus {
+                                case "pass": return "checkmark.circle.fill"
+                                case "warn": return "exclamationmark.triangle.fill"
+                                case "fail": return "xmark.octagon.fill"
+                                default: return "info.circle.fill"
+                                }
+                            }()
+                            HStack(alignment: .top, spacing: 10) {
+                                Image(systemName: sym).foregroundStyle(color)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(ch.title).font(.headline)
+                                        Text(item.plugin.manifest.name).font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                    Text(ch.detail).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Section("救援与诊断工具") {
                 if snap.system.espLeaseReady {
                     HStack {
@@ -2107,6 +2205,8 @@ private struct PluginsPage: View {
         ("center", "控制中心"),
         ("overlay", "悬浮窗"),
         ("lockscreen", "锁屏主题"),
+        ("automation", "自动化"),
+        ("menubar", "菜单栏"),
         ("provider", "整套替换"),
     ]
 
@@ -2115,12 +2215,24 @@ private struct PluginsPage: View {
         if slotFilter == "provider" { return kind == .slotProvider }
         guard let slot else { return false }
         switch slotFilter {
-        case "keyboard": return slot == .keyboardTheme || slot == .keyboardLayout || slot == .slotKeyboard
-        case "trackpad": return slot == .trackpadTheme || slot == .trackpadGestures || slot == .slotTrackpad
-        case "center": return slot == .centerTheme || slot == .centerWidget || slot == .slotControlCenter
-        case "overlay": return slot == .overlayTheme || slot == .slotOverlayHud || slot == .slotOverlayRotation
-        case "lockscreen": return slot == .lockscreenTheme
-        default: return true
+        case "keyboard":
+            return slot == .keyboardTheme || slot == .keyboardLayout || slot == .keyboardLexicon ||
+                slot == .keyboardSymbols || slot == .keyboardShortcuts ||
+                slot == .slotKeyboard || slot == .slotKeyboardIme || slot == .slotVoice
+        case "trackpad":
+            return slot == .trackpadTheme || slot == .trackpadGestures || slot == .slotTrackpad
+        case "center":
+            return slot == .centerTheme || slot == .centerWidget || slot == .centerPage || slot == .slotControlCenter
+        case "overlay":
+            return slot == .overlayTheme || slot == .slotOverlayHud || slot == .slotOverlayRotation
+        case "lockscreen":
+            return slot == .lockscreenTheme
+        case "automation":
+            return slot == .automationProfile
+        case "menubar":
+            return slot == .menubarWidget
+        default:
+            return true
         }
     }
 
@@ -2283,6 +2395,26 @@ private struct PluginsPage: View {
                 if options.isEmpty {
                     Text("当前使用官方内置默认：\(slot.defaultBuiltinId)（可在插件广场或拖入 .eldenpack 添加更多）")
                         .font(.caption).foregroundStyle(.secondary)
+                } else if slot == .menubarWidget {
+                    let enabledIds = Set(vm.slotStore.enabledMenubarWidgets)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 200), spacing: 8)], spacing: 8) {
+                        ForEach(options) { opt in
+                            Toggle(isOn: Binding(
+                                get: { enabledIds.contains(opt.id) },
+                                set: { _ in vm.toggleMenubarWidget(opt.id) }
+                            )) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(opt.plugin.manifest.name).font(.callout.weight(.medium))
+                                    Text(opt.plugin.source.displayName).font(.caption2).foregroundStyle(.secondary)
+                                }
+                            }
+                            .toggleStyle(.switch)
+                            .padding(10)
+                            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                    }
+                    Text("最多同时在顶部菜单栏显示 4 个小组件（当前已启用 \(enabledIds.count)/4）。")
+                        .font(.caption2).foregroundStyle(.secondary)
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 180), spacing: 8)], spacing: 8) {
                         ForEach(options) { opt in
@@ -2587,5 +2719,154 @@ private struct PluginItemCard: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke((item.runtimeState == .faulted ? Color.red : (item.trust == .pending ? Color.orange : Color.primary)).opacity(0.15), lineWidth: 1)
         )
+    }
+}
+
+private struct InlinePluginPageView: View {
+    let item: ToolboxViewModel.PluginDisplayItem
+    @ObservedObject var vm: ToolboxViewModel
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 12) {
+                    Image(systemName: item.panelSymbol ?? "macwindow")
+                        .font(.title2)
+                        .foregroundStyle(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.panelTitle ?? item.plugin.manifest.name)
+                            .font(.title2.bold())
+                        if let sub = item.panelSubtitle, !sub.isEmpty {
+                            Text(sub).font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Text(item.plugin.manifest.id)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Divider()
+                if let spec = item.panelSpec, !spec.items.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 6) {
+                            if let sym = spec.symbol, !sym.isEmpty {
+                                Image(systemName: sym).foregroundStyle(Color.accentColor)
+                            }
+                            Text(spec.title).font(.headline)
+                        }
+                        ForEach(Array(spec.items.enumerated()), id: \.offset) { _, uiItem in
+                            renderItem(uiItem)
+                        }
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                } else {
+                    Text("该内联插件页面当前未上报任何声明式控件。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    @ViewBuilder
+    private func renderItem(_ uiItem: EldenPluginUIItem) -> some View {
+        switch uiItem.kind {
+        case "metric":
+            HStack {
+                if let sym = uiItem.symbol, !sym.isEmpty {
+                    Image(systemName: sym).foregroundStyle(.secondary)
+                }
+                Text(uiItem.title ?? "")
+                Spacer()
+                Text(uiItem.value ?? "--").font(.callout.monospacedDigit().weight(.semibold))
+            }
+        case "note":
+            Text(uiItem.subtitle ?? uiItem.title ?? "")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case "toggle":
+            if let aid = uiItem.id, !aid.isEmpty {
+                Toggle(uiItem.title ?? aid, isOn: Binding(
+                    get: { uiItem.boolValue ?? false },
+                    set: { vm.dispatchInlinePluginAction(pluginId: item.id, actionId: aid, value: $0) }
+                ))
+            }
+        case "button":
+            HStack {
+                if let sym = uiItem.symbol, !sym.isEmpty {
+                    Image(systemName: sym).foregroundStyle(.secondary)
+                }
+                Text(uiItem.title ?? "")
+                Spacer()
+                Button(uiItem.buttonTitle ?? "执行") {
+                    if let aid = uiItem.id, !aid.isEmpty {
+                        vm.dispatchInlinePluginAction(pluginId: item.id, actionId: aid, value: true)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        case "segmented":
+            if let aid = uiItem.id, let options = uiItem.options, !options.isEmpty {
+                Picker(uiItem.title ?? "", selection: Binding(
+                    get: { uiItem.intValue ?? 0 },
+                    set: { vm.dispatchInlinePluginAction(pluginId: item.id, actionId: aid, value: $0) }
+                )) {
+                    ForEach(Array(options.enumerated()), id: \.offset) { idx, label in
+                        Text(label).tag(idx)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+        case "slider":
+            if let aid = uiItem.id {
+                let lo = uiItem.minValue ?? 0
+                let hi = max(lo + 0.01, uiItem.maxValue ?? 1)
+                HStack {
+                    Text(uiItem.title ?? "")
+                    Slider(value: Binding(
+                        get: { uiItem.doubleValue ?? lo },
+                        set: { vm.dispatchInlinePluginAction(pluginId: item.id, actionId: aid, value: $0) }
+                    ), in: lo...hi)
+                }
+            }
+        case "ring":
+            HStack {
+                Text(uiItem.title ?? "")
+                Spacer()
+                ProgressView(value: min(1.0, max(0.0, (uiItem.doubleValue ?? 0) / max(0.01, uiItem.maxValue ?? 1))))
+                    .frame(width: 120)
+                Text(uiItem.value ?? "").font(.caption.monospacedDigit())
+            }
+        case "sparkline":
+            HStack {
+                Text(uiItem.title ?? "")
+                Spacer()
+                Text((uiItem.series ?? []).suffix(8).map { String(format: "%.1f", $0) }.joined(separator: " → "))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        case "grid":
+            if let buttons = uiItem.gridButtons, !buttons.isEmpty {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 8)], spacing: 8) {
+                    ForEach(buttons, id: \.id) { btn in
+                        Button {
+                            vm.dispatchInlinePluginAction(pluginId: item.id, actionId: btn.id, value: !(btn.active ?? false))
+                        } label: {
+                            Label(btn.title, systemImage: btn.symbol ?? "circle")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint((btn.active ?? false) ? .accentColor : .secondary)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        default:
+            EmptyView()
+        }
     }
 }

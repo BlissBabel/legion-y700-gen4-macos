@@ -6496,6 +6496,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var barWidth: CGFloat = 0
     private var pendingBarWidth: CGFloat?
     private var lastPluginBarKey: String = ""
+    private let automationEvaluator = AutomationEvaluator(cooldownSeconds: 2.0)
+    private var pluginMenubarItems: [String: NSStatusItem] = [:]
+    private var pluginMenubarActions: [String: (pluginId: String, actionId: String)] = [:]
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var daemonSyncTasks: [DispatchWorkItem] = []
 
@@ -6647,9 +6650,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 forName: NSApplication.didChangeScreenParametersNotification,
                 object: nil,
                 queue: .main
-            ) { _ in
+            ) { [weak self] _ in
                 Task { @MainActor in
                     PluginSupervisor.shared.broadcastDisplay(PluginSupervisor.collectCurrentDisplayObservation())
+                    self?.evaluateAutomationIfNeeded()
                 }
             }
         )
@@ -6740,6 +6744,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         for obs in lifecycleObservers { wsnc.removeObserver(obs) }
         lifecycleObservers.removeAll()
         removePanelMonitors()
+        for (_, item) in pluginMenubarItems {
+            NSStatusBar.system.removeStatusItem(item)
+        }
+        pluginMenubarItems.removeAll()
+        pluginMenubarActions.removeAll()
         DesktopController.shared.restore()
         PluginSupervisor.shared.stopAll()
         HelperSupervisor.shared.stopAll()
@@ -6876,6 +6885,140 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let description = fields.map { $0.value(s) }.joined(separator: "，")
         btn.setAccessibilityLabel("Y700 状态中心，" + description)
         btn.toolTip = description
+        updatePluginMenubarItems()
+    }
+
+    private func updatePluginMenubarItems() {
+        let safeMode = SlotManager.shared.isSafeModeActive
+        if safeMode {
+            if !pluginMenubarItems.isEmpty {
+                for (_, item) in pluginMenubarItems {
+                    NSStatusBar.system.removeStatusItem(item)
+                }
+                pluginMenubarItems.removeAll()
+                pluginMenubarActions.removeAll()
+            }
+            return
+        }
+        var allowedIds: [String] = []
+        var seen = Set<String>()
+        for rawId in SlotManager.shared.store.enabledMenubarWidgets {
+            if seen.insert(rawId).inserted {
+                allowedIds.append(rawId)
+                if allowedIds.count >= 4 { break }
+            }
+        }
+        let allowedSet = Set(allowedIds)
+        let activeEntries = PluginSupervisor.shared.menubarItems.filter { allowedSet.contains($0.pluginId) }
+        let activeIds = Set(activeEntries.map(\.pluginId))
+
+        // Remove stale or disabled items.
+        for key in Array(pluginMenubarItems.keys) where !activeIds.contains(key) {
+            if let old = pluginMenubarItems.removeValue(forKey: key) {
+                NSStatusBar.system.removeStatusItem(old)
+            }
+            pluginMenubarActions.removeValue(forKey: key)
+        }
+
+        for entry in activeEntries {
+            let statusItem: NSStatusItem
+            if let existing = pluginMenubarItems[entry.pluginId] {
+                statusItem = existing
+            } else {
+                let created = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                pluginMenubarItems[entry.pluginId] = created
+                statusItem = created
+            }
+            guard let btn = statusItem.button else { continue }
+            btn.identifier = NSUserInterfaceItemIdentifier(entry.pluginId)
+            btn.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            btn.lineBreakMode = .byTruncatingTail
+            (btn.cell as? NSButtonCell)?.usesSingleLineMode = true
+            btn.title = entry.item.sanitizedText
+            if let sym = entry.item.sanitizedSymbol,
+               let img = NSImage(systemSymbolName: sym, accessibilityDescription: entry.item.tooltip ?? entry.item.sanitizedText) {
+                img.isTemplate = true
+                btn.image = img
+                btn.imagePosition = entry.item.sanitizedText.isEmpty ? .imageOnly : .imageLeading
+            } else {
+                btn.image = nil
+                btn.imagePosition = .noImage
+            }
+            btn.toolTip = entry.item.tooltip ?? entry.item.sanitizedText
+            if let aid = entry.item.actionId, !aid.isEmpty {
+                pluginMenubarActions[entry.pluginId] = (pluginId: entry.pluginId, actionId: aid)
+                btn.target = self
+                btn.action = #selector(pluginMenubarItemClicked(_:))
+            } else {
+                pluginMenubarActions.removeValue(forKey: entry.pluginId)
+                btn.target = nil
+                btn.action = nil
+            }
+        }
+    }
+
+    @objc private func pluginMenubarItemClicked(_ sender: NSStatusBarButton) {
+        guard let key = sender.identifier?.rawValue,
+              let meta = pluginMenubarActions[key] else { return }
+        PluginSupervisor.shared.dispatchUIAction(pluginId: meta.pluginId, actionId: meta.actionId, value: true)
+    }
+
+    private func evaluateAutomationIfNeeded() {
+        let safeMode = SlotManager.shared.isSafeModeActive
+        if safeMode {
+            automationEvaluator.reset()
+            return
+        }
+        let profile = AutomationPackRegistry.activeProfile().spec
+        guard !profile.rules.isEmpty else {
+            automationEvaluator.reset()
+            return
+        }
+        let ctx = AutomationContext(
+            frontBundleId: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+            externalDisplayConnected: NSScreen.screens.count > 1,
+            onACPower: lastTelemetrySnapshot.externalConnected,
+            hourOfDay: Calendar.current.component(.hour, from: Date())
+        )
+        let actions = automationEvaluator.evaluate(profile: profile, context: ctx, safeMode: false)
+        guard !actions.isEmpty else { return }
+        for action in actions {
+            switch action.op {
+            case "refresh.set":
+                if EldenPluginSystemControlGate.allowedRefreshModes.contains(action.value.lowercased()) {
+                    _ = panelVC.applyPluginSystemControl(.refreshSet(mode: action.value.lowercased()))
+                }
+            case "performance.set":
+                if EldenPluginSystemControlGate.allowedProfiles.contains(action.value.lowercased()) {
+                    _ = panelVC.applyPluginSystemControl(.performanceSet(profile: action.value.lowercased()))
+                }
+            case "wifi_low_latency.set":
+                if EldenPluginSystemControlGate.allowedWifiModes.contains(action.value.lowercased()) {
+                    _ = panelVC.applyPluginSystemControl(.wifiLowLatencySet(mode: action.value.lowercased()))
+                }
+            case "sleep_save.set":
+                let enabled = (action.value == "1" || action.value.lowercased() == "true" || action.value.lowercased() == "on")
+                _ = panelVC.applyPluginSystemControl(.sleepSaveSet(enabled: enabled))
+            case "brightness.set":
+                if let val = Double(action.value), val.isFinite {
+                    _ = panelVC.applyPluginSystemControl(.brightnessSet(level: min(1.0, max(0.0, val))))
+                }
+            case "volume.set":
+                if let val = Double(action.value), val.isFinite {
+                    _ = panelVC.applyPluginSystemControl(.volumeSet(level: min(1.0, max(0.0, val))))
+                }
+            case "center.theme.set":
+                SlotManager.shared.select(action.value, for: .centerTheme)
+            case "keyboard.theme.set":
+                SlotManager.shared.select(action.value, for: .keyboardTheme)
+            case "charge_limit.set":
+                if let pct = Int(action.value), (50...100).contains(pct) {
+                    _ = IOKitReader.setProperty(ofClass: "ErhaiPower", key: "EldenChargeLimitPercent", value: NSNumber(value: pct))
+                }
+            default:
+                break
+            }
+        }
     }
 
     private func refresh() {
@@ -6907,10 +7050,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             panelVC.update(with: s)
         }
         PluginSupervisor.shared.broadcastTelemetry(s.toPluginDictionary())
+        evaluateAutomationIfNeeded()
     }
 
     @objc private func handleReloadLayout(_ note: Notification) {
+        automationEvaluator.reset()
         panelVC.reloadPopoverLayout()
+        updatePluginMenubarItems()
     }
 
     @objc private func frontAppChanged(_ note: Notification) {
@@ -6918,11 +7064,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
            app.processIdentifier != ProcessInfo.processInfo.processIdentifier { closePanel() }
         writeRefreshHint()
         scheduleDaemonRefreshSync()
+        evaluateAutomationIfNeeded()
     }
 
     @objc private func powerStateChanged(_ note: Notification) {
         writeRefreshHint()
         scheduleDaemonRefreshSync()
+        evaluateAutomationIfNeeded()
     }
 
     private func writeRefreshHint() {

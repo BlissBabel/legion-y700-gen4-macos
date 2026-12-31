@@ -32,7 +32,7 @@ enum PackTests {
         try FileManager.default.createDirectory(at: userDir, withIntermediateDirectories: true)
 
         let discoveredBundled = EldenPluginDiscovery.discoverAll(builtinDir: bundledDir, adminDir: emptyDir, userDir: emptyDir)
-        precondition(discoveredBundled.count == 8, "expected 8 bundled keyboard packs, got \(discoveredBundled.count)")
+        precondition(discoveredBundled.count == 13, "expected 13 bundled keyboard packs (8 core + 5 v2.1 content), got \(discoveredBundled.count)")
         precondition(discoveredBundled.allSatisfy { !$0.manifest.parsedKind.executesCode })
 
         // 3. Community theme with valid sound asset & path-traversal sound asset (traversal must be dropped)
@@ -124,6 +124,33 @@ enum PackTests {
         precondition(safeSnap.activeTheme.id == KeyboardThemeSpec.defaultGlassId)
         precondition(!safeSnap.themes.contains(where: { $0.id == "com.community.kb.neon" }))
         precondition(safeSnap.enabledLayoutIds == KeyboardLayoutSpec.defaultEnabledLayoutIds)
-        print("PASS: keyboard theme/layout packs, 8 bundled v2 manifests, sound traversal guard, and safe mode")
+
+        // 5. Protocol v2.1 content packs (lexicon, symbols, shortcuts) and IME gate
+        precondition(snap.lexiconPacks.count >= 1, "expected at least 1 lexicon pack")
+        precondition(snap.symbolPacks.count >= 2, "expected at least 2 symbols packs (default + developer)")
+        precondition(snap.shortcutPacks.count >= 2, "expected at least 2 shortcuts packs (default + developer)")
+        precondition(snap.symbolPacks.contains(where: { $0.id == "org.elden.builtin.keyboard.symbols.developer" }))
+        precondition(snap.shortcutPacks.contains(where: { $0.id == "org.elden.builtin.keyboard.shortcuts.developer" }))
+
+        // Extra lexicon pack loading (JSON format)
+        let extraLexURL = userDir.appendingPathComponent("extra_lex.json")
+        try Data(#"{"entries":[{"code":"nihk","word":"你好","freq":100000}]}"#.utf8).write(to: extraLexURL)
+        let lex = try Lexicon(url: nil, extraPackURLs: [extraLexURL])
+        let lexMatches = lex.lookup("nihk", rules: [], traditional: false)
+        precondition(lexMatches.contains(where: { $0.text == "你好" }), "extra lexicon pack must contribute entries")
+
+        // IME gate physical secure-field isolation & candidate sanitization
+        precondition(!EldenPluginImeGate.validateRequest(raw: "nihk", isSecureField: true))
+        precondition(EldenPluginImeGate.validateRequest(raw: "nihk", isSecureField: false))
+        precondition(!EldenPluginImeGate.validateRequest(raw: "", isSecureField: false))
+        let dirtyCands = [
+            EldenPluginImeCandidate(text: "你好\n", consumed: 99, comment: "ok"),
+            EldenPluginImeCandidate(text: "", consumed: 1, comment: nil),
+        ]
+        let cleanCands = EldenPluginImeGate.sanitizeCandidates(dirtyCands, rawLength: 4)
+        precondition(cleanCands.count == 1)
+        precondition(cleanCands[0].text == "你好")
+        precondition(cleanCands[0].consumed == 4)
+        print("PASS: keyboard theme/layout/v2.1 content packs, 13 bundled v2 manifests, IME gate, sound traversal guard, and safe mode")
     }
 }

@@ -113,7 +113,7 @@ swiftc -O -target arm64-apple-macos15.0 -sdk "$SDK" \
   -framework AppKit -framework SwiftUI -framework Foundation -framework IOKit -framework SystemConfiguration \
   -framework Carbon -framework Security -framework CoreAudio -framework AudioToolbox \
   -import-objc-header "$TOOLS_DIR/EldenLockSwitch.h" \
-  "$TOOLS_DIR/EldenLockBackdrop.swift" "$TOOLS_DIR/EldenPluginContract.swift" "$STATUS_DIR/CenterOverlayPacks.swift" "$STATUS_DIR/SlotManager.swift" "$STATUS_DIR/PluginSupervisor.swift" \
+  "$TOOLS_DIR/EldenLockBackdrop.swift" "$TOOLS_DIR/EldenPluginContract.swift" "$STATUS_DIR/CenterOverlayPacks.swift" "$STATUS_DIR/AutomationEngine.swift" "$STATUS_DIR/SlotManager.swift" "$STATUS_DIR/PluginSupervisor.swift" \
   "$STATUS_DIR/NPU.swift" "$STATUS_DIR/SleepPolicy.swift" "$STATUS_DIR/BootSwitch.swift" \
   "$TOOLS_DIR/SystemUpdate.swift" "$STATUS_DIR/LockWakeState.swift" "$STATUS_DIR/EldenStatus.swift" \
   -o "$APP/Contents/MacOS/EldenCenter"
@@ -156,7 +156,7 @@ echo "==> [5/7] Compiling official built-in sandboxed plugins into Contents/Reso
 BUILTIN_PLUGINS_DIR="$APP/Contents/Resources/BuiltinPlugins"
 mkdir -p "$BUILTIN_PLUGINS_DIR"
 
-for pack_group in keyboard-packs center-packs overlay-packs trackpad-packs lockscreen-packs; do
+for pack_group in keyboard-packs center-packs overlay-packs trackpad-packs lockscreen-packs automation-packs; do
   PACK_GROUP_SRC="$REPO_ROOT/plugins/builtin/$pack_group"
   if [ -d "$PACK_GROUP_SRC" ]; then
     for pack in "$PACK_GROUP_SRC"/*; do

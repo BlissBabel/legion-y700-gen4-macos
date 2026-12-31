@@ -36,6 +36,20 @@ class TestPackEldenpack(unittest.TestCase):
             self.assertEqual(s_manifest["slot"], "slot.keyboard")
             self.assertEqual(s_digest, hashlib.sha256(out_slot.read_bytes()).hexdigest())
 
+            out_ime = Path(tmp) / "ime.eldenpack"
+            i_manifest, i_digest = pack_eldenpack.build_eldenpack(
+                REPO_ROOT / "plugins/examples/ime-shuangpin-demo", out_ime
+            )
+            self.assertEqual(i_manifest["slot"], "slot.keyboard.ime")
+            self.assertEqual(i_digest, hashlib.sha256(out_ime.read_bytes()).hexdigest())
+
+            out_inline = Path(tmp) / "inline.eldenpack"
+            p_manifest, p_digest = pack_eldenpack.build_eldenpack(
+                REPO_ROOT / "plugins/examples/inline-monitor-demo", out_inline
+            )
+            self.assertEqual(p_manifest["slot"], "center.page")
+            self.assertEqual(p_digest, hashlib.sha256(out_inline.read_bytes()).hexdigest())
+
     def test_reject_symlink_traversal_spoof_and_caps_in_theme(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

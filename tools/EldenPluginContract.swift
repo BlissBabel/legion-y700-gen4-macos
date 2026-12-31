@@ -78,6 +78,8 @@ enum EldenPluginPaths {
     static let reloadSlotsNotificationName = NSNotification.Name("org.elden.SlotManager.reload")
     static let safeModeNotificationName = NSNotification.Name("org.elden.SlotManager.safeModeChanged")
     static let openPanelNotificationName = NSNotification.Name("org.elden.PluginSupervisor.openPanel")
+    static let voiceEventNotificationName = NSNotification.Name("org.elden.SlotManager.voiceEvent")
+    static let inlineActionNotificationName = NSNotification.Name("org.elden.PluginSupervisor.inlineAction")
     static let builtinNamespacePrefix = "org.elden.builtin."
 }
 
@@ -114,15 +116,22 @@ enum EldenPluginSlot: String, Codable, CaseIterable, Hashable, Sendable {
     // Layer 1: declarative packs
     case keyboardTheme = "keyboard.theme"
     case keyboardLayout = "keyboard.layout"
+    case keyboardLexicon = "keyboard.lexicon"
+    case keyboardSymbols = "keyboard.symbols"
+    case keyboardShortcuts = "keyboard.shortcuts"
     case trackpadTheme = "trackpad.theme"
     case trackpadGestures = "trackpad.gestures"
     case centerTheme = "center.theme"
     case overlayTheme = "overlay.theme"
     case lockscreenTheme = "lockscreen.theme"
-    // Layer 2: declarative UI v2 widget
+    case automationProfile = "automation.profile"
+    // Layer 2: declarative UI v2 widget & inline panels
     case centerWidget = "center.widget"
+    case menubarWidget = "menubar.widget"
+    case centerPage = "center.page"
     // Layer 3: executable slot replacement providers
     case slotKeyboard = "slot.keyboard"
+    case slotKeyboardIme = "slot.keyboard.ime"
     case slotTrackpad = "slot.trackpad"
     case slotControlCenter = "slot.control_center"
     case slotOverlayRotation = "slot.overlay.rotation"
@@ -133,13 +142,20 @@ enum EldenPluginSlot: String, Codable, CaseIterable, Hashable, Sendable {
         switch self {
         case .keyboardTheme: return "org.elden.builtin.keyboard.theme.glass"
         case .keyboardLayout: return "org.elden.builtin.keyboard.layout.full"
+        case .keyboardLexicon: return "org.elden.builtin.keyboard.lexicon.default"
+        case .keyboardSymbols: return "org.elden.builtin.keyboard.symbols.default"
+        case .keyboardShortcuts: return "org.elden.builtin.keyboard.shortcuts.default"
         case .trackpadTheme: return "org.elden.builtin.trackpad.theme.default"
         case .trackpadGestures: return "org.elden.builtin.trackpad.gestures.default"
         case .centerTheme: return "org.elden.builtin.center.theme.glass"
         case .overlayTheme: return "org.elden.builtin.overlay.theme.capsule"
         case .lockscreenTheme: return "org.elden.builtin.lockscreen.theme.glass"
+        case .automationProfile: return "org.elden.builtin.automation.default"
         case .centerWidget: return "org.elden.builtin.center.widgets"
+        case .menubarWidget: return "org.elden.builtin.menubar.widgets"
+        case .centerPage: return "org.elden.builtin.center.pages"
         case .slotKeyboard: return "org.elden.builtin.keyboard"
+        case .slotKeyboardIme: return "org.elden.builtin.keyboard.ime"
         case .slotTrackpad: return "org.elden.builtin.trackpad"
         case .slotControlCenter: return "org.elden.builtin.control-center"
         case .slotOverlayRotation: return "org.elden.builtin.rotation-hud"
@@ -152,11 +168,13 @@ enum EldenPluginSlot: String, Codable, CaseIterable, Hashable, Sendable {
         switch self {
         case .keyboardTheme, .trackpadTheme, .centerTheme, .overlayTheme, .lockscreenTheme:
             return [.themePack]
-        case .keyboardLayout, .trackpadGestures:
+        case .keyboardLayout, .keyboardLexicon, .keyboardSymbols, .keyboardShortcuts, .trackpadGestures, .automationProfile:
             return [.layoutPack]
         case .centerWidget:
             return [.widget]
-        case .slotKeyboard, .slotTrackpad, .slotControlCenter, .slotOverlayRotation, .slotOverlayHud, .slotVoice:
+        case .menubarWidget, .centerPage:
+            return [.widget, .extensionPlugin]
+        case .slotKeyboard, .slotKeyboardIme, .slotTrackpad, .slotControlCenter, .slotOverlayRotation, .slotOverlayHud, .slotVoice:
             return [.slotProvider]
         }
     }
@@ -166,20 +184,27 @@ enum EldenPluginSlot: String, Codable, CaseIterable, Hashable, Sendable {
     }
 
     var isMultiSelect: Bool {
-        self == .keyboardLayout || self == .centerWidget
+        self == .keyboardLayout || self == .centerWidget || self == .menubarWidget || self == .centerPage
     }
 
     var displayName: String {
         switch self {
         case .keyboardTheme: return "键盘皮肤"
         case .keyboardLayout: return "键盘布局"
+        case .keyboardLexicon: return "键盘词库/码表"
+        case .keyboardSymbols: return "符号与表情库"
+        case .keyboardShortcuts: return "快捷键方案"
         case .trackpadTheme: return "触控板外观"
         case .trackpadGestures: return "触控板手势"
         case .centerTheme: return "控制中心主题"
         case .overlayTheme: return "悬浮窗样式"
         case .lockscreenTheme: return "锁屏主题"
+        case .automationProfile: return "场景自动化规则"
         case .centerWidget: return "控制中心小组件"
+        case .menubarWidget: return "菜单栏小组件"
+        case .centerPage: return "管理中心内联页"
         case .slotKeyboard: return "软键盘引擎"
+        case .slotKeyboardIme: return "输入法候选引擎"
         case .slotTrackpad: return "触控板引擎"
         case .slotControlCenter: return "控制中心面板"
         case .slotOverlayRotation: return "旋转提示浮层"
@@ -326,6 +351,9 @@ enum EldenPluginCapability: String, Codable, CaseIterable, Hashable, Sendable {
     case inputPointerEvent = "input.pointer_event"
     case focusObserve = "focus.observe"
     case displayObserve = "display.observe"
+    // Protocol v2.1 capabilities
+    case imeCompose = "ime.compose"
+    case diagnosticsRead = "diagnostics.read"
 
     var displayName: String {
         switch self {
@@ -342,6 +370,8 @@ enum EldenPluginCapability: String, Codable, CaseIterable, Hashable, Sendable {
         case .inputPointerEvent: return "指针与手势注入"
         case .focusObserve: return "只读焦点状态"
         case .displayObserve: return "显示布局与方向"
+        case .imeCompose: return "输入法候选词引擎"
+        case .diagnosticsRead: return "只读诊断扩展"
         }
     }
 
@@ -349,9 +379,9 @@ enum EldenPluginCapability: String, Codable, CaseIterable, Hashable, Sendable {
         switch self {
         case .inputInsertText, .systemControl, .inputKeyEvent, .inputSecureField, .inputPointerEvent:
             return "high"
-        case .focusObserve:
+        case .focusObserve, .imeCompose:
             return "medium"
-        case .telemetryRead, .uiStatusbar, .uiCard, .uiOverlay, .uiPanel, .hardwareHaptic, .displayObserve:
+        case .telemetryRead, .uiStatusbar, .uiCard, .uiOverlay, .uiPanel, .hardwareHaptic, .displayObserve, .diagnosticsRead:
             return "low"
         }
     }
@@ -375,6 +405,8 @@ enum EldenPluginCapability: String, Codable, CaseIterable, Hashable, Sendable {
         case .inputPointerEvent: return "向系统发送受频控的相对/绝对指针移动、点击、滚动与多指手势（锁屏拦截）"
         case .focusObserve: return "只读订阅是否处于输入框、是否为密码框与输入框矩形区域（绝不回传输入内容）"
         case .displayObserve: return "只读订阅屏幕方向、多显示器布局与分辨率变化"
+        case .imeCompose: return "为软键盘提供候选词与组词结果（密码框物理隔离，绝不透传按键串）"
+        case .diagnosticsRead: return "向系统与排障页提交只读健康诊断检查项"
         }
     }
 }
@@ -580,7 +612,8 @@ struct EldenPluginManifest: Codable, Equatable, Sendable {
                     return .failure(SchemaError(code: "executable_plugin_forbidden_for_slot"))
                 }
             } else if resolvedKind == .widget {
-                if let resolvedSlot = parsedSlot, resolvedSlot != .centerWidget {
+                if let resolvedSlot = parsedSlot,
+                   resolvedSlot != .centerWidget && resolvedSlot != .menubarWidget && resolvedSlot != .centerPage {
                     return .failure(SchemaError(code: "invalid_slot_for_widget"))
                 }
             }
@@ -844,6 +877,10 @@ struct EldenPluginRuntimeEntry: Codable, Equatable, Sendable {
     let panelSubtitle: String?
     let panelSymbol: String?
     let panelMode: String?
+    let panelEmbedMode: String?
+    let panelSpec: EldenPluginCardSpec?
+    let menubarItem: EldenPluginMenubarItem?
+    let diagnosticChecks: [EldenPluginDiagnosticCheck]?
     let lastHeartbeatAt: TimeInterval?
 
     init(
@@ -857,6 +894,10 @@ struct EldenPluginRuntimeEntry: Codable, Equatable, Sendable {
         panelSubtitle: String? = nil,
         panelSymbol: String? = nil,
         panelMode: String? = nil,
+        panelEmbedMode: String? = nil,
+        panelSpec: EldenPluginCardSpec? = nil,
+        menubarItem: EldenPluginMenubarItem? = nil,
+        diagnosticChecks: [EldenPluginDiagnosticCheck]? = nil,
         lastHeartbeatAt: TimeInterval?
     ) {
         self.id = id
@@ -869,6 +910,10 @@ struct EldenPluginRuntimeEntry: Codable, Equatable, Sendable {
         self.panelSubtitle = panelSubtitle
         self.panelSymbol = panelSymbol
         self.panelMode = panelMode
+        self.panelEmbedMode = panelEmbedMode
+        self.panelSpec = panelSpec
+        self.menubarItem = menubarItem
+        self.diagnosticChecks = diagnosticChecks
         self.lastHeartbeatAt = lastHeartbeatAt
     }
 }
@@ -1039,16 +1084,42 @@ struct EldenPluginPanelSpec: Codable, Equatable, Sendable {
     let subtitle: String?
     let symbol: String?
     let mode: String? // "window" | "subpage"
+    let embed: String? // "window" | "sidebar_inline"
     let buttonTitle: String?
     let items: [EldenPluginUIItem]?
+    let spec: EldenPluginCardSpec?
 
     enum CodingKeys: String, CodingKey {
-        case title, subtitle, symbol, mode, items
+        case title, subtitle, symbol, mode, embed, items, spec
         case buttonTitle = "button_title"
+    }
+
+    init(
+        title: String,
+        subtitle: String? = nil,
+        symbol: String? = nil,
+        mode: String? = nil,
+        embed: String? = nil,
+        buttonTitle: String? = nil,
+        items: [EldenPluginUIItem]? = nil,
+        spec: EldenPluginCardSpec? = nil
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.symbol = symbol
+        self.mode = mode
+        self.embed = embed
+        self.buttonTitle = buttonTitle
+        self.items = items
+        self.spec = spec
     }
 
     var resolvedMode: EldenPluginPanelMode {
         EldenPluginPanelMode(rawValue: mode ?? "window") ?? .window
+    }
+
+    var resolvedEmbedMode: String {
+        embed == "sidebar_inline" ? "sidebar_inline" : "window"
     }
 }
 
@@ -1079,8 +1150,42 @@ struct EldenSlotSelectionStore: Codable, Equatable, Sendable {
     var activeSlots: [String: String] = [:]
     var enabledLayouts: [String] = []
     var enabledWidgets: [String] = []
+    var enabledMenubarWidgets: [String] = []
     var safeMode: Bool = false
     var lastFallbackNotice: EldenSlotFallbackNotice? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case version, activeSlots, enabledLayouts, enabledWidgets, enabledMenubarWidgets, safeMode, lastFallbackNotice
+    }
+
+    init(
+        version: Int = 2,
+        activeSlots: [String: String] = [:],
+        enabledLayouts: [String] = [],
+        enabledWidgets: [String] = [],
+        enabledMenubarWidgets: [String] = [],
+        safeMode: Bool = false,
+        lastFallbackNotice: EldenSlotFallbackNotice? = nil
+    ) {
+        self.version = version
+        self.activeSlots = activeSlots
+        self.enabledLayouts = enabledLayouts
+        self.enabledWidgets = enabledWidgets
+        self.enabledMenubarWidgets = enabledMenubarWidgets
+        self.safeMode = safeMode
+        self.lastFallbackNotice = lastFallbackNotice
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 2
+        activeSlots = try c.decodeIfPresent([String: String].self, forKey: .activeSlots) ?? [:]
+        enabledLayouts = try c.decodeIfPresent([String].self, forKey: .enabledLayouts) ?? []
+        enabledWidgets = try c.decodeIfPresent([String].self, forKey: .enabledWidgets) ?? []
+        enabledMenubarWidgets = try c.decodeIfPresent([String].self, forKey: .enabledMenubarWidgets) ?? []
+        safeMode = try c.decodeIfPresent(Bool.self, forKey: .safeMode) ?? false
+        lastFallbackNotice = try c.decodeIfPresent(EldenSlotFallbackNotice.self, forKey: .lastFallbackNotice)
+    }
 
     static func load(from url: URL = EldenPluginPaths.slotStateFile) -> EldenSlotSelectionStore {
         guard let data = try? Data(contentsOf: url),
@@ -1107,6 +1212,7 @@ struct EldenSlotSelectionStore: Codable, Equatable, Sendable {
         activeSlots.removeAll()
         enabledLayouts.removeAll()
         enabledWidgets.removeAll()
+        enabledMenubarWidgets.removeAll()
         lastFallbackNotice = nil
         safeMode = false
     }
@@ -2202,5 +2308,96 @@ enum EldenPluginSystemControlGate {
         default:
             return .failure(GateError(code: "unsupported_control_action"))
         }
+    }
+}
+
+// MARK: - Protocol v2.1 Models & Security Gates
+
+struct EldenPluginMenubarItem: Codable, Equatable, Sendable {
+    let id: String
+    let text: String
+    let symbol: String?
+    let tooltip: String?
+    let actionId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, text, symbol, tooltip
+        case actionId = "action_id"
+    }
+
+    var sanitizedText: String {
+        let cleaned = text
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.count <= 24 ? cleaned : String(cleaned.prefix(24))
+    }
+
+    var sanitizedSymbol: String? {
+        guard let s = symbol?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+        guard s.count <= 64,
+              s.unicodeScalars.allSatisfy({ ($0.value >= 0x30 && $0.value <= 0x39) || ($0.value >= 0x41 && $0.value <= 0x5A) || ($0.value >= 0x61 && $0.value <= 0x7A) || $0.value == 0x2E || $0.value == 0x5F }) else {
+            return nil
+        }
+        return s
+    }
+}
+
+struct EldenPluginDiagnosticCheck: Codable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let status: String // "pass" | "warn" | "fail" | "info"
+    let detail: String
+
+    var normalizedStatus: String {
+        switch status.lowercased() {
+        case "pass", "warn", "fail", "info": return status.lowercased()
+        default: return "info"
+        }
+    }
+}
+
+struct EldenPluginImeCandidate: Codable, Equatable, Sendable {
+    let text: String
+    let consumed: Int
+    let comment: String?
+}
+
+enum EldenPluginHapticsGate {
+    static let allowedPresets: Set<String> = ["click", "tick", "confirm", "warn"]
+
+    static func validate(preset: String?) -> String? {
+        let norm = (preset ?? "click").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return allowedPresets.contains(norm) ? norm : nil
+    }
+}
+
+enum EldenPluginImeGate {
+    static let maxRawLength = 48
+    static let maxCandidates = 32
+    static let maxCandidateTextLength = 32
+
+    static func validateRequest(raw: String, isSecureField: Bool) -> Bool {
+        guard !isSecureField else { return false }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= maxRawLength else { return false }
+        return true
+    }
+
+    static func sanitizeCandidates(_ rawList: [EldenPluginImeCandidate], rawLength: Int) -> [EldenPluginImeCandidate] {
+        var out: [EldenPluginImeCandidate] = []
+        out.reserveCapacity(min(rawList.count, maxCandidates))
+        let capLen = max(1, min(rawLength, maxRawLength))
+        for item in rawList {
+            let text = item.text
+                .replacingOccurrences(of: "\n", with: "")
+                .replacingOccurrences(of: "\r", with: "")
+            guard !text.isEmpty, text.count <= maxCandidateTextLength else { continue }
+            let consumed = max(1, min(item.consumed, capLen))
+            let comment = item.comment.map { String($0.prefix(24)) }
+            out.append(EldenPluginImeCandidate(text: text, consumed: consumed, comment: comment))
+            if out.count >= maxCandidates { break }
+        }
+        return out
     }
 }

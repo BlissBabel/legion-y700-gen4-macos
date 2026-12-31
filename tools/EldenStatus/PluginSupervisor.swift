@@ -258,8 +258,10 @@ final class PluginSupervisor {
         var breaker = PluginCircuitBreaker(maxCrashes: 3, windowSeconds: 60.0)
         var faultReason: String?
         var statusBarSegment: EldenPluginStatusBarSegment?
+        var menubarItem: EldenPluginMenubarItem?
         var cardSpec: EldenPluginCardSpec?
         var panelSpec: EldenPluginPanelSpec?
+        var diagnosticChecks: [EldenPluginDiagnosticCheck] = []
         var degradedNote: String?
         var lastHeartbeatAt: TimeInterval?
         var lastResetNonce: TimeInterval?
@@ -267,6 +269,7 @@ final class PluginSupervisor {
         var lastInputAt: TimeInterval = -.infinity
         var lastHapticAt: TimeInterval = -.infinity
         var lastControlAt: TimeInterval = -.infinity
+        var lastMenubarAt: TimeInterval = -.infinity
         var pendingActionTimers: [String: DispatchWorkItem] = [:]
         var intentionallyStopped = false
         var handshakeCompleted = false
@@ -274,6 +277,7 @@ final class PluginSupervisor {
         var subscribedDisplay = false
         var keyBucket = PluginTokenBucket(capacity: 12, refillPerSecond: 60)
         var pointerBucket = PluginTokenBucket(capacity: 40, refillPerSecond: 240)
+        var hapticBucket = PluginTokenBucket(capacity: 8, refillPerSecond: 8)
 
         init(plugin: EldenDiscoveredPlugin) {
             self.plugin = plugin
@@ -317,6 +321,8 @@ final class PluginSupervisor {
     private var clientBuffers: [Int32: Data] = [:]
     private var clientAuthTimers: [Int32: DispatchWorkItem] = [:]
     private var clientPluginByFD: [Int32: String] = [:]
+    private var pendingImeRequests: [String: (fd: Int32, callerReqId: String?, rawLength: Int, timer: DispatchWorkItem)] = [:]
+    private var imeReqSeq: UInt64 = 0
     private static let maxClientConnections = 32
     private var managed: [String: ManagedPlugin] = [:]
     private var discoveredAll: [EldenDiscoveredPlugin] = []
@@ -339,6 +345,23 @@ final class PluginSupervisor {
                 guard let seg = m.statusBarSegment, !seg.sanitizedText.isEmpty else { return nil }
                 return (m.plugin.id, seg)
             }
+    }
+
+    var menubarItems: [(pluginId: String, item: EldenPluginMenubarItem)] {
+        managed.values
+            .filter { $0.state == .running && $0.capabilities.contains(.uiStatusbar) }
+            .sorted { $0.plugin.id < $1.plugin.id }
+            .compactMap { m in
+                guard let item = m.menubarItem, !item.sanitizedText.isEmpty || item.sanitizedSymbol != nil else { return nil }
+                return (m.plugin.id, item)
+            }
+    }
+
+    var diagnosticChecksByPlugin: [(pluginId: String, pluginName: String, checks: [EldenPluginDiagnosticCheck])] {
+        managed.values
+            .filter { $0.state == .running && $0.capabilities.contains(.diagnosticsRead) && !$0.diagnosticChecks.isEmpty }
+            .sorted { $0.plugin.id < $1.plugin.id }
+            .map { ($0.plugin.id, $0.plugin.manifest.name, $0.diagnosticChecks) }
     }
 
     func cards(for placement: EldenPluginPlacement) -> [RenderedPluginCard] {
@@ -426,6 +449,18 @@ final class PluginSupervisor {
             name: EldenPluginPaths.safeModeNotificationName,
             object: nil
         )
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleInlineActionNotification(_:)),
+            name: EldenPluginPaths.inlineActionNotificationName,
+            object: nil
+        )
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleVoiceEventNotification(_:)),
+            name: EldenPluginPaths.voiceEventNotificationName,
+            object: nil
+        )
         reloadPlugins()
     }
 
@@ -447,6 +482,14 @@ final class PluginSupervisor {
         DistributedNotificationCenter.default().removeObserver(
             self, name: EldenPluginPaths.safeModeNotificationName, object: nil
         )
+        DistributedNotificationCenter.default().removeObserver(
+            self, name: EldenPluginPaths.inlineActionNotificationName, object: nil
+        )
+        DistributedNotificationCenter.default().removeObserver(
+            self, name: EldenPluginPaths.voiceEventNotificationName, object: nil
+        )
+        for (_, pending) in pendingImeRequests { pending.timer.cancel() }
+        pendingImeRequests.removeAll()
         slotManager.cancelAllHandshakeTimers()
         for m in managed.values {
             stopManagedPlugin(m, clearUI: true)
@@ -910,8 +953,10 @@ final class PluginSupervisor {
         }
         if clearUI {
             entry.statusBarSegment = nil
+            entry.menubarItem = nil
             entry.cardSpec = nil
             entry.panelSpec = nil
+            entry.diagnosticChecks = []
             entry.degradedNote = nil
         }
     }
@@ -1048,6 +1093,10 @@ final class PluginSupervisor {
 
     private func closeClientFD(_ fd: Int32) {
         guard fd >= 0 else { return }
+        let staleImeKeys = pendingImeRequests.compactMap { (key, val) in val.fd == fd ? key : nil }
+        for key in staleImeKeys {
+            pendingImeRequests.removeValue(forKey: key)?.timer.cancel()
+        }
         clientAuthTimers.removeValue(forKey: fd)?.cancel()
         clientBuffers.removeValue(forKey: fd)
         if let pid = clientPluginByFD.removeValue(forKey: fd), let entry = managed[pid], entry.clientFD == fd {
@@ -1104,8 +1153,27 @@ final class PluginSupervisor {
         }
         let reqId = obj["id"] as? String
 
-        // Handle plugin acknowledgement to host-initiated `ui.action` (clears 1.5s timeout).
+        // Handle plugin acknowledgement to host-initiated `ime.compose` or `ui.action` (clears timeout).
         if obj["method"] == nil, let reqId, let pluginId = clientPluginByFD[fd], let entry = managed[pluginId] {
+            if let pending = pendingImeRequests.removeValue(forKey: reqId) {
+                pending.timer.cancel()
+                if (obj["ok"] as? Bool) == true,
+                   let res = obj["result"] as? [String: Any],
+                   let rawCands = res["candidates"],
+                   let listData = try? JSONSerialization.data(withJSONObject: rawCands),
+                   let decoded = try? JSONDecoder().decode([EldenPluginImeCandidate].self, from: listData) {
+                    let clean = EldenPluginImeGate.sanitizeCandidates(decoded, rawLength: pending.rawLength)
+                    let payload = clean.map { c -> [String: Any] in
+                        var d: [String: Any] = ["text": c.text, "consumed": c.consumed]
+                        if let comment = c.comment { d["comment"] = comment }
+                        return d
+                    }
+                    reply(id: pending.callerReqId, ok: true, result: ["candidates": payload], to: pending.fd)
+                } else {
+                    reply(id: pending.callerReqId, ok: false, error: (obj["error"] as? String) ?? "ime_error", to: pending.fd)
+                }
+                return
+            }
             if let timer = entry.pendingActionTimers.removeValue(forKey: reqId) {
                 timer.cancel()
                 let hadDegraded = (entry.degradedNote != nil)
@@ -1121,6 +1189,50 @@ final class PluginSupervisor {
             return
         }
         let params = (obj["params"] as? [String: Any]) ?? [:]
+
+        // 0. Direct same-UID host proxy for `ime.compose` (from elden-kbd-worker).
+        // Physical isolation: always blocked when secure event input is active or caller flags secure.
+        if method == "ime.compose" && clientPluginByFD[fd] == nil {
+            let callerSecure = (params["secure"] as? Bool) ?? false
+            let raw = (params["raw"] as? String) ?? ""
+            if IsSecureEventInputEnabled() || callerSecure {
+                reply(id: reqId, ok: false, error: "ime_blocked_secure_input", to: fd)
+                return
+            }
+            guard EldenPluginImeGate.validateRequest(raw: raw, isSecureField: false) else {
+                reply(id: reqId, ok: false, error: "invalid_ime_request", to: fd)
+                return
+            }
+            let activeId = activeSlotProviderId(for: .slotKeyboardIme)
+            guard !slotManager.isSafeModeActive,
+                  activeId != EldenPluginSlot.slotKeyboardIme.defaultBuiltinId,
+                  let provider = managed[activeId],
+                  provider.state == .running,
+                  provider.capabilities.contains(.imeCompose),
+                  provider.clientFD >= 0 else {
+                reply(id: reqId, ok: false, error: "no_ime_provider", to: fd)
+                return
+            }
+            imeReqSeq &+= 1
+            let forwardId = "ime-req-\(imeReqSeq)"
+            let timer = DispatchWorkItem { [weak self] in
+                guard let self, let pending = self.pendingImeRequests.removeValue(forKey: forwardId) else { return }
+                self.reply(id: pending.callerReqId, ok: false, error: "ime_timeout", to: pending.fd)
+            }
+            pendingImeRequests[forwardId] = (fd: fd, callerReqId: reqId, rawLength: raw.count, timer: timer)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: timer)
+            sendJSON([
+                "id": forwardId,
+                "event": "ime.compose",
+                "params": [
+                    "raw": raw,
+                    "nine_key": (params["nine_key"] as? Bool) ?? false,
+                    "traditional": (params["traditional"] as? Bool) ?? false,
+                    "secure": false,
+                ],
+            ], to: provider.clientFD)
+            return
+        }
 
         // 1. Handshake authentication (`hello`)
         if method == "hello" {
@@ -1231,7 +1343,7 @@ final class PluginSupervisor {
                 reply(id: reqId, ok: false, error: "invalid_overlay_schema", to: fd)
             }
 
-        case "ui.panel.set":
+        case "ui.panel.set", "ui.set_panel":
             guard entry.capabilities.contains(.uiPanel) else {
                 reply(id: reqId, ok: false, error: "capability_denied:ui.panel", to: fd)
                 return
@@ -1254,6 +1366,87 @@ final class PluginSupervisor {
                 scheduleUIUpdate()
             }
             reply(id: reqId, ok: true, to: fd)
+
+        case "ui.menubar.set", "ui.set_menubar":
+            guard entry.capabilities.contains(.uiStatusbar) else {
+                reply(id: reqId, ok: false, error: "capability_denied:ui.statusbar", to: fd)
+                return
+            }
+            if params.isEmpty {
+                if entry.menubarItem != nil {
+                    entry.menubarItem = nil
+                    scheduleRuntimeSnapshot()
+                    scheduleUIUpdate()
+                }
+                reply(id: reqId, ok: true, to: fd)
+                return
+            }
+            let nowMono = ProcessInfo.processInfo.systemUptime
+            guard nowMono - entry.lastMenubarAt >= 0.5 else {
+                reply(id: reqId, ok: false, error: "rate_limited", to: fd)
+                return
+            }
+            guard let pData = try? JSONSerialization.data(withJSONObject: params),
+                  let decoded = try? JSONDecoder().decode(EldenPluginMenubarItem.self, from: pData) else {
+                reply(id: reqId, ok: false, error: "invalid_menubar_schema", to: fd)
+                return
+            }
+            entry.lastMenubarAt = nowMono
+            if entry.menubarItem != decoded {
+                entry.menubarItem = decoded
+                scheduleRuntimeSnapshot()
+                scheduleUIUpdate()
+            }
+            reply(id: reqId, ok: true, to: fd)
+
+        case "diagnostics.report":
+            guard entry.capabilities.contains(.diagnosticsRead) else {
+                reply(id: reqId, ok: false, error: "capability_denied:diagnostics.read", to: fd)
+                return
+            }
+            guard let rawChecks = params["checks"],
+                  let cData = try? JSONSerialization.data(withJSONObject: rawChecks),
+                  let decoded = try? JSONDecoder().decode([EldenPluginDiagnosticCheck].self, from: cData) else {
+                reply(id: reqId, ok: false, error: "invalid_diagnostics_schema", to: fd)
+                return
+            }
+            let sanitized = decoded.prefix(8).map { ch in
+                EldenPluginDiagnosticCheck(
+                    id: String(ch.id.prefix(64)),
+                    title: String(ch.title.prefix(64)),
+                    status: ch.normalizedStatus,
+                    detail: String(ch.detail.prefix(160))
+                )
+            }
+            if entry.diagnosticChecks != sanitized {
+                entry.diagnosticChecks = sanitized
+                scheduleRuntimeSnapshot()
+            }
+            reply(id: reqId, ok: true, result: ["count": sanitized.count], to: fd)
+
+        case "hardware.haptic.pulse":
+            guard entry.capabilities.contains(.hardwareHaptic) else {
+                reply(id: reqId, ok: false, error: "capability_denied:hardware.haptic", to: fd)
+                return
+            }
+            let nowMono = ProcessInfo.processInfo.systemUptime
+            guard entry.hapticBucket.consume(at: nowMono) else {
+                reply(id: reqId, ok: false, error: "rate_limited", to: fd)
+                return
+            }
+            guard let preset = EldenPluginHapticsGate.validate(preset: params["preset"] as? String) else {
+                reply(id: reqId, ok: false, error: "invalid_haptic_preset", to: fd)
+                return
+            }
+            let mappedWave: String
+            switch preset {
+            case "confirm": mappedWave = "medium"
+            case "warn": mappedWave = "heavy"
+            default: mappedWave = "light"
+            }
+            let req = EldenPluginHapticRequest(wave: mappedWave, motor: "both", gain: 0)
+            let ok = hapticHandler?(req) ?? Self.triggerDefaultHaptic(req)
+            reply(id: reqId, ok: ok, result: ["preset": preset], error: ok ? nil : "haptic_unavailable", to: fd)
 
         case "hardware.haptic.trigger":
             guard entry.capabilities.contains(.hardwareHaptic) else {
@@ -1596,8 +1789,10 @@ final class PluginSupervisor {
             subtitle: clip(spec.subtitle, 64),
             symbol: clip(spec.symbol, 48),
             mode: spec.resolvedMode.rawValue,
+            embed: spec.resolvedEmbedMode,
             buttonTitle: clip(spec.buttonTitle, 20),
-            items: sanitizedItems
+            items: sanitizedItems,
+            spec: spec.spec.map { sanitizeCardSpec($0) }
         )
     }
 
@@ -1711,6 +1906,28 @@ final class PluginSupervisor {
         openPluginPanel(pluginId: pluginId)
     }
 
+    @objc private func handleInlineActionNotification(_ note: Notification) {
+        let info = note.userInfo
+        let pluginId = (info?["plugin_id"] as? String) ?? ""
+        let actionId = (info?["action_id"] as? String) ?? ""
+        if !pluginId.isEmpty && !actionId.isEmpty {
+            dispatchUIAction(pluginId: pluginId, actionId: actionId, value: info?["value"])
+            return
+        }
+        if let jsonStr = note.object as? String,
+           let data = jsonStr.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let pid = obj["plugin_id"] as? String,
+           let aid = obj["action_id"] as? String {
+            dispatchUIAction(pluginId: pid, actionId: aid, value: obj["value"])
+        }
+    }
+
+    @objc private func handleVoiceEventNotification(_ note: Notification) {
+        let action = (note.object as? String) ?? "trigger"
+        _ = dispatchSlotEvent(slot: .slotVoice, event: "slot.voice.trigger", params: ["action": action])
+    }
+
     func openPluginPanel(pluginId: String) {
         guard let entry = managed[pluginId],
               entry.state == .running,
@@ -1767,6 +1984,10 @@ final class PluginSupervisor {
                     panelSubtitle: m.panelSpec?.subtitle,
                     panelSymbol: m.panelSpec?.symbol,
                     panelMode: m.panelSpec?.resolvedMode.rawValue,
+                    panelEmbedMode: m.panelSpec?.resolvedEmbedMode,
+                    panelSpec: m.panelSpec?.spec,
+                    menubarItem: m.menubarItem,
+                    diagnosticChecks: m.diagnosticChecks.isEmpty ? nil : m.diagnosticChecks,
                     lastHeartbeatAt: m.lastHeartbeatAt
                 )
             }

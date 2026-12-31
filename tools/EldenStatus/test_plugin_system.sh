@@ -984,14 +984,179 @@ struct PluginSystemTestRunner {
             ).id, OverlayThemeSpec.defaultCapsuleId)
             assertEq(CenterOverlayPackRegistry.resolvedEnabledWidgets(slotStateURL: m3SlotURL, safeModeFlagURL: m3SafeURL), EldenSlotSelectionStore.defaultWidgets)
             assertEq(CenterWidgetCatalog.all.count, 8)
+
+            // --- Protocol v2.1 tests: 21 slots, AutomationEvaluator, menubar/diagnostics/haptics/IME proxy ---
+            assertEq(EldenPluginSlot.allCases.count, 21)
+            assertTrue(EldenPluginCapability(rawValue: "ime.compose") != nil)
+            assertTrue(EldenPluginCapability(rawValue: "diagnostics.read") != nil)
+            assertTrue(EldenPluginCapability(rawValue: "hardware.haptic") != nil)
+
+            // Built-in automation packs load cleanly
+            let autoProfiles = AutomationPackRegistry.loadProfiles(
+                builtinDir: builtinPacksRoot.appendingPathComponent("automation-packs"),
+                adminDir: adminDir,
+                userDir: adminDir,
+                safeMode: false
+            )
+            assertEq(autoProfiles.count, 4)
+
+            // AutomationEvaluator trigger matching, rising-edge dedup, 2s cooldown, allowlist, safe mode
+            let evaluator = AutomationEvaluator(cooldownSeconds: 2.0)
+            let testProfile = AutomationProfileSpec(
+                id: "test.auto",
+                name: "Test",
+                description: nil,
+                rules: [
+                    AutomationRule(
+                        id: "r_game",
+                        name: "Game",
+                        trigger: AutomationTrigger(frontAppBundles: ["com.example.game"], externalDisplayConnected: nil, onACPower: true, hourStart: nil, hourEnd: nil),
+                        actions: [
+                            AutomationAction(op: "refresh.set", value: "165"),
+                            AutomationAction(op: "shell.exec", value: "rm -rf /"),
+                        ]
+                    )
+                ]
+            )
+            let gameCtx = AutomationContext(frontBundleId: "com.example.game", externalDisplayConnected: false, onACPower: true, hourOfDay: 14)
+            let idleCtx = AutomationContext(frontBundleId: "com.apple.Finder", externalDisplayConnected: false, onACPower: true, hourOfDay: 14)
+            let a1 = evaluator.evaluate(profile: testProfile, context: gameCtx, safeMode: false, now: 10.0)
+            assertEq(a1.count, 1)
+            assertEq(a1[0].op, "refresh.set")
+            assertEq(a1[0].value, "165")
+            // Rising-edge dedup: still matching -> no duplicate fire
+            assertEq(evaluator.evaluate(profile: testProfile, context: gameCtx, safeMode: false, now: 10.5).count, 0)
+            // Exit and re-enter within 2s cooldown -> suppressed
+            assertEq(evaluator.evaluate(profile: testProfile, context: idleCtx, safeMode: false, now: 10.6).count, 0)
+            assertEq(evaluator.evaluate(profile: testProfile, context: gameCtx, safeMode: false, now: 11.0).count, 0)
+            // Exit and re-enter after cooldown -> fires again
+            assertEq(evaluator.evaluate(profile: testProfile, context: idleCtx, safeMode: false, now: 11.1).count, 0)
+            assertEq(evaluator.evaluate(profile: testProfile, context: gameCtx, safeMode: false, now: 12.5).count, 1)
+            // Safe mode disables all automation
+            assertEq(evaluator.evaluate(profile: testProfile, context: gameCtx, safeMode: true, now: 20.0).count, 0)
+
+            // Haptics & IME gates
+            assertEq(EldenPluginHapticsGate.validate(preset: "CONFIRM"), "confirm")
+            assertTrue(EldenPluginHapticsGate.validate(preset: "bogus") == nil)
+            assertTrue(!EldenPluginImeGate.validateRequest(raw: "nihk", isSecureField: true))
+            assertTrue(EldenPluginImeGate.validateRequest(raw: "nihk", isSecureField: false))
+
+            // Live Broker v2.1 test: ime-shuangpin-demo proxy + inline-monitor-demo (sidebar_inline, menubar, diagnostics)
+            let v21Base = base.appendingPathComponent("v21", isDirectory: true)
+            let v21User = v21Base.appendingPathComponent("user", isDirectory: true)
+            let v21Admin = v21Base.appendingPathComponent("admin", isDirectory: true)
+            let v21Builtin = v21Base.appendingPathComponent("builtin", isDirectory: true)
+            let v21Trust = v21Base.appendingPathComponent("trust.json")
+            let v21Runtime = v21Base.appendingPathComponent("runtime.json")
+            let v21SlotFile = v21Base.appendingPathComponent("slot.json")
+            let v21SafeFile = v21Base.appendingPathComponent("safe.flag")
+            let v21Sock = URL(fileURLWithPath: "/tmp/elden-v21-\(getpid()).sock")
+            defer { try? FileManager.default.removeItem(at: v21Sock) }
+            try! FileManager.default.createDirectory(at: v21User, withIntermediateDirectories: true)
+            try! FileManager.default.createDirectory(at: v21Admin, withIntermediateDirectories: true)
+            try! FileManager.default.createDirectory(at: v21Builtin, withIntermediateDirectories: true)
+
+            let examplesRoot = builtinPacksRoot.deletingLastPathComponent().appendingPathComponent("examples", isDirectory: true)
+            let imeDemoSrc = examplesRoot.appendingPathComponent("ime-shuangpin-demo", isDirectory: true)
+            let inlineDemoSrc = examplesRoot.appendingPathComponent("inline-monitor-demo", isDirectory: true)
+            if FileManager.default.fileExists(atPath: imeDemoSrc.path) &&
+               FileManager.default.fileExists(atPath: inlineDemoSrc.path) {
+                try! FileManager.default.copyItem(at: imeDemoSrc, to: v21User.appendingPathComponent("ime-shuangpin-demo"))
+                try! FileManager.default.copyItem(at: inlineDemoSrc, to: v21User.appendingPathComponent("inline-monitor-demo"))
+                let discV21 = EldenPluginDiscovery.discoverAll(builtinDir: v21Builtin, adminDir: v21Admin, userDir: v21User)
+                assertEq(discV21.count, 2)
+                var storeV21 = EldenPluginTrustStore()
+                for p in discV21 { storeV21.approveAndEnable(p) }
+                try! storeV21.save(to: v21Trust)
+
+                let smV21 = SlotManager(slotStateFileOverride: v21SlotFile, safeModeFlagOverride: v21SafeFile)
+                smV21.select("com.elden.example.ime-shuangpin-demo", for: .slotKeyboardIme)
+
+                let supV21 = PluginSupervisor()
+                supV21.slotManager = smV21
+                supV21.builtinDirOverride = v21Builtin
+                supV21.adminDirOverride = v21Admin
+                supV21.userDirOverride = v21User
+                supV21.trustStateFileOverride = v21Trust
+                supV21.runtimeSnapshotFileOverride = v21Runtime
+                supV21.socketURLOverride = v21Sock
+                supV21.telemetryProvider = { ["battery_percent": 82, "refresh_hz": 120, "cpu_temp_c": 42, "display_power_w": 6.5] }
+                supV21.start()
+
+                // Wait for both python demos to connect and publish UI/diagnostics
+                let deadline = Date().addingTimeInterval(3.0)
+                while Date() < deadline {
+                    if !supV21.menubarItems.isEmpty && !supV21.diagnosticChecksByPlugin.isEmpty && !supV21.panels.isEmpty {
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                }
+                assertEq(supV21.panels.first?.spec.resolvedEmbedMode, "sidebar_inline")
+                assertEq(supV21.menubarItems.count, 1)
+                assertEq(supV21.diagnosticChecksByPlugin.first?.checks.count, 2)
+
+                // Query ime.compose off MainActor so PluginSupervisor can accept and handle on MainActor
+                func queryImeAsync(raw: String, secure: Bool) async -> [String: Any]? {
+                    let sockPath = v21Sock.path
+                    return await Task.detached {
+                        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+                        guard fd >= 0 else { return nil }
+                        defer { Darwin.close(fd) }
+                        var tv = timeval(tv_sec: 1, tv_usec: 0)
+                        Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                        var addr = sockaddr_un()
+                        addr.sun_family = sa_family_t(AF_UNIX)
+                        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+                            let bytes = Array(sockPath.utf8)
+                            for i in 0..<min(bytes.count, buf.count - 1) { buf[i] = bytes[i] }
+                        }
+                        let rc = withUnsafePointer(to: &addr) {
+                            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                            }
+                        }
+                        guard rc == 0 else { return nil }
+                        let req: [String: Any] = ["id": "t-ime", "method": "ime.compose", "params": ["raw": raw, "secure": secure]]
+                        var payload = try! JSONSerialization.data(withJSONObject: req)
+                        payload.append(0x0A)
+                        _ = payload.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, payload.count) }
+                        var buf = [UInt8](repeating: 0, count: 4096)
+                        let n = Darwin.read(fd, &buf, buf.count)
+                        guard n > 0 else { return nil }
+                        let data = Data(buf[0..<n]).prefix(while: { $0 != 0x0A })
+                        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                    }.value
+                }
+                let blockedResp = await queryImeAsync(raw: "nihk", secure: true)
+                assertEq(blockedResp?["ok"] as? Bool, false)
+                assertEq(blockedResp?["error"] as? String, "ime_blocked_secure_input")
+
+                var okResp: [String: Any]? = nil
+                let imeDeadline = Date().addingTimeInterval(3.0)
+                while Date() < imeDeadline {
+                    let resp = await queryImeAsync(raw: "nihk", secure: false)
+                    okResp = resp
+                    if (resp?["ok"] as? Bool) == true { break }
+                    if (resp?["error"] as? String) != "no_ime_provider" { break }
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                }
+                if (okResp?["ok"] as? Bool) != true {
+                    print("DEBUG okResp: \(String(describing: okResp))")
+                }
+                assertEq(okResp?["ok"] as? Bool, true)
+                let cands = ((okResp?["result"] as? [String: Any])?["candidates"] as? [[String: Any]]) ?? []
+                assertTrue(cands.contains(where: { ($0["text"] as? String) == "你好" }))
+
+                supV21.stopAll()
+            }
         }.value
-        print("PASS: Protocol v1+v2 plugin discovery, .eldenpack security, trust migration, SlotManager fallback, Broker v2, and Unix socket RPC")
+        print("PASS: Protocol v1+v2+v2.1 plugin discovery, .eldenpack security, automation engine, IME proxy, and Broker v2.1")
     }
 }
 SWIFT
 
 swiftc -parse-as-library -target arm64-apple-macos15.0 \
   -framework AppKit -framework Carbon -framework Security \
-  "$DIR/../EldenPluginContract.swift" "$DIR/CenterOverlayPacks.swift" "$DIR/SlotManager.swift" "$DIR/PluginSupervisor.swift" "$TMP/test_main.swift" \
+  "$DIR/../EldenPluginContract.swift" "$DIR/CenterOverlayPacks.swift" "$DIR/AutomationEngine.swift" "$DIR/SlotManager.swift" "$DIR/PluginSupervisor.swift" "$TMP/test_main.swift" \
   -o "$TMP/test_plugin_system"
 "$TMP/test_plugin_system"

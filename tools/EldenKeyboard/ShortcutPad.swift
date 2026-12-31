@@ -82,9 +82,12 @@ struct ShortcutButton<Content: View>: View {
 
 struct ShortcutPad: View {
     var right = false
+    private var allShortcuts: [Shortcut] {
+        model.prefs.shortcuts + model.packShortcuts
+    }
     private var shortcuts: [Shortcut] {
-        guard model.prefs.split else { return model.prefs.shortcuts }
-        return model.prefs.shortcuts.enumerated().compactMap { index, item in
+        guard model.prefs.split else { return allShortcuts }
+        return allShortcuts.enumerated().compactMap { index, item in
             index % 2 == (right ? 1 : 0) ? item : nil
         }
     }

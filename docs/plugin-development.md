@@ -115,6 +115,25 @@ python3 scripts/pack_eldenpack.py plugins/examples/theme-transparent-demo \
 - 原生遥测卡片（Swift）：`plugins/examples/swift-telemetry-card/`
 - 官方精选索引源：`registry/plugins-v2.json`
 
+### Protocol v2.1 扩展能力（开放生态第二期）
+
+1. **新增 7 个插槽（累计 21 个）**：
+   - `keyboard.lexicon`（`layout_pack`）：零代码词库/码表包（支持 JSON `entries` 或 TSV/空格分隔词表，≤4 MiB / 100,000 条）
+   - `keyboard.symbols`（`layout_pack`）：零代码符号与表情分组包
+   - `keyboard.shortcuts`（`layout_pack`）：零代码快捷键组合方案（与用户个人快捷键只读叠加，不覆写用户配置）
+   - `automation.profile`（`layout_pack`）：零代码场景自动化规则包（`trigger` 支持 `front_app_bundles`、`external_display_connected`、`on_ac_power`、`hour_start`/`hour_end`；`actions` 仅限白名单 `op`；上升沿去重 + 2s 冷却 + 安全模式禁用）
+   - `menubar.widget`（`widget`/`extension`）：顶部菜单栏多槽位小组件（最多同时显示 4 个，经 `ui.menubar.set` / `ui.set_menubar` 2 Hz 限频推送）
+   - `center.page`（`widget`/`extension`）：`EldenCenter` 左侧栏内联插件页（在 `ui.panel.set` 中指定 `"embed": "sidebar_inline"` 与 `"spec"` 声明式卡片）
+   - `slot.keyboard.ime`（`slot_provider`）：可替换输入法候选引擎（需 `ime.compose` 能力；经宿主 `ime.compose` Unix socket 代理，120ms 超时自动回退；**密码框物理隔离**，绝不透传按键串）
+2. **新增 Broker RPC**：
+   - `hardware.haptic.pulse`（复用 `hardware.haptic` 能力，8/s 令牌桶，预设 `click` / `tick` / `confirm` / `warn`）
+   - `ui.menubar.set` / `ui.set_menubar`（需 `ui.statusbar` 能力，2 Hz 限频）
+   - `diagnostics.report`（需 `diagnostics.read` 能力，最多 8 条只读健康检查项，显示在「系统与排障」）
+   - `ime.compose`（宿主 `elden-kbd-worker` 同 UID 直连代理，强制校验 `!IsSecureEventInputEnabled()`）
+3. **新增示例插件**：
+   - 小鹤双拼候选词引擎：`plugins/examples/ime-shuangpin-demo/`
+   - 侧栏内联页 + 菜单栏小组件 + 诊断上报：`plugins/examples/inline-monitor-demo/`
+
 ### 自定义源格式
 
 仅允许 `https://` 地址，返回 JSON 结构如下（详见 `registry/plugins-v2.json`）：

@@ -3,6 +3,7 @@
 // declarative/mapped layouts (`keyboard.layout`), safe click-sound resolution,
 // and SlotManager (`slot_state.json`) integration.
 import AppKit
+import Darwin
 import Foundation
 
 enum KeyboardSurfaceMaterial: String, Codable, CaseIterable, Sendable {
@@ -444,6 +445,189 @@ struct KeyboardLayoutSpec: Codable, Equatable, Identifiable, Sendable {
     static let defaultEnabledLayoutIds: [String] = builtinLayouts.map(\.id)
 }
 
+// MARK: - Protocol v2.1 Content Packs (`keyboard.lexicon`, `keyboard.symbols`, `keyboard.shortcuts`)
+
+struct KeyboardLexiconEntryDef: Codable, Equatable, Sendable {
+    let code: String
+    let word: String
+    let freq: Int?
+}
+
+struct KeyboardLexiconPackSpec: Codable, Equatable, Identifiable, Sendable {
+    let id: String
+    let name: String
+    let description: String?
+    let tableFile: String?
+    let entries: [KeyboardLexiconEntryDef]?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, description, entries
+        case tableFile = "table_file"
+    }
+
+    static let defaultId = "org.elden.builtin.keyboard.lexicon.default"
+    static let defaultSpec = KeyboardLexiconPackSpec(
+        id: defaultId,
+        name: "官方内置拼音词库",
+        description: "内置 8.1 万条常用汉语拼音词条，用于九宫格与离线拼音模式。",
+        tableFile: nil,
+        entries: nil
+    )
+}
+
+struct KeyboardEmojiGroupDef: Codable, Equatable, Sendable {
+    let name: String
+    let chars: String
+}
+
+struct KeyboardSymbolsPackSpec: Codable, Equatable, Identifiable, Sendable {
+    let id: String
+    let name: String
+    let description: String?
+    let marks: [String]?
+    let emojiGroups: [KeyboardEmojiGroupDef]?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, description, marks
+        case emojiGroups = "emoji_groups"
+    }
+
+    static let defaultId = "org.elden.builtin.keyboard.symbols.default"
+    static let defaultSpec = KeyboardSymbolsPackSpec(
+        id: defaultId,
+        name: "官方标准符号与表情",
+        description: "默认 180 个高频中英文标点与常用表情分组。",
+        marks: nil,
+        emojiGroups: nil
+    )
+}
+
+struct KeyboardShortcutPackItem: Codable, Equatable, Sendable {
+    let name: String
+    let key: String
+    let command: Bool?
+    let shift: Bool?
+    let option: Bool?
+    let control: Bool?
+    let hold: Bool?
+}
+
+struct KeyboardShortcutsPackSpec: Codable, Equatable, Identifiable, Sendable {
+    let id: String
+    let name: String
+    let description: String?
+    let shortcuts: [KeyboardShortcutPackItem]
+
+    static let defaultId = "org.elden.builtin.keyboard.shortcuts.default"
+    static let defaultSpec = KeyboardShortcutsPackSpec(
+        id: defaultId,
+        name: "官方默认快捷键",
+        description: "使用键盘内置的基础编辑快捷键集合。",
+        shortcuts: []
+    )
+}
+
+struct LoadedLexiconPack: Identifiable, Equatable, Sendable {
+    let spec: KeyboardLexiconPackSpec
+    let source: EldenPluginSource
+    let directoryURL: URL?
+    let dataURL: URL?
+    var id: String { spec.id }
+}
+
+struct LoadedSymbolsPack: Identifiable, Equatable, Sendable {
+    let spec: KeyboardSymbolsPackSpec
+    let source: EldenPluginSource
+    var id: String { spec.id }
+}
+
+struct LoadedShortcutsPack: Identifiable, Equatable, Sendable {
+    let spec: KeyboardShortcutsPackSpec
+    let source: EldenPluginSource
+    var id: String { spec.id }
+}
+
+// MARK: - Broker v2.1 IME Candidate Proxy Client (`slot.keyboard.ime`)
+
+enum EldenIMEBrokerClient {
+    static func compose(
+        raw: String,
+        nineKey: Bool,
+        traditional: Bool,
+        secure: Bool,
+        socketURL: URL = EldenPluginPaths.brokerSocketFile
+    ) -> [EldenPluginImeCandidate]? {
+        guard !secure, EldenPluginImeGate.validateRequest(raw: raw, isSecureField: secure) else {
+            return nil
+        }
+        let path = socketURL.path
+        guard path.utf8.count < 104 else { return nil }
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var rcv = timeval(tv_sec: 0, tv_usec: 120_000)
+        var snd = timeval(tv_sec: 0, tv_usec: 80_000)
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv, socklen_t(MemoryLayout<timeval>.size))
+        Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            let bytes = Array(path.utf8)
+            for i in 0..<min(bytes.count, buf.count - 1) {
+                buf[i] = bytes[i]
+            }
+        }
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connected == 0 else { return nil }
+
+        let req: [String: Any] = [
+            "id": "ime-1",
+            "method": "ime.compose",
+            "params": [
+                "raw": raw,
+                "nine_key": nineKey,
+                "traditional": traditional,
+                "secure": false,
+            ],
+        ]
+        guard var payload = try? JSONSerialization.data(withJSONObject: req) else { return nil }
+        payload.append(0x0A)
+        let written = payload.withUnsafeBytes { ptr -> Int in
+            guard let base = ptr.baseAddress else { return -1 }
+            return Darwin.write(fd, base, payload.count)
+        }
+        guard written == payload.count else { return nil }
+
+        var buf = [UInt8](repeating: 0, count: 16_384)
+        var data = Data()
+        while data.count < 65_536 {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n <= 0 { break }
+            data.append(buf, count: n)
+            if buf[0..<n].contains(0x0A) { break }
+        }
+        guard let newline = data.firstIndex(of: 0x0A) ?? (data.isEmpty ? nil : data.endIndex) else {
+            return nil
+        }
+        let lineData = data[data.startIndex..<newline]
+        guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+              (obj["ok"] as? Bool) == true,
+              let result = obj["result"] as? [String: Any],
+              let listData = try? JSONSerialization.data(withJSONObject: result["candidates"] ?? []),
+              let decoded = try? JSONDecoder().decode([EldenPluginImeCandidate].self, from: listData) else {
+            return nil
+        }
+        let sanitized = EldenPluginImeGate.sanitizeCandidates(decoded, rawLength: raw.count)
+        return sanitized.isEmpty ? nil : sanitized
+    }
+}
+
 // MARK: - Pack Registry & Slot Store Sync
 
 struct LoadedTheme: Identifiable, Equatable, Sendable {
@@ -470,6 +654,14 @@ struct KeyboardPackSnapshot: Equatable, Sendable {
     let enabledLayoutIds: [String]
     let safeMode: Bool
     let activeLayoutId: String?
+    let lexiconPacks: [LoadedLexiconPack]
+    let symbolPacks: [LoadedSymbolsPack]
+    let shortcutPacks: [LoadedShortcutsPack]
+    let activeLexiconId: String
+    let activeSymbolsId: String
+    let activeShortcutsId: String
+    let activeImeProviderId: String
+    let activeVoiceProviderId: String
 
     init(
         themes: [LoadedTheme],
@@ -477,7 +669,15 @@ struct KeyboardPackSnapshot: Equatable, Sendable {
         activeThemeId: String,
         enabledLayoutIds: [String],
         safeMode: Bool,
-        activeLayoutId: String? = nil
+        activeLayoutId: String? = nil,
+        lexiconPacks: [LoadedLexiconPack] = [LoadedLexiconPack(spec: .defaultSpec, source: .builtin, directoryURL: nil, dataURL: nil)],
+        symbolPacks: [LoadedSymbolsPack] = [LoadedSymbolsPack(spec: .defaultSpec, source: .builtin)],
+        shortcutPacks: [LoadedShortcutsPack] = [LoadedShortcutsPack(spec: .defaultSpec, source: .builtin)],
+        activeLexiconId: String = KeyboardLexiconPackSpec.defaultId,
+        activeSymbolsId: String = KeyboardSymbolsPackSpec.defaultId,
+        activeShortcutsId: String = KeyboardShortcutsPackSpec.defaultId,
+        activeImeProviderId: String = EldenPluginSlot.slotKeyboardIme.defaultBuiltinId,
+        activeVoiceProviderId: String = EldenPluginSlot.slotVoice.defaultBuiltinId
     ) {
         self.themes = themes
         self.layouts = layouts
@@ -485,6 +685,30 @@ struct KeyboardPackSnapshot: Equatable, Sendable {
         self.enabledLayoutIds = enabledLayoutIds
         self.safeMode = safeMode
         self.activeLayoutId = activeLayoutId
+        self.lexiconPacks = lexiconPacks
+        self.symbolPacks = symbolPacks
+        self.shortcutPacks = shortcutPacks
+        self.activeLexiconId = activeLexiconId
+        self.activeSymbolsId = activeSymbolsId
+        self.activeShortcutsId = activeShortcutsId
+        self.activeImeProviderId = activeImeProviderId
+        self.activeVoiceProviderId = activeVoiceProviderId
+    }
+
+    var activeLexiconPack: LoadedLexiconPack? {
+        lexiconPacks.first(where: { $0.id == activeLexiconId })
+    }
+
+    var activeSymbolsPack: LoadedSymbolsPack? {
+        symbolPacks.first(where: { $0.id == activeSymbolsId })
+    }
+
+    var activeShortcutsPack: LoadedShortcutsPack? {
+        shortcutPacks.first(where: { $0.id == activeShortcutsId })
+    }
+
+    var hasCustomImeProvider: Bool {
+        !safeMode && activeImeProviderId != EldenPluginSlot.slotKeyboardIme.defaultBuiltinId
     }
 
     var activeTheme: LoadedTheme {
@@ -552,6 +776,15 @@ enum KeyboardPackRegistry {
             layoutOrder.append(spec.id)
         }
 
+        var lexiconsById: [String: LoadedLexiconPack] = [KeyboardLexiconPackSpec.defaultId: LoadedLexiconPack(spec: .defaultSpec, source: .builtin, directoryURL: nil, dataURL: nil)]
+        var lexiconOrder: [String] = [KeyboardLexiconPackSpec.defaultId]
+
+        var symbolsById: [String: LoadedSymbolsPack] = [KeyboardSymbolsPackSpec.defaultId: LoadedSymbolsPack(spec: .defaultSpec, source: .builtin)]
+        var symbolOrder: [String] = [KeyboardSymbolsPackSpec.defaultId]
+
+        var shortcutsById: [String: LoadedShortcutsPack] = [KeyboardShortcutsPackSpec.defaultId: LoadedShortcutsPack(spec: .defaultSpec, source: .builtin)]
+        var shortcutOrder: [String] = [KeyboardShortcutsPackSpec.defaultId]
+
         let discovered = EldenPluginDiscovery.discoverAll(
             builtinDir: builtinDir,
             adminDir: adminDir,
@@ -588,11 +821,40 @@ enum KeyboardPackRegistry {
                     layoutOrder.append(spec.id)
                 }
                 layoutsById[spec.id] = loaded
+            } else if plugin.manifest.parsedSlot == .keyboardLexicon,
+                      let spec = try? decoder.decode(KeyboardLexiconPackSpec.self, from: data),
+                      !spec.id.isEmpty {
+                var resolvedTable: URL? = payloadURL
+                if let tf = spec.tableFile, !tf.isEmpty,
+                   let safeURL = EldenPluginDiscovery.resolveSafeRelativePath(in: plugin.directoryURL, relativePath: tf),
+                   EldenPluginDiscovery.isRegularFile(safeURL) {
+                    resolvedTable = safeURL
+                } else if (spec.entries ?? []).isEmpty {
+                    resolvedTable = nil
+                }
+                let loaded = LoadedLexiconPack(spec: spec, source: plugin.source, directoryURL: plugin.directoryURL, dataURL: resolvedTable)
+                if lexiconsById[spec.id] == nil { lexiconOrder.append(spec.id) }
+                lexiconsById[spec.id] = loaded
+            } else if plugin.manifest.parsedSlot == .keyboardSymbols,
+                      let spec = try? decoder.decode(KeyboardSymbolsPackSpec.self, from: data),
+                      !spec.id.isEmpty {
+                let loaded = LoadedSymbolsPack(spec: spec, source: plugin.source)
+                if symbolsById[spec.id] == nil { symbolOrder.append(spec.id) }
+                symbolsById[spec.id] = loaded
+            } else if plugin.manifest.parsedSlot == .keyboardShortcuts,
+                      let spec = try? decoder.decode(KeyboardShortcutsPackSpec.self, from: data),
+                      !spec.id.isEmpty {
+                let loaded = LoadedShortcutsPack(spec: spec, source: plugin.source)
+                if shortcutsById[spec.id] == nil { shortcutOrder.append(spec.id) }
+                shortcutsById[spec.id] = loaded
             }
         }
 
         let themes = themeOrder.compactMap { themesById[$0] }
         let layouts = layoutOrder.compactMap { layoutsById[$0] }
+        let lexicons = lexiconOrder.compactMap { lexiconsById[$0] }
+        let symbols = symbolOrder.compactMap { symbolsById[$0] }
+        let shortcuts = shortcutOrder.compactMap { shortcutsById[$0] }
 
         let activeThemeId: String
         if safeMode {
@@ -625,13 +887,32 @@ enum KeyboardPackRegistry {
             enabledLayoutIds = validSaved.isEmpty ? KeyboardLayoutSpec.defaultEnabledLayoutIds : validSaved
         }
 
+        let activeLexiconId = (!safeMode ? slotStore.activeSlots[EldenPluginSlot.keyboardLexicon.rawValue] : nil)
+            .flatMap { lexiconsById[$0] != nil ? $0 : nil } ?? KeyboardLexiconPackSpec.defaultId
+        let activeSymbolsId = (!safeMode ? slotStore.activeSlots[EldenPluginSlot.keyboardSymbols.rawValue] : nil)
+            .flatMap { symbolsById[$0] != nil ? $0 : nil } ?? KeyboardSymbolsPackSpec.defaultId
+        let activeShortcutsId = (!safeMode ? slotStore.activeSlots[EldenPluginSlot.keyboardShortcuts.rawValue] : nil)
+            .flatMap { shortcutsById[$0] != nil ? $0 : nil } ?? KeyboardShortcutsPackSpec.defaultId
+        let activeImeProviderId = (!safeMode ? slotStore.activeSlots[EldenPluginSlot.slotKeyboardIme.rawValue] : nil)
+            ?? EldenPluginSlot.slotKeyboardIme.defaultBuiltinId
+        let activeVoiceProviderId = (!safeMode ? slotStore.activeSlots[EldenPluginSlot.slotVoice.rawValue] : nil)
+            ?? EldenPluginSlot.slotVoice.defaultBuiltinId
+
         return KeyboardPackSnapshot(
             themes: themes,
             layouts: layouts,
             activeThemeId: activeThemeId,
             enabledLayoutIds: enabledLayoutIds,
             safeMode: safeMode,
-            activeLayoutId: activeLayoutId
+            activeLayoutId: activeLayoutId,
+            lexiconPacks: lexicons,
+            symbolPacks: symbols,
+            shortcutPacks: shortcuts,
+            activeLexiconId: activeLexiconId,
+            activeSymbolsId: activeSymbolsId,
+            activeShortcutsId: activeShortcutsId,
+            activeImeProviderId: activeImeProviderId,
+            activeVoiceProviderId: activeVoiceProviderId
         )
     }
 
