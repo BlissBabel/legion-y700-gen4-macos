@@ -7,10 +7,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import sys
 import time
-import urllib.parse
 import urllib.request
 from typing import Callable, TypeVar
 
@@ -107,13 +105,10 @@ def probe_fastest_mirror(
                     headers={"User-Agent": "elden-self-update/1.0"},
                 )
                 with opener.open(req, timeout=timeout_s) as resp:
-                    data = json.loads(resp.read(1 << 20))
-                rels = data.get("releases") or []
-                if not rels:
-                    return mode, False, 99999
-                top_tag = str(rels[0].get("tag") or "")
-                if tag not in ("", "latest", top_tag):
-                    return mode, False, 99999
+                    chosen, assets = network.official_release(json.loads(resp.read(4 << 20)), tag)
+                # A newly published release can be indexed before its files are ready.
+                for name in releases.PREBUILT_REQUIRED_FILES:
+                    network.official_asset(chosen, assets, name)
                 return mode, True, int((time.monotonic() - t0) * 1000)
             url = network.rewrite_github_url(base_url, mode, state.custom_mirror_prefix)
             req = urllib.request.Request(url, headers={"User-Agent": "elden-self-update/1.0"})
@@ -280,19 +275,9 @@ class TabletDownloads:
                 headers={"User-Agent": "elden-self-update/1.0"},
             )
             with network._build_url_opener(state).open(req, timeout=15) as response:
-                latest = json.loads(response.read(4 << 20))["releases"][0]
-            tag = latest["tag"]
-            if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*-elden", tag) or self.tag not in ("latest", tag):
-                raise ValueError("官网镜像尚未同步指定版本。")
-            self.tag = tag
-            self.assets = {a["name"]: a for a in latest["assets"]}
-        asset = self.assets.get(name, {})
-        sha = asset.get("sha256") or ""
-        path = f"/downloads/{self.tag}/{sha}/{name}"
-        if (name not in releases.PREBUILT_REQUIRED_FILES or not re.fullmatch("[0-9a-f]{64}", sha)
-                or asset.get("path") != path or expected and sha != expected):
-            raise ValueError(f"官网镜像缺少 {name} 或校验值与发布清单不符。")
-        return network.OFFICIAL_SITE + path, sha
+                self.tag, self.assets = network.official_release(json.loads(response.read(4 << 20)), self.tag)
+        url, sha, _ = network.official_asset(self.tag, self.assets, name, expected)
+        return url, sha
 
     def metadata(self, state: WizardState) -> tuple[str, str, dict, dict]:
         opener = network._build_url_opener(state)
@@ -319,9 +304,14 @@ class TabletDownloads:
     def download(self, raw_url: str, dst: Path, *, state: WizardState,
                  expected_sha256: str | None = None, validator: Callable[[Path], bool] | None = None) -> Path:
         # The GitHub API may have pinned a release after this client was created.
-        match = re.search(r"/releases/download/([^/]+)/", urllib.parse.urlsplit(raw_url).path)
-        if self.tag == "latest" and match:
-            self.tag = match[1]
+        parsed = network._parse_official_release_asset(raw_url)
+        if parsed is None or parsed[1] != dst.name:
+            raise ValueError("更新附件必须来自本项目 Release，且文件名须匹配。")
+        requested, name = parsed
+        if self.tag == "latest":
+            self.tag = requested
+        elif requested not in ("latest", self.tag):
+            raise ValueError("更新附件版本与已选版本不符。")
 
         sha = expected_sha256
 
@@ -332,11 +322,11 @@ class TabletDownloads:
                 url, resolved = self.resolve(state, dst.name, expected_sha256)
                 if sha is None:
                     sha = resolved  # Keep the index digest if the user retries via GitHub.
-                size = self.assets[dst.name].get("size") if self.assets else None
-                if size is not None and (not isinstance(size, int) or not 0 < size <= 2 << 30):
-                    raise ValueError("官网镜像文件大小异常。")
+                size = self.assets[name]["size"] if self.assets else None
             else:
-                url = network.rewrite_github_url(raw_url, state.mirror_mode, state.custom_mirror_prefix)
+                # Keep the selected version on failover even if GitHub latest has moved.
+                pinned = network._release_download_url(self.tag, name)
+                url = network.rewrite_github_url(pinned, state.mirror_mode, state.custom_mirror_prefix)
             return network.download_verified(url, dst, state=state, expected_sha256=sha,
                                              validator=validator, mirrored_size=size,
                                              progress_cb=make_gui_download_progress_cb(dst.name))

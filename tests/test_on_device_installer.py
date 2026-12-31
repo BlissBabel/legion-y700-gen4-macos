@@ -2779,6 +2779,22 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             prot_slice = slice(2 * GPT.SECTOR_SIZE, 2 * GPT.SECTOR_SIZE + 15 * GPT.GPT_ENTRY_SIZE)
             self.assertEqual(after["original_primary_gpt_bytes"][prot_slice], bytes(legacy_pri)[prot_slice])
 
+    def test_mirror_latest_stays_stable_and_explicit_tags_select_previews(self):
+        stable, preview = "v1.0.6-elden", "v1.1.0-elden"
+        sha, name = "1" * 64, "PREBUILT-SHA256SUMS"
+        def row(tag, pre):
+            asset = dict(name=name, size=10, sha256=sha, path=f"/downloads/{tag}/{sha}/{name}")
+            return dict(tag=tag, prerelease=pre, assets=[asset])
+        index = {"releases": [row(preview, True), row(stable, False)]}
+        base = "https://github.com/" + TAB.OFFICIAL_RELEASE_REPO + "/releases/"
+        with mock.patch.object(TAB, "_OFFICIAL_MANIFEST_CACHE", index):
+            for path, tag in (("latest/download/", stable), ("download/" + preview + "/", preview)):
+                url, _, _ = TAB._resolve_official_mirror_asset(base + path + name)
+                self.assertIn("/downloads/" + tag + "/", url)
+            index["releases"].pop()
+            with self.assertRaises(ValueError):
+                TAB._resolve_official_mirror_asset(base + "latest/download/" + name)
+
     def test_pitfall153_low_speed_failover_range_resume_dirty_prefix_and_official_fallback(self) -> None:
         """Pitfall #153: trickle-throttled mirrors trigger read1 low-speed failover, resume via HTTP 206,
         self-heal corrupt partial prefixes, exempt the last source, and fall back to elden.0v0.live in 4 MiB ranges."""

@@ -402,9 +402,6 @@ def check_remote_release(
     is_prerelease = False
     if tag is None and include_prerelease:
         rel_tag, is_prerelease = resolve_latest_prerelease_tag(state)
-        if is_prerelease and state.mirror_mode == "official":
-            # Official mirror indexes stable releases only; route prerelease checks to direct/mirrors.
-            state.mirror_mode = "ghproxy_org" if tablet_downloads.auto_mirror_enabled() else "direct"
     elif tag is None and state.mirror_mode in ("direct", "proxy"):
         try:
             opener = network._build_url_opener(state)
@@ -423,7 +420,6 @@ def check_remote_release(
         tablet_downloads.probe_fastest_mirror(
             state,
             tag=rel_tag,
-            allow_official=not is_prerelease,
             timeout_s=5.0,
         )
 
@@ -431,7 +427,7 @@ def check_remote_release(
         return tablet_downloads.TabletDownloads(rel_tag).metadata(state)
 
     used_url, sums_sha, expected, remote = (
-        tablet_downloads.with_consent(state, fetch, allow_official=not is_prerelease) if (ask or tablet_downloads.auto_mirror_enabled()) else fetch()
+        tablet_downloads.with_consent(state, fetch) if (ask or tablet_downloads.auto_mirror_enabled()) else fetch()
     )
     # Project is mounted from the running BOOT.BIN, even after automatic rollback.
     local_sums_sha = sha256_file(RUNNING_SUMS) if RUNNING_SUMS.is_file() else None
@@ -767,10 +763,9 @@ def parse_toolkit_sha256sums(body: str) -> dict[str, str]:
 
 def select_toolkit_archive_entry(entries: dict[str, str], tag: str | None = None) -> tuple[str, str] | None:
     """Select the companion toolkit .tar.gz archive entry from parsed SHA256SUMS.txt."""
-    if tag:
+    if tag and tag != "latest":
         exact = f"legion-y700-gen4-macos-toolkit-{tag}-macos-arm64.tar.gz"
-        if exact in entries:
-            return exact, entries[exact]
+        return (exact, entries[exact]) if exact in entries else None
     for name in sorted(entries):
         if name.startswith("legion-y700-gen4-macos-toolkit-") and name.endswith("-macos-arm64.tar.gz"):
             return name, entries[name]
@@ -855,6 +850,18 @@ def sync_release_toolkit(
     if getattr(args, "skip_toolkit", False):
         print(console.c_cyan("  [5b/5] 已按 --skip-toolkit 跳过配套软件联动更新。"))
         return False
+
+    # "latest" can advance while we assemble the system. Use the verified
+    # system manifest to pin the companion archive across the stage/apply split.
+    manifest = prebuilt_dir / "prebuilt-manifest.json"
+    if manifest.is_file():
+        installed = json.loads(manifest.read_bytes()).get("release_tag")
+        if installed:
+            if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*-elden", installed):
+                raise ValueError("系统清单版本格式异常。")
+            if resolved_tag not in (None, "latest", installed):
+                raise ValueError("系统与配套工具版本不符。")
+            resolved_tag = installed
 
     archive_path: Path | None = None
     explicit_archive = getattr(args, "toolkit_archive", None)
