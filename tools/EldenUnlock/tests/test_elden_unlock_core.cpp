@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "EldenAudioSpinGuard.h"
+#include "EldenLoginWindowReaper.h"
 #include "EldenUnlockCore.h"
 #include "EldenUnlockSettings.h"
 
@@ -247,6 +248,133 @@ static void testSettings() {
     assert(!decryptSlot(upgraded, "0-1-2-5", "unit", "OLD-UUID-1111", kVaultVersion, "pattern", plain));
 }
 
+static void testLoginWindowReaper() {
+    assert(isLoginWindowInstanceLabel("com.apple.loginwindow.29F0B60F-E753-44EC-9A4E-9C8F0031ACD5"));
+    assert(isLoginWindowInstanceLabel("com.apple.loginwindow.de2b5f0c-0443-4eb4-a574-0cdaab885057"));
+    assert(!isLoginWindowInstanceLabel("com.apple.loginwindow"));
+    assert(!isLoginWindowInstanceLabel("com.apple.loginwindow.LWWeeklyMessageTracer"));
+    assert(!isLoginWindowInstanceLabel("com.apple.loginwindow.29F0B60F-E753-44EC-9A4E-9C8F0031ACD"));
+    assert(!isLoginWindowInstanceLabel("com.apple.loginwindow.29F0B60F-E753-44EC-9A4E-9C8F0031ACD50"));
+    assert(!isLoginWindowInstanceLabel("com.apple.loginwindow.29F0B60G-E753-44EC-9A4E-9C8F0031ACD5"));
+    assert(!isLoginWindowInstanceLabel("com.apple.loginwindow.29F0B60F-E753-44EC-9A4E-9C8F0031ACD5;id"));
+    assert(!isLoginWindowInstanceLabel("com.apple.loginwindow.29F0B60F-E753-44EC-9A4E-9C8F0031ACD5 "));
+
+    const std::string listWithTwoStale =
+        "PID\tStatus\tLabel\n"
+        "-\t0\tcom.apple.loginwindow.DE2B5F0C-0443-4EB4-A574-0CDAAB885057\n"
+        "-\t0\tcom.apple.loginwindow.29F0B60F-E753-44EC-9A4E-9C8F0031ACD5\n"
+        "-\t0\tcom.apple.loginwindow.LWWeeklyMessageTracer\n"
+        "-\t0\tcom.apple.loginwindow\n"
+        "199\t0\tcom.apple.loginwindow.FCB1F9B8-D59A-4790-BF87-4BFF43C42FAF\n";
+    int runningCount = -1;
+    auto stale = parseLaunchctlListForStaleLoginWindowInstances(listWithTwoStale, &runningCount);
+    assert(runningCount == 1);
+    assert(stale.size() == 2);
+    assert(stale[0] == "com.apple.loginwindow.DE2B5F0C-0443-4EB4-A574-0CDAAB885057");
+    assert(stale[1] == "com.apple.loginwindow.29F0B60F-E753-44EC-9A4E-9C8F0031ACD5");
+
+    const std::string listNoRunning =
+        "-\t0\tcom.apple.loginwindow.DE2B5F0C-0443-4EB4-A574-0CDAAB885057\n"
+        "-\t0\tcom.apple.loginwindow.29F0B60F-E753-44EC-9A4E-9C8F0031ACD5\n"
+        "-\t0\tcom.apple.loginwindow\n";
+    assert(parseLaunchctlListForStaleLoginWindowInstances(listNoRunning, &runningCount).empty());
+    assert(runningCount == 0);
+
+    const std::string listOnlyRunning =
+        "-\t0\tcom.apple.loginwindow\n"
+        "199\t0\tcom.apple.loginwindow.FCB1F9B8-D59A-4790-BF87-4BFF43C42FAF\n";
+    assert(parseLaunchctlListForStaleLoginWindowInstances(listOnlyRunning, &runningCount).empty());
+    assert(runningCount == 1);
+
+    const std::string printExitedZombieWithTccd =
+        "system/com.apple.loginwindow.29F0B60F-E753-44EC-9A4E-9C8F0031ACD5 = {\n"
+        "\toriginal = com.apple.loginwindow\n"
+        "\tactive count = 0\n"
+        "\tpath = /System/Library/LaunchDaemons/com.apple.loginwindow.plist\n"
+        "\ttype = LaunchDaemon\n"
+        "\tstate = not running\n"
+        "\truns = 1\n"
+        "\tlast exit code = 0\n"
+        "\tevent triggers = {\n"
+        "\t\tcom.apple.HIServices.accessibility => {\n"
+        "\t\t\tstream = com.apple.tccd.events\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\tresource coalition = {\n"
+        "\t\tID = 1158\n"
+        "\t\tstate = active\n"
+        "\t\tactive count = 1\n"
+        "\t}\n"
+        "\tjob state = exited\n"
+        "\tproperties = is copy | system service | exponential throttling | tle system\n"
+        "}\n";
+    assert(shouldReapPrintedLoginWindowInstance(printExitedZombieWithTccd));
+
+    const std::string printThrottledStorm =
+        "system/com.apple.loginwindow.7A761B04-5F9C-454F-9E5B-DA3D5C4D5130 = {\n"
+        "\toriginal = com.apple.loginwindow\n"
+        "\tactive count = 0\n"
+        "\tstate = spawn scheduled\n"
+        "\truns = 24\n"
+        "\tlast exit code = 0\n"
+        "\tproperties = is copy | system service | exponential throttling | tle system\n"
+        "}\n";
+    assert(shouldReapPrintedLoginWindowInstance(printThrottledStorm));
+
+    const std::string printRunningDesktop =
+        "system/com.apple.loginwindow.FCB1F9B8-D59A-4790-BF87-4BFF43C42FAF = {\n"
+        "\toriginal = com.apple.loginwindow\n"
+        "\tactive count = 3\n"
+        "\tstate = running\n"
+        "\truns = 1\n"
+        "\tpid = 199\n"
+        "\tjob state = running\n"
+        "\tproperties = is copy | system service | exponential throttling | tle system\n"
+        "}\n";
+    assert(!shouldReapPrintedLoginWindowInstance(printRunningDesktop));
+
+    const std::string printTemplate =
+        "system/com.apple.loginwindow = {\n"
+        "\tactive count = 0\n"
+        "\tcopy count = 1\n"
+        "\tstate = not running\n"
+        "\truns = 0\n"
+        "\tproperties = app | system service | exponential throttling | tle system\n"
+        "}\n";
+    assert(!shouldReapPrintedLoginWindowInstance(printTemplate));
+
+    const std::string printRunsZero =
+        "system/com.apple.loginwindow.29F0B60F-E753-44EC-9A4E-9C8F0031ACD5 = {\n"
+        "\toriginal = com.apple.loginwindow\n"
+        "\tactive count = 0\n"
+        "\tstate = not running\n"
+        "\truns = 0\n"
+        "\tproperties = is copy | system service\n"
+        "}\n";
+    assert(!shouldReapPrintedLoginWindowInstance(printRunsZero));
+
+    const std::string printSpawning =
+        "system/com.apple.loginwindow.29F0B60F-E753-44EC-9A4E-9C8F0031ACD5 = {\n"
+        "\toriginal = com.apple.loginwindow\n"
+        "\tactive count = 0\n"
+        "\tstate = spawning\n"
+        "\truns = 1\n"
+        "\tproperties = is copy | system service\n"
+        "}\n";
+    assert(!shouldReapPrintedLoginWindowInstance(printSpawning));
+
+    const std::string printHasPidEvenNotRunning =
+        "system/com.apple.loginwindow.29F0B60F-E753-44EC-9A4E-9C8F0031ACD5 = {\n"
+        "\toriginal = com.apple.loginwindow\n"
+        "\tactive count = 0\n"
+        "\tstate = not running\n"
+        "\truns = 1\n"
+        "\tpid = 4242\n"
+        "\tproperties = is copy | system service\n"
+        "}\n";
+    assert(!shouldReapPrintedLoginWindowInstance(printHasPidEvenNotRunning));
+}
+
 int main() {
     testSettings();
     testCryptoAndVault();
@@ -254,6 +382,7 @@ int main() {
     testLockoutAndClockRollback();
     testDisplayAndKcPassword();
     testAudioSpinGuard();
-    printf("test_elden_unlock_core: ALL PASS (crypto + vault + pattern + lockout + display + audioguard)\n");
+    testLoginWindowReaper();
+    printf("test_elden_unlock_core: ALL PASS (crypto + vault + pattern + lockout + display + audioguard + lwreaper)\n");
     return 0;
 }

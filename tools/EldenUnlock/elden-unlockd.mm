@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "EldenAudioSpinGuard.h"
+#include "EldenLoginWindowReaper.h"
 #include "EldenDisplayState.h"
 #include "EldenFaceStartup.h"
 #include "EldenUnlockCore.h"
@@ -51,6 +52,8 @@ volatile sig_atomic_t gRunning = 1;
 void onSignal(int) {
     gRunning = 0;
 }
+
+static void schedulePostUnlockLoginWindowReap(const char *reason);
 
 class AudioSpinGuardRuntime {
 public:
@@ -117,6 +120,9 @@ public:
             applyDecisionLocked(d, "touch_release");
             consoleIsUid0_ = queryConsoleIsUid0Locked(false);
             reconcileTimerLocked();
+            if (!consoleIsUid0_) {
+                schedulePostUnlockLoginWindowReap("touch_release");
+            }
         });
     }
 
@@ -232,6 +238,9 @@ private:
         AudioSpinDecision d = guard_.onConsoleUserChanged(consoleIsUid0_, p.pid, p.isStopped);
         applyDecisionLocked(d, "console_user_changed");
         reconcileTimerLocked();
+        if (!consoleIsUid0_) {
+            schedulePostUnlockLoginWindowReap("console_user_changed");
+        }
     }
 
     void onTimerTickLocked() {
@@ -299,6 +308,74 @@ private:
 };
 
 AudioSpinGuardRuntime gAudioSpinGuard;
+
+class LoginWindowReaperRuntime {
+public:
+    void start() {
+        if (!queue_) {
+            queue_ = dispatch_queue_create("org.elden.unlockd.lwreaper", DISPATCH_QUEUE_SERIAL);
+        }
+        stopped_.store(false);
+        scheduleReap("startup", 2000);
+    }
+
+    void schedulePostUnlockReap(const char *reason) {
+        if (!queue_ || stopped_.load()) return;
+        scheduleReap(reason, 1500);
+        scheduleReap(reason, 5000);
+    }
+
+    void shutdown() {
+        stopped_.store(true);
+        if (queue_) {
+            dispatch_sync(queue_, ^{});
+        }
+    }
+
+private:
+    void scheduleReap(const char *reason, int64_t delayMs) {
+        if (!queue_ || stopped_.load()) return;
+        const std::string reasonStr = reason ? reason : "unknown";
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC), queue_, ^{
+            this->reapOnceLocked(reasonStr.c_str());
+        });
+    }
+
+    void reapOnceLocked(const char *reason) {
+        if (stopped_.load()) return;
+        struct stat st {};
+        if (stat("/dev/console", &st) != 0 || st.st_uid == 0) return;
+
+        std::string listOut;
+        if (!runTask(@"/bin/launchctl", @[@"list"], nil, &listOut) || listOut.empty()) return;
+
+        int runningCount = 0;
+        const std::vector<std::string> candidates =
+            parseLaunchctlListForStaleLoginWindowInstances(listOut, &runningCount);
+        if (candidates.empty()) return;
+
+        for (const std::string &label : candidates) {
+            if (stopped_.load()) return;
+            const std::string target = "system/" + label;
+            std::string printOut;
+            if (!runTask(@"/bin/launchctl", @[@"print", @(target.c_str())], nil, &printOut)) continue;
+            if (!shouldReapPrintedLoginWindowInstance(printOut)) continue;
+            const bool ok = runTask(@"/bin/launchctl", @[@"bootout", @(target.c_str())], nil, nullptr);
+            os_log(OS_LOG_DEFAULT,
+                   "[elden-unlockd] loginwindow_reaper bootout %{public}s ok=%d reason=%{public}s",
+                   target.c_str(), ok ? 1 : 0, reason);
+        }
+    }
+
+    dispatch_queue_t queue_ = nullptr;
+    std::atomic<bool> stopped_{false};
+};
+
+LoginWindowReaperRuntime gLoginWindowReaper;
+
+static void schedulePostUnlockLoginWindowReap(const char *reason) {
+    gLoginWindowReaper.schedulePostUnlockReap(reason);
+}
 
 struct PeerInfo {
     int socketFd = -1;
@@ -1687,6 +1764,7 @@ int main() {
         }
     }
     gAudioSpinGuard.start();
+    gLoginWindowReaper.start();
 
     unlink(kSockPath);
     int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -1716,6 +1794,7 @@ int main() {
         std::thread(handleClient, cfd).detach();
     }
 
+    gLoginWindowReaper.shutdown();
     gAudioSpinGuard.shutdown();
     close(sfd);
     unlink(kSockPath);

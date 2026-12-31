@@ -5,7 +5,7 @@
 <!-- AUTO-INDEX:START -->
 ## 快速排障索引（症状 / 报错签名速查）
 
-> **命令行检索**覆盖本文、全部 161 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
+> **命令行检索**覆盖本文、全部 162 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
 > `python3 scripts/elden_kb.py search "<报错码或症状>" --json` · `python3 scripts/elden_kb.py diagnose <黑匣子日志.txt>`
 
 | 章节 | 症状 / 排障主题 | 关联 Pitfall | 跳转 |
@@ -17,14 +17,14 @@
 | §4 | 休眠硬重启、电源键不息屏与蓝牙外设排查（Issue #3） | `#19`, `#63`, `#64`, `#66`, `#113`, `#114` … | [直达](#sleep-powerkey-bt) |
 | §5 | 禁装模块与 `boot-args` 拼写门禁 | — | [直达](#banned-modules) |
 | §6 | 进 9008、快速重启脱困与无损还原原厂安卓 | — | [直达](#recovery) |
-| §6.1 | 刷机中途出现「快速无限重启、无法长按关机、进不去 9008」怎么脱困？（Pitfall #78） | `#7`, `#71`, `#77`, `#78` | L190 |
-| §6.2 | 进 9008 后一键无损还原原厂安卓 | — | L210 |
+| §6.1 | 刷机中途出现「快速无限重启、无法长按关机、进不去 9008」怎么脱困？（Pitfall #78） | `#7`, `#71`, `#77`, `#78` | L191 |
+| §6.2 | 进 9008 后一键无损还原原厂安卓 | — | L211 |
 | §6.3 | 电脑端向导与 9008 握手常见报错（Pitfall #124 / #131 / #139 / #148） | `#124`, `#131`, `#139`, `#148` | [直达](#wizard-and-9008-errors) |
 | §7 | 首次装机黑屏拒挂系统盘与条纹花屏滚代码排查 | — | [直达](#stage2b-store-and-uefi-fb) |
-| §7.1 | 内核串口报 `NativeRamBlock: persistent store refused: the macos partition is sma`… | `#74`, `#118` | L238 |
-| §7.2 | 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75） | `#75` | L251 |
-| §7.3 | 进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfa… | `#76`, `#130` | L258 |
-| §7.4 | 登录后修改密码失败，日志报 `Access token exists and is already bound` / `Failed to add/u`… | `#79` | L266 |
+| §7.1 | 内核串口报 `NativeRamBlock: persistent store refused: the macos partition is sma`… | `#74`, `#118` | L239 |
+| §7.2 | 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75） | `#75` | L252 |
+| §7.3 | 进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfa… | `#76`, `#130` | L259 |
+| §7.4 | 登录后修改密码失败，日志报 `Access token exists and is already bound` / `Failed to add/u`… | `#79` | L267 |
 | §7.5 | 新装机后自动旋转与自动亮度不工作（`sm8750-sensors-pack = no pack`，Pitfall #82） | `#82` | [直达](#fresh-install-sensors-pack) |
 | §7.6 | 多系统切回原厂安卓触发 `188101c.remoteproc-spss` CrashDump（Issue #31 / Pitfall #115） | `#115` | [直达](#multiboot-spss-0700) |
 | §7.6.1 | 双系统缩容后卡拯救者安卓动画、或进 Recovery 被弹回双系统菜单怎么办？（Pitfall #156） | `#156` | [直达](#android-recovery-via-fastboot) |
@@ -34,6 +34,7 @@
 | §7.10 | 机内安装器装机后 Apple ID 登录报「验证失败 发生未知错误」（缺 `EFI/DARWIN/IDENTITY.BIN`，Pitfall #158） | `#158` | [直达](#apple-id-missing-identity) |
 | §7.11 | Apple Music 在线播放失败或自动跳歌（HLS / `-42765`，Pitfall #160） | `#160` | [直达](#apple-music-nohls) |
 | §7.12 | MacBook 把平板当 AirPlay 扩展屏时连接成功但全黑（Pitfall #161） | `#161` | [直达](#airplay-extend-display) |
+| §7.13 | 开关「屏幕共享 / 远程管理」或辅助功能权限后黑屏（残留 `loginwindow` 实例风暴，Pitfall #162） | `#162` | [直达](#loginwindow-tccd-zombie-storm) |
 | §8 | 双 USB-C 口（长边 / 短边）同时连电脑与充电行为说明 | — | [直达](#dual-usbc-charging) |
 | §8.1 | Windows / 跨平台通过 USB 串口（`ERHAIDBG3`）与 USB NCM / SSH 排障 | `#16` | [直达](#windows-usb-serial-ssh) |
 | §9 | macOS 原生屏幕共享卡在“正在连接”（Issue #27） | — | [直达](#screen-sharing) |
@@ -427,6 +428,15 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
      若 SIP 拦截 `AirPlayXPCHelper` 重启，重启一次 MacBook。
   3. 回滚：两端分别执行 `sudo bash tools/elden-airplay-fix.sh uninstall`。
 - **核对**：MacBook 再次把平板加为扩展显示器，平板应显示桌面而不是全黑。iPhone 控制中心「屏幕镜像」选择平板后，平板应出现画面。
+
+### 7.13 开关「屏幕共享 / 远程管理」或辅助功能权限后黑屏（残留 `loginwindow` 实例风暴，Pitfall #162） {#loginwindow-tccd-zombie-storm}
+
+- **症状**：平板亮屏背光正常，但画面突然全黑且无法显示桌面或锁屏界面；日志里同时出现大量 `com.apple.loginwindow.<UUID>` 实例每隔 10 秒互相顶掉，并伴随 `WindowServer` 崩溃重启（`PAC_EXCEPTION`）。
+- **根因**：每次通过快速用户切换锁屏/解锁后，macOS 27.3 会在 `launchd` 里留下已退出但仍监听 `com.apple.tccd.events` 的临时 `com.apple.loginwindow.<UUID>` 实例。开关「屏幕共享 / 远程管理」或修改辅助功能 / 输入监控等隐私权限时，系统广播 `com.apple.tccd.events` 会把所有残留实例同时唤醒，引起 10 秒循环互踢并撞崩 `WindowServer`。
+- **本仓库做法**：`elden-unlockd` 已内置自动回收机制，会在启动后及每次解锁返回桌面后，严格核验控制台处于桌面会话、至少有 1 个运行中的 `loginwindow.<UUID>` 且目标确为已退出的克隆实例后，自动调用 `launchctl bootout` 将其清理出 `launchd`。
+- **临时急救与核对**：
+  - 未更新旧版 `elden-unlockd` 时，若已黑屏，可经 USB 串口刷盘并软重启恢复；多次锁屏解锁后如需修改共享或辅助功能权限，先重启一次再改。
+  - 更新后在终端核对：`launchctl list | grep com.apple.loginwindow` 应仅保留模板项 `com.apple.loginwindow` 与当前正在运行的 1 个带 PID 的 `com.apple.loginwindow.<UUID>`。
 
 ---
 

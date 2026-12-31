@@ -1034,6 +1034,7 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         for req in (
             "EldenUnlockCore.h",
             "EldenAudioSpinGuard.h",
+            "EldenLoginWindowReaper.h",
             "EldenUnlockSystem.h",
             "elden-unlockd.mm",
             "elden-unlock-ctl.mm",
@@ -1067,6 +1068,8 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
             '"authdb_disable"',
             '\\"authdbAutoEnabled\\"',
             "suppressLoginWindowAssistiveKeyboard()",
+            '"EldenLoginWindowReaper.h"',
+            "gLoginWindowReaper",
         ):
             self.assertIn(marker, daemon_mm, f"elden-unlockd.mm missing Pitfall #123 guard: {marker}")
 

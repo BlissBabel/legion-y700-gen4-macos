@@ -2218,3 +2218,17 @@ guards = [
   "test_airplay_receiver.py::test_legacy_project_links_seeds_receiver_supports_444_false",
   "test_airplay_receiver.py::test_airplay_fix_tool_keeps_udp_visible_and_documents_sender_fallback",
 ]
+
+[[pitfalls]]
+id = 162
+workspace_ids = []
+severity = "P1"
+subsystem = "fus_loginwindow_tccd_zombie_storm"
+summary = "Each Fast User Switching lock/unlock (SACSwitchToLoginWindow) spawns a dynamic MultipleInstances system/com.apple.loginwindow.<UUID> copy that registers a com.apple.tccd.events trigger (Accessibility/ListenEvent/PostEvent) and remains in launchd after exit(0). Modifying TCC permissions (e.g. toggling Screen Sharing / Remote Management or Accessibility) broadcasts com.apple.tccd.events and wakes every stale zombie simultaneously, triggering a 10 s CGSSetLoginwindowConnection/FAST_LOGOUT respawn storm that crashes WindowServer (PAC_EXCEPTION in connWillDestroySpaceProc) and leaves the screen black. Fix: elden-unlockd runs LoginWindowReaperRuntime on startup and after unlock/console-return, checking /dev/console UID != 0, >=1 live running loginwindow.<UUID>, and strict top-level launchctl print guards before running launchctl bootout on exited copies."
+enforcement = "automated_guard"
+guards = [
+  "tools/EldenUnlock/EldenLoginWindowReaper.h::token:shouldReapPrintedLoginWindowInstance",
+  "tools/EldenUnlock/elden-unlockd.mm::token:gLoginWindowReaper",
+  "tools/EldenUnlock/tests/test_elden_unlock_core.cpp::token:testLoginWindowReaper",
+  "test_verify_release.py::test_elden_unlock_suite_localization_and_safety",
+]
