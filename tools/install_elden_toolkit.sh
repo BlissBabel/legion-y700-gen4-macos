@@ -443,6 +443,11 @@ install_tool() {
         done
       fi
 
+      if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ]; then
+        run_as_user pkill -f "$APPS_DIR/EldenCenter.app/Contents/Helpers/EldenCenter" 2>/dev/null || true
+        run_as_user pkill -f "$APPS_DIR/EldenCenter.app/Contents/Helpers/EldenUnlock" 2>/dev/null || true
+      fi
+
       install_root_app_bundle "$app_src" "$APPS_DIR/EldenCenter.app"
       if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -f "$SCRIPT_DIR/elden_codesign.sh" ]; then
         # shellcheck source=/dev/null
