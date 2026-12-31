@@ -1255,12 +1255,22 @@ if [ "$ACTION" = "install" ] || [ "$ACTION" = "update" ]; then
 fi
 
 # Resolve the shared login agent once, after both tools are in place, including dry runs.
-if [ "$ACTION" = install ] && [ "$CENTER_INSTALLED_IN_RUN" -eq 1 ]; then
-  if [ "$AUTOSTART_MODE" = "off" ]; then
-    echo "    [提示] 已跳过 EldenCenter 登录自启设置。"
-  else
-    write_user_app_agent "org.elden.EldenCenter" "$APPS_DIR/EldenCenter.app/Contents/MacOS/EldenCenter" "--background"
-    echo "    [提示] 已为 EldenCenter 开启登录自启（后台驻留菜单栏）。"
+if [ "$CENTER_INSTALLED_IN_RUN" -eq 1 ]; then
+  if [ "$ACTION" = install ]; then
+    if [ "$AUTOSTART_MODE" = "off" ]; then
+      echo "    [提示] 已跳过 EldenCenter 登录自启设置。"
+    else
+      write_user_app_agent "org.elden.EldenCenter" "$APPS_DIR/EldenCenter.app/Contents/MacOS/EldenCenter" "--background"
+      echo "    [提示] 已为 EldenCenter 开启登录自启（后台驻留菜单栏）。"
+    fi
+  elif [ "$ACTION" = update ]; then
+    if [ "$AUTOSTART_MODE" != "off" ] && [ ! -f "$USER_AGENTS_DIR/org.elden.EldenCenter.plist" ] && \
+       { [ "$AUTOSTART_MODE" = "on" ] || [ -f "$USER_AGENTS_DIR/org.elden.EldenStatus.plist" ] || [ -f "$USER_AGENTS_DIR/org.elden.EldenKeyboard.plist" ]; }; then
+      write_user_app_agent "org.elden.EldenCenter" "$APPS_DIR/EldenCenter.app/Contents/MacOS/EldenCenter" "--background"
+      echo "    [提示] 已平滑迁移登录自启至 EldenCenter（后台驻留菜单栏）。"
+    elif [ -f "$USER_AGENTS_DIR/org.elden.EldenCenter.plist" ] && [ "$DRY_RUN" -eq 0 ]; then
+      run_as_user launchctl kickstart -k "gui/${TARGET_UID}/org.elden.EldenCenter" 2>/dev/null || true
+    fi
   fi
 elif [ "$ACTION" = install ] && { [ "$STATUS_INSTALLED_IN_RUN" -eq 1 ] || [ "$UNLOCK_INSTALLED_IN_RUN" -eq 1 ]; }; then
   if [ "$AUTOSTART_MODE" = "off" ]; then

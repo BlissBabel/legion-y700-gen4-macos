@@ -575,3 +575,82 @@ class UpdatePaths(unittest.TestCase):
         (embedded / "tools/EldenOta/elden-ota").unlink()
         with self.assertRaisesRegex(ValueError, "elden-ota"):
             pack.check_toolbox_payload(standalone)
+
+    def test_ota_linked_toolkit_sync_parse_extract_and_command(self):
+        su = self.su
+        body = (
+            "# comment\n"
+            f"{'a' * 64}  legion-y700-gen4-macos-toolkit-v1.0.6-elden-macos-arm64.tar.gz\n"
+            f"{'b' * 64}  EldenCenter-v1.0.6-elden-macos-arm64.zip\n"
+            "# elden-components-v1 {\"tag\":\"v1.0.6-elden\"}\n"
+        )
+        entries = su.parse_toolkit_sha256sums(body)
+        self.assertEqual(len(entries), 2)
+        picked = su.select_toolkit_archive_entry(entries, tag="v1.0.6-elden")
+        self.assertEqual(picked, ("legion-y700-gen4-macos-toolkit-v1.0.6-elden-macos-arm64.tar.gz", "a" * 64))
+
+        # Build a valid synthetic toolkit archive with EldenCenter.app
+        pkg = self.root / "pkg/legion-y700-gen4-macos-toolkit-v1.0.6-elden-macos-arm64"
+        (pkg / "tools/EldenCenter/EldenCenter.app/Contents/MacOS").mkdir(parents=True)
+        (pkg / "tools/EldenCenter/EldenCenter.app/Contents/MacOS/EldenCenter").write_bytes(b"CENTER")
+        (pkg / "tools/install_elden_toolkit.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
+        archive = self.root / "legion-y700-gen4-macos-toolkit-v1.0.6-elden-macos-arm64.tar.gz"
+        with tarfile.open(archive, "w:gz") as tf:
+            tf.add(pkg, arcname=pkg.name)
+
+        extracted = su.safe_extract_tar_gz(archive, self.root / "out-ok")
+        self.assertTrue((extracted / "tools/install_elden_toolkit.sh").is_file())
+
+        apps_dir = self.root / "Apps"
+        apps_dir.mkdir()
+        unlock_dir = self.root / "UnlockPlugin.bundle"
+        cmd_first = su.build_toolkit_sync_command(extracted, apps_dir=apps_dir, unlock_plugin_dir=unlock_dir)
+        self.assertIn("--install", cmd_first)
+        self.assertIn("center,powerkey,ota,haptics", cmd_first)
+
+        (apps_dir / "EldenCenter.app").mkdir()
+        unlock_dir.mkdir()
+        cmd_upd = su.build_toolkit_sync_command(extracted, apps_dir=apps_dir, unlock_plugin_dir=unlock_dir)
+        self.assertIn("--update", cmd_upd)
+        self.assertIn("center,powerkey,ota,haptics,unlock", cmd_upd)
+
+        # Reject path-traversal archive
+        bad_tar = self.root / "bad.tar.gz"
+        with tarfile.open(bad_tar, "w:gz") as tf:
+            info = tarfile.TarInfo("../evil.txt")
+            info.size = 4
+            tf.addfile(info, io.BytesIO(b"evil"))
+        with self.assertRaisesRegex(ValueError, "Unsafe tar member"):
+            su.safe_extract_tar_gz(bad_tar, self.root / "out-bad")
+
+        # Verify sync_release_toolkit honors SHA256SUMS.txt & --skip-toolkit
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        (self.root / "SHA256SUMS.txt").write_text(f"{digest}  {archive.name}\n")
+        state = su.WizardState.load(self.work)
+        args = mock.MagicMock(skip_toolkit=False, toolkit_archive=archive)
+        with mock.patch.object(su.subprocess, "run", return_value=mock.MagicMock(returncode=0)) as srun, \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(su.sync_release_toolkit(state, args, prebuilt_dir=self.root, resolved_tag="v1.0.6-elden"))
+            srun.assert_called_once()
+        args_skip = mock.MagicMock(skip_toolkit=True, toolkit_archive=archive)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(su.sync_release_toolkit(state, args_skip, prebuilt_dir=self.root, resolved_tag="v1.0.6-elden"))
+        (self.root / "SHA256SUMS.txt").write_text(f"{'0' * 64}  {archive.name}\n")
+        with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+            su.sync_release_toolkit(state, args, prebuilt_dir=self.root, resolved_tag="v1.0.6-elden")
+
+    def test_factory_center_app_recipe_and_embed(self):
+        asm = load("elden_assemble_center_test", "scripts/elden-assemble-macos.py")
+        center = self.root / "EldenCenter.app"
+        (center / "Contents/MacOS").mkdir(parents=True)
+        (center / "Contents/MacOS/EldenCenter").write_bytes(b"CENTER")
+        (center / "Contents/Helpers").mkdir(parents=True)
+        (center / "Contents/Helpers/elden-kbd-worker").write_bytes(b"KBD")
+        self.assertEqual(asm.resolve_factory_center_app(center), center.resolve())
+        files: list[dict] = []
+        added = asm.append_center_to_recipe_files(files, center)
+        self.assertEqual(added, 2)
+        paths = {f["path"] for f in files}
+        self.assertIn("Applications/EldenCenter.app/Contents/MacOS/EldenCenter", paths)
+        self.assertIn("Applications/EldenCenter.app/Contents/Helpers/elden-kbd-worker", paths)
+        self.assertTrue(all(f["volume"] == "Data" and f["uid"] == 0 and f["gid"] == 0 for f in files))

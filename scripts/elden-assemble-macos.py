@@ -1078,6 +1078,8 @@ def build_elden_recipe_files(
     user_recipe: Path | None,
     account_settings: dict | None = None,
     initial_rotation: int | None = None,
+    center_app: Path | None = None,
+    include_center: bool = True,
     toolbox_app: Path | None = None,
     include_toolbox: bool = True,
 ) -> tuple[dict, list[dict], list[str]]:
@@ -1103,23 +1105,30 @@ def build_elden_recipe_files(
             add(f, str(f.relative_to(identity_root)))
 
     # 2. Hydrated prebuilt userland (wifi daemons, rotate, utilities, TurnipMetal.bundle, adreno helpers)
-    for sub_root, skip_rel in (
-        (hydrated_out / "wifi/install", set()),
-        (hydrated_out / "rotate/install", set()),
-        (
-            hydrated_out / "utilities/install",
-            {
-                "Library/LaunchAgents/org.erhai.osk.plist",
-                "Library/LaunchAgents/org.erhai.status.plist",
-                "Library/LaunchAgents/org.erhai.panel-rate.plist",
-            },
-        ),
+    elden_skip_prefixes = (
+        "Applications/ErhaiStatus.app/",
+        "Applications/ErhaiPen.app/",
+        "Library/Input Methods/ErhaiTouchKeyboard.app/",
+        "usr/local/libexec/erhai-osk",
+        "usr/local/libexec/erhai-cover",
+        "usr/local/bin/erhai-pen",
+        "Library/LaunchAgents/org.erhai.osk.plist",
+        "Library/LaunchAgents/org.erhai.touchkeyboard.plist",
+        "Library/LaunchAgents/org.erhai.status.plist",
+        "Library/LaunchAgents/org.erhai.panel-rate.plist",
+        "Library/LaunchAgents/org.erhai.cover.plist",
+        "Library/LaunchAgents/org.erhai.pen.plist",
+    )
+    for sub_root, skip_prefixes in (
+        (hydrated_out / "wifi/install", ()),
+        (hydrated_out / "rotate/install", ()),
+        (hydrated_out / "utilities/install", elden_skip_prefixes),
     ):
         for f in sorted(sub_root.rglob("*")):
             if not f.is_file() or f.name == ".DS_Store":
                 continue
             rel = f.relative_to(sub_root).as_posix()
-            if rel in skip_rel:
+            if skip_prefixes and rel.startswith(skip_prefixes):
                 continue
             add(f, rel, mode=f.stat().st_mode & 0o777)
 
@@ -1138,6 +1147,8 @@ def build_elden_recipe_files(
     add(upstream / "userland/firmware-loader/org.unixnu.adreno-firmware.plist", "Library/LaunchDaemons/org.unixnu.adreno-firmware.plist")
     add(upstream / "image/project-links.sh", "opt/erhai/libexec/erhai-project-links", mode=0o755)
     add(upstream / "image/disabled-jobs", "opt/erhai/share/disabled-jobs")
+    if (upstream / "image/system-settings").is_file():
+        add(upstream / "image/system-settings", "opt/erhai/share/system-settings")
     for name in ("PREBUILT-SHA256SUMS", "prebuilt-manifest.json"):
         if (hydrated_out / name).is_file():
             add(hydrated_out / name, f"opt/erhai/share/elden/{name}")
@@ -1161,9 +1172,15 @@ def build_elden_recipe_files(
         assert user_recipe is not None
         files.append(dict(item, source=str((user_recipe.parent / item["source"]).resolve())))
 
-    # 5b. Factory-preinstall EldenToolbox.app into APFS Data:/Applications/EldenToolbox.app
-    # (writable & updatable on Data volume; shared by on-device installer, macOS host, and Linux host!)
-    if include_toolbox:
+    # 5b. Factory-preinstall unified EldenCenter.app (preferred) or legacy EldenToolbox.app into APFS Data:/Applications
+    # (writable & locally seal-signable on Data volume; shared by on-device installer, macOS host, and Linux host!)
+    staged_center = False
+    if include_center:
+        center_dir = resolve_factory_center_app(center_app, hydrated_out=hydrated_out)
+        if center_dir is not None:
+            append_center_to_recipe_files(files, center_dir)
+            staged_center = True
+    if include_toolbox and (not staged_center or toolbox_app is not None):
         tb_dir = resolve_factory_toolbox_app(toolbox_app, hydrated_out=hydrated_out)
         if tb_dir is not None:
             append_toolbox_to_recipe_files(files, tb_dir)
@@ -1175,6 +1192,7 @@ def build_elden_recipe_files(
         ("Library/PrivilegedHelperTools/", "opt/erhai/libexec/", False),
         ("Applications/", "opt/erhai/Applications/", True),
         ("Library/Input Methods/", "opt/erhai/Applications/", True),
+        ("Library/Audio/Plug-Ins/HAL/", "opt/erhai/Audio/Plug-Ins/HAL/", True),
         ("Library/LaunchDaemons/", "System/Library/LaunchDaemons/", False),
         ("Library/LaunchAgents/", "System/Library/LaunchAgents/", False),
         ("Library/Displays/", "opt/erhai/share/Displays/", True),
@@ -1189,7 +1207,7 @@ def build_elden_recipe_files(
                 target = new + item["path"][len(old) :]
                 moved["/" + item["path"]] = "/" + target
                 if link:
-                    parts = old.count("/") + 1 if new == "opt/erhai/Applications/" else None
+                    parts = old.count("/") + 1 if new in ("opt/erhai/Applications/", "opt/erhai/Audio/Plug-Ins/HAL/") else None
                     head = "/".join(item["path"].split("/")[:parts])
                     links[head] = new + head[len(old) :]
                 item["path"] = target
@@ -1364,7 +1382,9 @@ def stage_builtin_runtime_into_data(
         d.mkdir(parents=True, exist_ok=True)
 
     print("==> [Built-In Runtime] Staging standalone arm64 Python 3.14 into Data:/opt/elden/python...")
-    embedded = mnt_data / "Applications/EldenToolbox.app/Contents/Resources/Toolkit"
+    center_embedded = mnt_data / "Applications/EldenCenter.app/Contents/Resources/Toolkit"
+    toolbox_embedded = mnt_data / "Applications/EldenToolbox.app/Contents/Resources/Toolkit"
+    embedded = center_embedded if center_embedded.is_dir() else toolbox_embedded
     bundled_archive = embedded / "tools/EldenOta/runtime.tar.gz"
     if runtime_archive is None and bundled_archive.is_file():
         runtime_archive = bundled_archive
@@ -1408,6 +1428,74 @@ def stage_builtin_runtime_into_data(
         receipts.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / "tools/components.json", receipts / "ota.json")
     subprocess.run(["chown", "-R", "0:0", str(elden_root)], check=False)
+
+
+def resolve_factory_center_app(
+    explicit_path: Path | None = None,
+    *,
+    hydrated_out: Path | None = None,
+) -> Path | None:
+    """Locate a prebuilt unified EldenCenter.app for factory Data:/Applications preinstallation."""
+    candidates: list[Path] = []
+    if explicit_path is not None:
+        candidates.append(explicit_path.resolve())
+    else:
+        if hydrated_out is not None:
+            candidates.append(hydrated_out / "center/EldenCenter.app")
+        candidates.extend([
+            REPO_ROOT / "tools/EldenCenter/EldenCenter.app",
+            REPO_ROOT / ".build/EldenCenter/EldenCenter.app",
+            REPO_ROOT / "tools/EldenCenter/build/EldenCenter.app",
+        ])
+    for cand in candidates:
+        if cand.is_dir() and (cand / "Contents/MacOS/EldenCenter").is_file():
+            return cand
+    if explicit_path is not None:
+        raise FileNotFoundError(f"Missing EldenCenter.app executable in {explicit_path}")
+    return None
+
+
+def append_center_to_recipe_files(files: list[dict], center_app: Path) -> int:
+    """Append Data-volume overlay entries for Applications/EldenCenter.app/** into recipe_files."""
+    existing = {item.get("path") for item in files if item.get("volume") == "Data"}
+    added = 0
+    for p in sorted(center_app.rglob("*")):
+        if p.name == ".DS_Store":
+            continue
+        rel = p.relative_to(center_app).as_posix()
+        dest = f"Applications/EldenCenter.app/{rel}"
+        if dest in existing:
+            continue
+        if p.is_symlink():
+            files.append(dict(link=os.readlink(p), path=dest, volume="Data", uid=0, gid=0))
+            existing.add(dest)
+            added += 1
+        elif p.is_file():
+            files.append(
+                dict(
+                    source=str(p.resolve()),
+                    path=dest,
+                    volume="Data",
+                    mode=p.stat().st_mode & 0o777,
+                    uid=0,
+                    gid=0,
+                )
+            )
+            existing.add(dest)
+            added += 1
+    return added
+
+
+def stage_center_app_into_data(mnt_data: Path, center_app: Path) -> Path:
+    """Copy unified EldenCenter.app into APFS Data:/Applications owned by root:wheel (writable & seal-signable)."""
+    apps_dir = mnt_data / "Applications"
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    dst = apps_dir / "EldenCenter.app"
+    if dst.exists():
+        shutil.rmtree(dst)
+    shutil.copytree(center_app, dst, symlinks=True)
+    subprocess.run(["chown", "-R", "0:0", str(dst)], check=True)
+    return dst
 
 
 def resolve_factory_toolbox_app(
@@ -1492,6 +1580,7 @@ def build_system_disk_macos(
     runtime_archive: Path | None = None,
     runtime_mirror: str = "ghproxy_org",
     macho_inventory_bin: Path | None = None,
+    center_app: Path | None = None,
     toolbox_app: Path | None = None,
 ) -> tuple[Path, Path, Path]:
     """Assemble full GPT + ISC + Main APFS disk.img, disk.json, and scratch-disk.img natively on macOS."""
@@ -1667,11 +1756,21 @@ def build_system_disk_macos(
                 macho_inventory_bin=macho_inventory_bin,
             )
 
+        already_staged_center = any(
+            item.get("volume") == "Data" and str(item.get("path", "")).startswith("Applications/EldenCenter.app/")
+            for item in files
+        )
+        if center_app is not None and not already_staged_center:
+            dst_center = stage_center_app_into_data(mnt_data, center_app)
+            print(f"    FACTORY CENTER: preinstalled {dst_center.name} -> Data:/Applications/EldenCenter.app")
+        elif already_staged_center:
+            print("    FACTORY CENTER: preinstalled EldenCenter.app -> Data:/Applications/EldenCenter.app (via Data recipe)")
+
         already_staged_tb = any(
             item.get("volume") == "Data" and str(item.get("path", "")).startswith("Applications/EldenToolbox.app/")
             for item in files
         )
-        if toolbox_app is not None and not already_staged_tb:
+        if toolbox_app is not None and not already_staged_tb and (center_app is None and not already_staged_center):
             dst_tb = stage_toolbox_app_into_data(mnt_data, toolbox_app)
             print(f"    FACTORY TOOLBOX: preinstalled {dst_tb.name} -> Data:/Applications/EldenToolbox.app")
         elif already_staged_tb:
@@ -1995,6 +2094,8 @@ def main() -> int:
     ap.add_argument("--bundle-runtime", action="store_true", help="Bake built-in arm64 Python 3.14 + elden-self-update into fresh APFS Data:/opt/elden (zero BOOT.BIN bloat)")
     ap.add_argument("--runtime-archive", type=Path, default=None, help="Optional pre-downloaded python-build-standalone .tar.gz for --bundle-runtime")
     ap.add_argument("--runtime-mirror", default="ghproxy_org", help="Mirror preset for --bundle-runtime download (default: ghproxy_org)")
+    ap.add_argument("--center-app", type=Path, default=None, help="Optional prebuilt unified EldenCenter.app to preinstall into Data:/Applications (auto-detected if present)")
+    ap.add_argument("--no-center", action="store_true", help="Skip preinstalling EldenCenter.app into Data:/Applications")
     ap.add_argument("--toolbox-app", type=Path, default=None, help="Optional prebuilt EldenToolbox.app to preinstall into Data:/Applications (auto-detected if present)")
     ap.add_argument("--no-toolbox", action="store_true", help="Skip preinstalling EldenToolbox.app into Data:/Applications")
     ap.add_argument("--wifi-country", default=None, help="Optional 2-letter Wi-Fi country code override (e.g. CN, US, JP)")
@@ -2160,6 +2261,8 @@ def main() -> int:
         user_recipe=args.recipe,
         account_settings=resolved_settings,
         initial_rotation=initial_rotation,
+        center_app=args.center_app,
+        include_center=not args.no_center,
         toolbox_app=args.toolbox_app,
         include_toolbox=not args.no_toolbox,
     )
@@ -2189,7 +2292,12 @@ def main() -> int:
         trust_ext_root = args.trust_external_root_inventory
     else:
         os_files, _ = ensure_apple_inputs(upstream, apple_cache, {"OS", "Cryptex1,SystemOS", "Cryptex1,AppOS"})
-        factory_toolbox = None if args.no_toolbox else resolve_factory_toolbox_app(args.toolbox_app, hydrated_out=hydrated_out)
+        factory_center = None if args.no_center else resolve_factory_center_app(args.center_app, hydrated_out=hydrated_out)
+        factory_toolbox = (
+            None
+            if (args.no_toolbox or (factory_center is not None and args.toolbox_app is None))
+            else resolve_factory_toolbox_app(args.toolbox_app, hydrated_out=hydrated_out)
+        )
         disk_img, disk_json, scratch_disk = build_system_disk_macos(
             upstream=upstream,
             apfs_mod=apfs_mod,
@@ -2203,6 +2311,7 @@ def main() -> int:
             runtime_archive=args.runtime_archive,
             runtime_mirror=args.runtime_mirror,
             macho_inventory_bin=scanner,
+            center_app=factory_center,
             toolbox_app=factory_toolbox,
         )
         trust_ext_root = args.trust_external_root_inventory

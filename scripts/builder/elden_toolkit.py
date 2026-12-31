@@ -105,6 +105,8 @@ def embed(stage: Path, version: str) -> None:
     payload = app / "Contents/Resources/Toolkit"
     (payload / "tools").mkdir(parents=True)
     shutil.copy2(tools / "install_elden_toolkit.sh", payload / "tools")
+    if (tools / "elden_codesign.sh").is_file():
+        shutil.copy2(tools / "elden_codesign.sh", payload / "tools")
     revisions = {}
     executables = {}
     for code, (directory, *required) in PAYLOADS.items():
@@ -131,11 +133,21 @@ def embed(stage: Path, version: str) -> None:
     revisions["ota"] = hashlib.sha256("".join(ota_parts).encode()).hexdigest()
     # Do this before adding the catalog and final signature to avoid self-reference.
     revisions["toolbox"] = fingerprint(app)
+    center_app = tools / "EldenCenter/EldenCenter.app"
+    if (center_app / "Contents/MacOS/EldenCenter").is_file():
+        center_payload = center_app / "Contents/Resources/Toolkit"
+        if center_payload.exists():
+            shutil.rmtree(center_payload)
+        shutil.copytree(payload, center_payload, symlinks=True)
+        revisions["center"] = fingerprint(center_app)
+        executables["center"] = hashlib.sha256((center_app / "Contents/MacOS/EldenCenter").read_bytes()).hexdigest()
     catalog = json.dumps({"tag": version, "built": int(time.time()), "revisions": revisions,
                           "executables": executables, "helpers": helper_digests(payload)},
                          sort_keys=True, separators=(",", ":")) + "\n"
     (tools / "components.json").write_text(catalog)
     (payload / "tools/components.json").write_text(catalog)
+    if (center_app / "Contents/Resources/Toolkit/tools").is_dir():
+        (center_app / "Contents/Resources/Toolkit/tools/components.json").write_text(catalog)
 
 
 if __name__ == "__main__":

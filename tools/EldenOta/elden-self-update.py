@@ -24,6 +24,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 from typing import Any
 import urllib.request
@@ -503,6 +504,178 @@ def ota_supports_ensure_identity(ota_bin: Path = ELDEN_OTA_BIN) -> bool:
     return "ensure-identity" in (proc.stdout + proc.stderr)
 
 
+def parse_toolkit_sha256sums(body: str) -> dict[str, str]:
+    """Parse Release SHA256SUMS.txt (ignoring '# ...' metadata comments) into {filename: sha256}."""
+    entries: dict[str, str] = {}
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = re.fullmatch(r"([0-9a-f]{64})\s+([^\s/]+)", stripped)
+        if not match or match[2] in entries:
+            continue
+        entries[match[2]] = match[1]
+    return entries
+
+
+def select_toolkit_archive_entry(entries: dict[str, str], tag: str | None = None) -> tuple[str, str] | None:
+    """Select the companion toolkit .tar.gz archive entry from parsed SHA256SUMS.txt."""
+    if tag:
+        exact = f"legion-y700-gen4-macos-toolkit-{tag}-macos-arm64.tar.gz"
+        if exact in entries:
+            return exact, entries[exact]
+    for name in sorted(entries):
+        if name.startswith("legion-y700-gen4-macos-toolkit-") and name.endswith("-macos-arm64.tar.gz"):
+            return name, entries[name]
+    return None
+
+
+def safe_extract_tar_gz(archive: Path, dest_dir: Path) -> Path:
+    """Safely extract a toolkit .tar.gz archive (blocking path traversal & escaping links) and return its root."""
+    dest_resolved = dest_dir.resolve()
+    dest_resolved.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive, "r:gz") as tf:
+        members = tf.getmembers()
+        for m in members:
+            name = m.name
+            if not name or name.startswith("/") or ".." in Path(name).parts:
+                raise ValueError(f"Unsafe tar member path: {name}")
+            target = (dest_resolved / name).resolve()
+            if target != dest_resolved and dest_resolved not in target.parents:
+                raise ValueError(f"Tar member escapes destination: {name}")
+            if m.issym() or m.islnk():
+                link_target = Path(m.linkname)
+                if link_target.is_absolute():
+                    raise ValueError(f"Unsafe absolute symlink in toolkit archive: {name} -> {m.linkname}")
+                resolved_link = (target.parent / link_target).resolve()
+                if resolved_link != dest_resolved and dest_resolved not in resolved_link.parents:
+                    raise ValueError(f"Symlink escapes toolkit destination: {name} -> {m.linkname}")
+        tf.extractall(dest_resolved, members=members)
+
+    direct = dest_resolved / "tools/install_elden_toolkit.sh"
+    if direct.is_file():
+        return dest_resolved
+    for child in sorted(dest_resolved.iterdir()):
+        if child.is_dir() and (child / "tools/install_elden_toolkit.sh").is_file():
+            return child
+    raise FileNotFoundError(f"Extracted toolkit archive missing tools/install_elden_toolkit.sh: {archive}")
+
+
+def build_toolkit_sync_command(
+    toolkit_root: Path,
+    *,
+    apps_dir: Path = Path("/Applications"),
+    unlock_plugin_dir: Path = Path("/Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle"),
+    dry_run: bool = False,
+) -> list[str]:
+    """Construct the install_elden_toolkit.sh command to sync companion software alongside firmware OTA."""
+    installer = toolkit_root / "tools/install_elden_toolkit.sh"
+    has_center = (toolkit_root / "tools/EldenCenter/EldenCenter.app/Contents/MacOS/EldenCenter").is_file()
+    if has_center:
+        items = ["center", "powerkey", "ota", "haptics"]
+        if unlock_plugin_dir.is_dir():
+            items.append("unlock")
+        mode = "--update" if (apps_dir / "EldenCenter.app").is_dir() else "--install"
+    else:
+        items = ["powerkey", "ota", "haptics"]
+        if (apps_dir / "EldenStatus.app").is_dir():
+            items.insert(0, "status")
+        if (apps_dir / "EldenToolbox.app").is_dir():
+            items.insert(0, "toolbox")
+        if (apps_dir / "EldenKeyboard.app").is_dir():
+            items.append("keyboard")
+        if unlock_plugin_dir.is_dir():
+            items.append("unlock")
+        mode = "--update"
+
+    cmd = ["/bin/bash", str(installer), "--yes", mode, ",".join(items)]
+    if dry_run:
+        cmd.append("--dry-run")
+    if os.geteuid() != 0:
+        cmd = ["sudo", *cmd]
+    return cmd
+
+
+def sync_release_toolkit(
+    state: WizardState,
+    args: argparse.Namespace,
+    *,
+    prebuilt_dir: Path,
+    resolved_tag: str | None,
+    dry_run: bool = False,
+) -> bool:
+    """Download, verify, and apply the matching Release EldenCenter companion toolkit (non-fatal on miss)."""
+    if getattr(args, "skip_toolkit", False):
+        print(console.c_cyan("  [5b/5] 已按 --skip-toolkit 跳过配套软件联动更新。"))
+        return False
+
+    archive_path: Path | None = None
+    explicit_archive = getattr(args, "toolkit_archive", None)
+    if explicit_archive is not None:
+        cand = Path(explicit_archive).expanduser().resolve()
+        if not cand.is_file():
+            raise FileNotFoundError(f"找不到指定的配套工具包：{cand}")
+        sums_sibling = cand.parent / "SHA256SUMS.txt"
+        if sums_sibling.is_file():
+            entries = parse_toolkit_sha256sums(sums_sibling.read_text(encoding="utf-8"))
+            expected = entries.get(cand.name)
+            if expected and sha256_file(cand) != expected:
+                raise RuntimeError(f"配套工具包 SHA-256 校验失败：{cand.name}")
+        archive_path = cand
+    elif (prebuilt_dir / "SHA256SUMS.txt").is_file():
+        entries = parse_toolkit_sha256sums((prebuilt_dir / "SHA256SUMS.txt").read_text(encoding="utf-8"))
+        picked = select_toolkit_archive_entry(entries, tag=resolved_tag)
+        if picked and (prebuilt_dir / picked[0]).is_file():
+            cand = prebuilt_dir / picked[0]
+            if sha256_file(cand) != picked[1]:
+                raise RuntimeError(f"本地配套工具包 SHA-256 校验失败：{cand.name}")
+            archive_path = cand
+    elif resolved_tag and state.mirror_mode != "offline":
+        if dry_run:
+            print(console.c_cyan(f"  [DRY-RUN] [5b/5] 将同步拉取并安装 {resolved_tag} 对应 EldenCenter 配套套件（本机封签保权限）"))
+            return True
+        tk_dir = Path(state.work_dir) / "toolkit" / resolved_tag
+        tk_dir.mkdir(parents=True, exist_ok=True)
+        dl = tablet_downloads.TabletDownloads(resolved_tag).download
+        sums_url = network._release_download_url(resolved_tag, "SHA256SUMS.txt")
+        sums_path = dl(
+            sums_url,
+            tk_dir / "SHA256SUMS.txt",
+            state=state,
+            validator=lambda p: bool(parse_toolkit_sha256sums(p.read_text(encoding="utf-8"))),
+        )
+        entries = parse_toolkit_sha256sums(sums_path.read_text(encoding="utf-8"))
+        picked = select_toolkit_archive_entry(entries, tag=resolved_tag)
+        if picked is None:
+            print(console.c_yellow(f"  [5b/5] Release {resolved_tag} 的 SHA256SUMS.txt 未包含配套工具压缩包，已跳过软件联动更新。"))
+            return False
+        name, expected_sha = picked
+        archive_path = tk_dir / name
+        if not (archive_path.is_file() and sha256_file(archive_path) == expected_sha):
+            dl(
+                network._release_download_url(resolved_tag, name),
+                archive_path,
+                state=state,
+                expected_sha256=expected_sha,
+            )
+
+    if archive_path is None:
+        return False
+
+    if dry_run:
+        print(console.c_cyan(f"  [DRY-RUN] [5b/5] 将解压并联动安装配套软件：{archive_path.name}"))
+        return True
+
+    with tempfile.TemporaryDirectory(prefix="elden-tk-sync-") as td:
+        tk_root = safe_extract_tar_gz(archive_path, Path(td))
+        cmd = build_toolkit_sync_command(tk_root, dry_run=False)
+        proc = subprocess.run(cmd, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"配套软件安装脚本退出码 {proc.returncode}")
+    print(console.c_green("  [5b/5] 已联动同步 EldenCenter 配套软件并用本机证书重新封签（原有权限保留）。"))
+    return True
+
+
 def run_self_update(args: argparse.Namespace) -> int:
     work_root = args.work_dir.expanduser().resolve()
     state = init_self_update_state(
@@ -631,7 +804,7 @@ def run_self_update(args: argparse.Namespace) -> int:
     ota_prefix = ["sudo", str(ELDEN_OTA_BIN)] if os.geteuid() != 0 else [str(ELDEN_OTA_BIN)]
     boot_sha = "dryrun" if args.dry_run else sha256_file(boot_bin)
     apply_cmd = [*ota_prefix, "apply", str(boot_bin), "--expected-sha256", boot_sha]
-    if args.reboot:
+    if args.reboot and getattr(args, "skip_toolkit", False):
         apply_cmd.append("--reboot")
     if args.force_battery:
         apply_cmd.append("--force-battery")
@@ -655,10 +828,28 @@ def run_self_update(args: argparse.Namespace) -> int:
         console.run_cmd(uefi_cmd, dry_run=args.dry_run)
 
     console.run_cmd(apply_cmd, dry_run=args.dry_run)
+    resolved_tag = args.release_tag or (state.prebuilt_tag or None)
+    try:
+        sync_release_toolkit(
+            state,
+            args,
+            prebuilt_dir=prebuilt_dir,
+            resolved_tag=resolved_tag,
+            dry_run=args.dry_run,
+        )
+    except Exception as exc:
+        print(
+            console.c_yellow(f"  [WARN] [5b/5] 固件已安全写入，但配套软件自动联动更新跳过（{exc}），重启后可在 EldenCenter 手动更新。"),
+            file=sys.stderr,
+        )
     if not args.dry_run:
         if session := boot_session():
             pending.write_text(session)
         print(console.c_green("  [5/5] 写入完成，重启后生效。已保留 BOOT.PREV.BIN 回滚槽位。"))
+        if args.reboot and not getattr(args, "skip_toolkit", False):
+            subprocess.run(["/bin/sync"], check=False)
+            reboot_cmd = ["sudo", "/sbin/reboot"] if os.geteuid() != 0 else ["/sbin/reboot"]
+            subprocess.run(reboot_cmd, check=False)
     return 0
 
 
@@ -706,6 +897,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--upstream-dir", type=Path, default=None, help="可选本地已打补丁上游目录")
     ap.add_argument("--desktop-collection", type=Path, default=None, help="可选本地缓存的 desktop_collection.bin")
     ap.add_argument("--runtime-archive", type=Path, default=None, help="可选本地 python-build-standalone 3.14 .tar.gz（离线自举内置 Python）")
+    ap.add_argument("--toolkit-archive", type=Path, default=None, help="可选本地同版本配套工具 .tar.gz（离线联动更新 EldenCenter.app）")
+    ap.add_argument("--skip-toolkit", action="store_true", help="仅更新系统固件，跳过同版本配套软件自动联动更新")
     ap.add_argument("--repair-menu", action="store_true", help="只修复当前系统的启动菜单程序")
     ap.add_argument("--update-uefi", action="store_true", help="同步原子更新 UniXNU.efi 与 3K 触控固件 touch.bin")
     ap.add_argument("--reboot", action="store_true", help="更新写入校验通过后自动重启")

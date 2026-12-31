@@ -40,8 +40,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-PATCH_BASE=v1.0.0
-UPSTREAM_REV=4c19514fc7847b5dd0d81e6828c0347e28923fb3
+PATCH_BASE=v1.1.0
+UPSTREAM_REV=7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0
 if [ "$NPU" -eq 1 ]; then
   if [ "$SKIP_BUILD" -eq 1 ]; then
     echo "NPU releases require a built Toolkit" >&2
@@ -52,7 +52,7 @@ if [ "$NPU" -eq 1 ]; then
 import json, sys
 with open(sys.argv[1]) as f:
     manifest = json.load(f)
-if (manifest.get("upstream_commit") != "4c19514fc7847b5dd0d81e6828c0347e28923fb3" or
+if (manifest.get("upstream_commit") != "7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0" or
         manifest.get("npu") != {"abi": 1, "default_enabled": False}):
     raise SystemExit("Expected matching pack-npu archives in --out")
 PYTHON
@@ -76,7 +76,7 @@ STAGE="$STAGE_PARENT/$PKG_NAME"
 trap 'rm -rf "$STAGE_PARENT"' EXIT
 
 mkdir -p "$OUT_DIR" \
-  "$STAGE/tools/EldenOta" "$STAGE/tools/EldenStatus" "$STAGE/tools/EldenUnlock" "$STAGE/tools/EldenPowerKeySleep" \
+  "$STAGE/tools/EldenCenter" "$STAGE/tools/EldenOta" "$STAGE/tools/EldenStatus" "$STAGE/tools/EldenUnlock" "$STAGE/tools/EldenPowerKeySleep" \
   "$STAGE/scripts/builder" "$STAGE/scripts/installer" "$STAGE/scripts/multiboot" \
   "$STAGE/config" "$STAGE/boards/elden" "$STAGE/patches" "$STAGE/docs" "$STAGE/templates"
 
@@ -85,12 +85,13 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     echo "ERROR: Building macOS arm64 companion binaries requires macOS (or pass --skip-build for scripts-only dry-run)." >&2
     exit 1
   fi
-  echo "==> [1/4] Building all 7 arm64 companion tools..."
+  echo "==> [1/4] Building unified EldenCenter.app & arm64 companion tools..."
   bash "$REPO_ROOT/tools/EldenHaptics/build_elden_haptic.sh" --out "$STAGE/tools/EldenHaptics"
   bash "$REPO_ROOT/tools/EldenOta/build_elden_ota.sh" --out "$STAGE/tools/EldenOta"
   bash "$REPO_ROOT/tools/EldenToolbox/build_elden_toolbox.sh" --out "$STAGE/tools/EldenToolbox"
   bash "$REPO_ROOT/tools/EldenStatus/build_elden_status.sh" --out "$STAGE/tools/EldenStatus"
   bash "$REPO_ROOT/tools/EldenKeyboard/build_elden_keyboard.sh" --out "$STAGE/tools/EldenKeyboard"
+  bash "$REPO_ROOT/tools/EldenCenter/build_elden_center.sh" --out "$STAGE/tools/EldenCenter" --skip-tests
 
   UNLOCK_ARGS=(--out "$STAGE/tools/EldenUnlock")
   if [ "$INCLUDE_FACE" -eq 1 ]; then
@@ -166,6 +167,8 @@ fi
 
 echo "==> [2/4] Copying companion LaunchDaemon/Agent plists, read-only diagnostics, board & subsystem patches..."
 cp "$REPO_ROOT/tools/install_elden_toolkit.sh" "$STAGE/tools/"
+cp "$REPO_ROOT/tools/elden_codesign.sh" "$STAGE/tools/"
+cp "$REPO_ROOT/tools/EldenCenter/org.elden.EldenCenter.plist" "$STAGE/tools/EldenCenter/"
 cp "$REPO_ROOT/tools/EldenOta/org.elden.boot-healthy.plist" "$STAGE/tools/EldenOta/"
 cp "$REPO_ROOT/tools/EldenOta/elden-self-update.py" "$STAGE/tools/EldenOta/"
 cp "$REPO_ROOT/elden.py" "$REPO_ROOT/elden_gui.py" "$STAGE/"
@@ -219,8 +222,8 @@ cp "$REPO_ROOT/scripts/multiboot/"*.py "$STAGE/scripts/multiboot/"
 cp "$REPO_ROOT/config/elden_config.toml" "$STAGE/config/"
 cp -R "$REPO_ROOT/boards/elden/"* "$STAGE/boards/elden/"
 cp -R "$REPO_ROOT/patches/${PATCH_BASE}-elden" "$STAGE/patches/"
-if [ "$PATCH_BASE" != v1.0.0 ]; then
-  cp -R "$REPO_ROOT/patches/v1.0.0-elden" "$STAGE/patches/"
+if [ "$PATCH_BASE" != v1.1.0 ]; then
+  cp -R "$REPO_ROOT/patches/v1.1.0-elden" "$STAGE/patches/"
 fi
 cp "$REPO_ROOT/docs/FIRST_INSTALL.md" "$STAGE/docs/"
 cp "$REPO_ROOT/docs/MULTI_OS_GUIDE.zh.md" "$STAGE/docs/"
@@ -328,6 +331,14 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
   codesign --force --options runtime --sign "${ELDEN_CODESIGN_ID:--}" "$toolbox"
   codesign --verify --deep --strict "$toolbox"
   bash "$toolbox/Contents/Resources/Toolkit/tools/install_elden_toolkit.sh" --dry-run --install all >/dev/null
+  center="$STAGE/tools/EldenCenter/EldenCenter.app"
+  if [ -d "$center" ]; then
+    # shellcheck source=/dev/null
+    source "$REPO_ROOT/tools/elden_codesign.sh"
+    elden_seal_sign_status_app "$center" "${ELDEN_CODESIGN_ID:--}"
+    codesign --verify --strict "$center"
+    bash "$STAGE/tools/install_elden_toolkit.sh" --dry-run --yes --install center-all >/dev/null
+  fi
 fi
 
 echo "==> [3/4] Running strict zero-proprietary-firmware & privacy audit on staged bundle..."
@@ -365,25 +376,33 @@ if [ -n "$PRIV_HITS" ]; then
 fi
 echo "PASS: zero proprietary binaries and zero private identifiers in stage."
 
-echo "==> [4/4] Creating tar.gz archive, standalone EldenToolbox zip & SHA256SUMS.txt..."
+echo "==> [4/4] Creating tar.gz archive, standalone EldenCenter/EldenToolbox zips & SHA256SUMS.txt..."
 ARCHIVE="$OUT_DIR/${PKG_NAME}.tar.gz"
 COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C "$STAGE_PARENT" "$PKG_NAME"
 TOOLBOX_ZIP=""
+CENTER_ZIP=""
 if [ "$SKIP_BUILD" -eq 0 ] && [ -d "$STAGE/tools/EldenToolbox/EldenToolbox.app" ]; then
   TOOLBOX_ZIP="EldenToolbox-${VERSION}-macos-arm64.zip"
   rm -f "$OUT_DIR/$TOOLBOX_ZIP"
   ditto -c -k --sequesterRsrc --keepParent "$STAGE/tools/EldenToolbox/EldenToolbox.app" "$OUT_DIR/$TOOLBOX_ZIP"
   echo "    Standalone Toolbox zip: $OUT_DIR/$TOOLBOX_ZIP ($(du -sh "$OUT_DIR/$TOOLBOX_ZIP" | awk '{print $1}'))"
 fi
+if [ "$SKIP_BUILD" -eq 0 ] && [ -d "$STAGE/tools/EldenCenter/EldenCenter.app" ]; then
+  CENTER_ZIP="EldenCenter-${VERSION}-macos-arm64.zip"
+  rm -f "$OUT_DIR/$CENTER_ZIP"
+  ditto -c -k --sequesterRsrc --keepParent "$STAGE/tools/EldenCenter/EldenCenter.app" "$OUT_DIR/$CENTER_ZIP"
+  echo "    Standalone EldenCenter zip: $OUT_DIR/$CENTER_ZIP ($(du -sh "$OUT_DIR/$CENTER_ZIP" | awk '{print $1}'))"
+fi
 (
   cd "$OUT_DIR"
-  if [ -n "$TOOLBOX_ZIP" ]; then
-    shasum -a 256 "${PKG_NAME}.tar.gz" "$TOOLBOX_ZIP" > SHA256SUMS.txt
+  sum_targets=("${PKG_NAME}.tar.gz")
+  [ -n "$CENTER_ZIP" ] && sum_targets+=("$CENTER_ZIP")
+  [ -n "$TOOLBOX_ZIP" ] && sum_targets+=("$TOOLBOX_ZIP")
+  shasum -a 256 "${sum_targets[@]}" > SHA256SUMS.txt
+  if [ -n "$TOOLBOX_ZIP" ] || [ -n "$CENTER_ZIP" ]; then
     # Keep release metadata in the existing small asset. Standard checksum readers ignore comments.
     printf '# elden-components-v1 ' >> SHA256SUMS.txt
     cat "$STAGE/tools/components.json" >> SHA256SUMS.txt
-  else
-    shasum -a 256 "${PKG_NAME}.tar.gz" > SHA256SUMS.txt
   fi
 )
 
