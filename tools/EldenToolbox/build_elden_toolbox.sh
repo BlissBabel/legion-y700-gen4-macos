@@ -85,7 +85,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>确认安装系统更新后，在终端中显示进度。</string>
+    <string>在确认安装系统更新时请求管理员授权写入启动区，以及弹出重启确认。</string>
 </dict>
 </plist>
 PLIST

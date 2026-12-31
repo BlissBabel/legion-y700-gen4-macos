@@ -450,6 +450,24 @@ struct TestEldenToolbox {
         precondition(DeviceIdentityInspector.evaluate(espLeaseReady: true, platformExpertOutput: unavailableSerial) == .missing)
         precondition(DeviceIdentityInspector.evaluate(espLeaseReady: true, platformExpertOutput: "") == .missing)
 
-        print("PASS: EldenToolbox probe parsing, unauthorized filtering, sorting, device identity, and Settings targets")
+        // 5. Native GUI OTA structured progress protocol & plain-language error diagnostics
+        let dlEvent = OtaProgressEvent.parse(
+            line: #"@@ELDEN_OTA_JSON@@ {"kind":"download","file":"elden-prebuilt-userland.tar.zst","done":40232393,"total":80464786,"speed_bps":12582912}"#
+        )
+        precondition(dlEvent != nil && dlEvent?.kind == "download" && dlEvent?.done == 40232393 && dlEvent?.total == 80464786)
+        precondition(OtaProgressEvent.humanFileLabel(for: "elden-prebuilt-userland.tar.zst") == "图形与系统组件包")
+        precondition(OtaProgressEvent.formatBytes(10 * 1024 * 1024) == "10.0 MB")
+        precondition(OtaProgressEvent.formatSpeed(12 * 1024 * 1024) == "12.0 MB/s")
+
+        let cancelDiag = OtaErrorDiagnosis.diagnose(exitCode: 1, rawMessage: "execution error: User canceled. (-128)", currentSource: .official, stagedReady: true)
+        precondition(cancelDiag.primaryAction == .retryApplyOnly)
+        let netDiag = OtaErrorDiagnosis.diagnose(exitCode: 69, rawMessage: "official: timed out", currentSource: .official, stagedReady: false)
+        precondition(netDiag.primaryAction == .switchMirror(.direct))
+        let battDiag = OtaErrorDiagnosis.diagnose(exitCode: 1, rawMessage: "\u{001B}[31mERROR: battery 32% < 50%\u{001B}[0m", currentSource: .direct, stagedReady: true)
+        precondition(battDiag.primaryAction == .retryApplyOnly && !battDiag.rawDetail.contains("\u{001B}"))
+        let seedDiag = OtaErrorDiagnosis.diagnose(exitCode: 1, rawMessage: "DATA-SEED MISMATCH: expected 128 GiB", currentSource: .direct, stagedReady: false)
+        precondition(seedDiag.title.contains("指纹"))
+
+        print("PASS: EldenToolbox probe parsing, unauthorized filtering, sorting, device identity, native GUI OTA diagnostics, and Settings targets")
     }
 }

@@ -456,7 +456,159 @@ def verified_prebuilt(state: WizardState, args: argparse.Namespace, live_disk: d
     return prebuilt_dir
 
 
+STAGED_APPLY_NAME = "staged-apply.json"
+GUI_PROGRESS_PREFIX = "@@ELDEN_OTA_JSON@@ "
+
+
+def emit_gui_event(kind: str, **fields: object) -> None:
+    """Emit one structured JSON progress line for native GUI consumers (no-op in plain CLI)."""
+    if os.environ.get("ELDEN_OTA_GUI_PROGRESS") != "1":
+        return
+    payload = {"kind": kind, **fields}
+    line = GUI_PROGRESS_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+    try:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+    except OSError:
+        pass
+    status_file = os.environ.get("ELDEN_OTA_STATUS_FILE") or ""
+    if status_file:
+        try:
+            with open(status_file, "a", encoding="utf-8") as fh:
+                fh.write(line)
+        except OSError:
+            pass
+
+
+def write_staged_apply_manifest(work_root: Path, payload: dict[str, object]) -> Path:
+    """Persist verified staged payload metadata for privileged --apply-staged handoff."""
+    target = work_root / STAGED_APPLY_NAME
+    tmp = work_root / f".{STAGED_APPLY_NAME}.tmp.{os.getpid()}"
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    tmp.replace(target)
+    return target
+
+
+def run_apply_staged(state: WizardState, args: argparse.Namespace) -> int:
+    """Execute privileged Step 5 from a previously verified --stage-only manifest."""
+    work_root = args.work_dir.expanduser().resolve()
+    manifest_path = work_root / STAGED_APPLY_NAME
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"找不到已准备好的更新清单：{manifest_path}，请重新开始更新。")
+    staged = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mode = str(staged.get("mode") or "system")
+    pending = work_root / "pending-restart"
+    if not args.dry_run and pending.is_file() and (session := boot_session()) and pending.read_text() == session:
+        raise RuntimeError("系统已写入，请重启后再次检查。")
+
+    if mode == "repair_menu":
+        menu = Path(str(staged["unixnu_efi"]))
+        expected_sha = str(staged["unixnu_sha256"])
+        if not args.dry_run:
+            if not menu.is_file() or sha256_file(menu) != expected_sha:
+                raise RuntimeError("已准备的启动菜单文件校验失败或已变更，请重新检查更新。")
+        emit_gui_event("step", step=2, total=2, stage="apply", title="写入启动菜单", detail="正在原子写入 UniXNU.efi 并校验…", percent=75)
+        prefix = ["sudo"] if os.geteuid() != 0 else []
+        console.run_cmd(
+            [*prefix, str(ELDEN_OTA_BIN), "apply-uefi", str(menu), "--expected-sha256", expected_sha],
+            dry_run=args.dry_run,
+        )
+        print("启动菜单程序已修复，下次启动时生效。")
+        emit_gui_event("done", mode="repair_menu", title="启动菜单已修复", detail="下次重启时生效。", percent=100)
+        return 0
+
+    boot_bin = Path(str(staged["boot_bin"]))
+    expected_boot_sha = str(staged["boot_sha256"])
+    if not args.dry_run:
+        if not boot_bin.is_file():
+            raise FileNotFoundError(f"找不到已组装的系统启动文件：{boot_bin}")
+        actual_sha = sha256_file(boot_bin)
+        if actual_sha != expected_boot_sha:
+            raise RuntimeError(
+                f"已准备的 BOOT.BIN 校验失败（{actual_sha[:12]} != {expected_boot_sha[:12]}），已拒绝写入，请重新下载更新。"
+            )
+
+    ota_prefix = ["sudo", str(ELDEN_OTA_BIN)] if os.geteuid() != 0 else [str(ELDEN_OTA_BIN)]
+    force_battery = bool(args.force_battery or staged.get("force_battery"))
+    update_uefi = bool(args.update_uefi or staged.get("update_uefi"))
+    skip_toolkit = bool(args.skip_toolkit or staged.get("skip_toolkit"))
+
+    emit_gui_event("step", step=5, total=5, stage="apply", title="写入系统启动区", detail="正在校验设备身份标识与电池状态…", percent=82)
+    if ota_supports_ensure_identity(ELDEN_OTA_BIN):
+        id_cmd = [*ota_prefix, "ensure-identity"]
+        if force_battery:
+            id_cmd.append("--force-battery")
+        console.run_cmd(id_cmd, dry_run=args.dry_run)
+
+    if update_uefi:
+        unixnu_efi = Path(str(staged.get("unixnu_efi") or ""))
+        if not args.dry_run and not unixnu_efi.is_file():
+            raise FileNotFoundError(f"缺少启动选单文件：{unixnu_efi}")
+        efi_sha = "dryrun" if args.dry_run else sha256_file(unixnu_efi)
+        emit_gui_event("step", step=5, total=5, stage="apply", title="更新 3K 触控启动菜单", detail="正在原子写入 UniXNU.efi 与触控固件…", percent=86)
+        uefi_cmd = [*ota_prefix, "apply-uefi", str(unixnu_efi), "--expected-sha256", efi_sha]
+        touch_bin_str = staged.get("touch_bin")
+        if touch_bin_str and Path(str(touch_bin_str)).is_file():
+            uefi_cmd.extend(["--touch-fw", str(touch_bin_str)])
+        if force_battery:
+            uefi_cmd.append("--force-battery")
+        console.run_cmd(uefi_cmd, dry_run=args.dry_run)
+
+    emit_gui_event("step", step=5, total=5, stage="apply", title="写入系统启动区", detail="正在原子写入 BOOT.BIN 并保留回滚槽位…", percent=90)
+    apply_cmd = [*ota_prefix, "apply", str(boot_bin), "--expected-sha256", expected_boot_sha]
+    if args.reboot and skip_toolkit:
+        apply_cmd.append("--reboot")
+    if force_battery:
+        apply_cmd.append("--force-battery")
+    console.run_cmd(apply_cmd, dry_run=args.dry_run)
+
+    resolved_tag = str(staged.get("release_tag") or "") or (args.release_tag or state.prebuilt_tag or None)
+    prebuilt_dir = Path(str(staged["prebuilt_dir"])) if staged.get("prebuilt_dir") else work_root / "prebuilt"
+    if not skip_toolkit:
+        emit_gui_event("step", step=5, total=5, stage="toolkit", title="同步配套软件", detail="正在检查并同步匹配版本的 EldenCenter 配套软件…", percent=95)
+        try:
+            sync_args = argparse.Namespace(
+                skip_toolkit=skip_toolkit,
+                toolkit_archive=staged.get("toolkit_archive") or getattr(args, "toolkit_archive", None),
+            )
+            sync_release_toolkit(
+                state,
+                sync_args,
+                prebuilt_dir=prebuilt_dir,
+                resolved_tag=resolved_tag,
+                dry_run=args.dry_run,
+            )
+        except Exception as exc:
+            msg = f"固件已安全写入，但配套软件自动联动更新跳过（{exc}），重启后可在 EldenCenter 手动更新。"
+            print(console.c_yellow(f"  [WARN] [5b/5] {msg}"), file=sys.stderr)
+            emit_gui_event("warn", message=msg)
+
+    if not args.dry_run:
+        if session := boot_session():
+            pending.write_text(session)
+            try:
+                os.chmod(pending, 0o644)
+            except OSError:
+                pass
+        print(console.c_green("  [5/5] 写入完成，重启后生效。已保留 BOOT.PREV.BIN 回滚槽位。"))
+        if args.reboot and not skip_toolkit:
+            subprocess.run(["/bin/sync"], check=False)
+            reboot_cmd = ["sudo", "/sbin/reboot"] if os.geteuid() != 0 else ["/sbin/reboot"]
+            subprocess.run(reboot_cmd, check=False)
+    emit_gui_event(
+        "done",
+        mode="system",
+        release_tag=resolved_tag or "",
+        title="系统更新已写入",
+        detail="已保留上一版 BOOT.PREV.BIN 自动回滚槽位，重启平板后生效。",
+        percent=100,
+    )
+    return 0
+
+
 def repair_menu(state: WizardState, args: argparse.Namespace, *, writing: bool) -> int:
+    emit_gui_event("step", step=1, total=2, stage="download", title="下载并校验启动菜单", detail="正在拉取与当前系统匹配的 UniXNU.efi…", percent=25)
     """Reinstall only the menu program from the running system's release."""
     from multiboot.boot_hook_elden import load_prebuilt_boot_archive
     from verify_release import check_unixnu_efi
@@ -479,12 +631,24 @@ def repair_menu(state: WizardState, args: argparse.Namespace, *, writing: bool) 
     if errors:
         raise ValueError("启动菜单校验失败：" + " / ".join(errors))
     if args.stage_only:
+        write_staged_apply_manifest(
+            Path(state.work_dir),
+            {
+                "mode": "repair_menu",
+                "unixnu_efi": str(menu),
+                "unixnu_sha256": hashlib.sha256(data).hexdigest(),
+                "mirror_mode": state.mirror_mode,
+            },
+        )
         print(f"启动菜单校验通过：{menu}")
+        emit_gui_event("staged", mode="repair_menu", path=str(menu), percent=60, detail="启动菜单校验通过，等待管理员授权写入…")
         return 0
+    emit_gui_event("step", step=2, total=2, stage="apply", title="写入启动菜单", detail="正在原子写入 UniXNU.efi…", percent=80)
     prefix = ["sudo"] if os.geteuid() != 0 else []
     console.run_cmd([*prefix, str(ELDEN_OTA_BIN), "apply-uefi", str(menu),
                      "--expected-sha256", hashlib.sha256(data).hexdigest()])
     print("启动菜单程序已修复，下次启动时生效。")
+    emit_gui_event("done", mode="repair_menu", title="启动菜单已修复", detail="下次重启时生效。", percent=100)
     return 0
 
 
@@ -702,6 +866,9 @@ def run_self_update(args: argparse.Namespace) -> int:
     if writing and pending.is_file() and (session := boot_session()) and pending.read_text() == session:
         raise RuntimeError("系统已写入，请重启后再次检查。")
 
+    if args.apply_staged:
+        return run_apply_staged(state, args)
+
     if args.repair_menu:
         return repair_menu(state, args, writing=writing)
 
@@ -710,6 +877,7 @@ def run_self_update(args: argparse.Namespace) -> int:
     print(f"  缓存目录 : {work_root}")
 
     # 1. Gather local 10 TB322FC firmware files (from /Library/Firmware or --fw-dir)
+    emit_gui_event("step", step=1, total=5, stage="firmware", title="收集本机固件", detail="正在从本机读取 10 份硬件专有固件…", percent=6)
     fw_stage = work_root / "fw-staged"
     fw_src = args.fw_dir.expanduser().resolve() if args.fw_dir else TABLET_FIRMWARE_ROOT
     if args.dry_run and not fw_src.is_dir():
@@ -720,6 +888,7 @@ def run_self_update(args: argparse.Namespace) -> int:
         print(console.c_green(f"  [1/5] 已自动收集本机 10 个专有固件（来源：{fw_src}）"))
 
     # 2. Resolve scan anchor (disk.json + root-inventory.json + apple.trustcache) & calibrate to live sda19 seed
+    emit_gui_event("step", step=2, total=5, stage="anchor", title="核实系统盘锚点", detail="正在校对本机 APFS 系统盘容量与唯一指纹…", percent=15)
     cache_scan = work_root / "scan"
     live_disk = probe_live_tablet_root_disk()
     if not live_disk and writing:
@@ -742,7 +911,9 @@ def run_self_update(args: argparse.Namespace) -> int:
         print(console.c_green(f"  [2/5] 已就绪无盘系统锚点：{scan_dir}"))
 
     # 3. Verify the selected system release before assembly.
+    emit_gui_event("step", step=3, total=5, stage="download", title="下载系统预编译包", detail="正在从选定下载源拉取内核、驱动与图形预编译包…", percent=22)
     prebuilt_dir = verified_prebuilt(state, args, live_disk, writing=writing)
+    emit_gui_event("step", step=3, total=5, stage="download", title="准备驱动补丁集", detail="正在校验并准备上游驱动补丁…", percent=52)
     if args.upstream_dir:
         state.upstream_dir = str(args.upstream_dir.expanduser().resolve())
         state.save()
@@ -754,6 +925,7 @@ def run_self_update(args: argparse.Namespace) -> int:
     print(console.c_green("  [3/5] 预编译包与上游驱动补丁校验通过"))
 
     # 4. Diskless native macOS BOOT.BIN assembly (~30 s, zero 21 GiB disk.img!)
+    emit_gui_event("step", step=4, total=5, stage="assemble", title="本地组装并校验系统", detail="正在无盘组装 BOOT.BIN 并核对全量切片完整性（约 30 秒）…", percent=62)
     asm_work = work_root / "assemble"
     apple_cache = work_root / "apple-cache"
     dc_cache = work_root / "desktop_collection.bin"
@@ -797,7 +969,37 @@ def run_self_update(args: argparse.Namespace) -> int:
     print(console.c_green(f"  [4/5] 无盘组装并通过 verify_release + store-seed 硬门禁：{boot_bin}"))
 
     if args.stage_only:
+        resolved_tag = args.release_tag or (state.prebuilt_tag or None)
+        touch_bin = fw_files.get("novatek_ts_csot_3k_fw.bin")
+        boot_sha = "dryrun" if args.dry_run else sha256_file(boot_bin)
+        write_staged_apply_manifest(
+            work_root,
+            {
+                "mode": "system",
+                "boot_bin": str(boot_bin),
+                "boot_sha256": boot_sha,
+                "unixnu_efi": str(unixnu_efi) if unixnu_efi.is_file() else "",
+                "touch_bin": str(touch_bin) if (touch_bin and touch_bin.is_file()) else "",
+                "prebuilt_dir": str(prebuilt_dir),
+                "release_tag": resolved_tag or "",
+                "update_uefi": bool(args.update_uefi),
+                "skip_toolkit": bool(args.skip_toolkit),
+                "force_battery": bool(args.force_battery),
+                "mirror_mode": state.mirror_mode,
+                "expected_sums_sha256": args.expected_sums_sha256 or "",
+                "toolkit_archive": str(args.toolkit_archive) if args.toolkit_archive else "",
+            },
+        )
         print(console.c_green(f"PASS ✅ --stage-only 完成（未写入 ESP）：{boot_bin}"))
+        emit_gui_event(
+            "staged",
+            mode="system",
+            boot_bin=str(boot_bin),
+            boot_sha256=boot_sha,
+            release_tag=resolved_tag or "",
+            percent=78,
+            detail="系统组装与校验全部通过，等待管理员授权写入启动区…",
+        )
         return 0
 
     # 5. Apply atomically via elden-ota (ensure DRID v2 IDENTITY.BIN, optional UniXNU.efi & touch.bin, then BOOT.BIN)
@@ -845,6 +1047,10 @@ def run_self_update(args: argparse.Namespace) -> int:
     if not args.dry_run:
         if session := boot_session():
             pending.write_text(session)
+            try:
+                os.chmod(pending, 0o644)
+            except OSError:
+                pass
         print(console.c_green("  [5/5] 写入完成，重启后生效。已保留 BOOT.PREV.BIN 回滚槽位。"))
         if args.reboot and not getattr(args, "skip_toolkit", False):
             subprocess.run(["/bin/sync"], check=False)
@@ -904,10 +1110,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--reboot", action="store_true", help="更新写入校验通过后自动重启")
     ap.add_argument("--force-battery", action="store_true", help="透传 --force-battery 给 elden-ota")
     ap.add_argument("--stage-only", action="store_true", help="仅组装并校验 BOOT.BIN，不调用 elden-ota 写入 ESP")
+    ap.add_argument("--apply-staged", action="store_true", help="执行 --stage-only 已校验完成的写入与软件同步步骤")
+    ap.add_argument("--gui-progress", action="store_true", help="输出结构化 JSON 进度事件供图形界面实时解析")
+    ap.add_argument("--status-file", type=Path, default=None, help="同步将结构化进度事件追加到指定文件供提权阶段实时读取")
     ap.add_argument("--dry-run", action="store_true", help="仅预演命令不执行写入")
     args = ap.parse_args(argv)
+    if args.gui_progress:
+        os.environ["ELDEN_OTA_GUI_PROGRESS"] = "1"
+    if args.status_file is not None:
+        os.environ["ELDEN_OTA_STATUS_FILE"] = str(args.status_file.expanduser().resolve())
     if args.repair_menu and (args.update_uefi or args.reboot):
         ap.error("--repair-menu 只修复菜单，请单独使用。")
+    if args.apply_staged and (args.stage_only or args.check_only or args.probe_mirrors):
+        ap.error("--apply-staged 不能与 --stage-only / --check-only / --probe-mirrors 同时使用。")
     try:
         import fcntl
         # A fixed per-user lock is shared with both Swift apps, even for --work-dir overrides.
@@ -932,9 +1147,11 @@ def main(argv: list[str] | None = None) -> int:
                     raise RuntimeError("已有系统更新正在进行，请等待完成。") from None
                 return run_self_update(args)
     except tablet_downloads.DownloadFailure as exc:
+        emit_gui_event("error", code=69, mode=exc.mode, message=str(exc))
         print(f"{exc.mode}: {exc}", file=sys.stderr)
         return 69  # SystemUpdate.swift offers a switch only for transfer failures.
     except Exception as exc:
+        emit_gui_event("error", code=1, message=str(exc))
         print(f"FAIL: {exc}", file=sys.stderr)
         return 1
 

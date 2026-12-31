@@ -56,7 +56,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleShortVersionString</key><string>2.4.0</string>
   <key>CFBundleVersion</key><string>240</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
-  <key>NSAppleEventsUsageDescription</key><string>显示重启或关机确认窗口，并在确认安装系统更新后打开终端显示进度。</string>
+  <key>NSAppleEventsUsageDescription</key><string>显示重启或关机确认窗口，以及在确认系统更新时请求管理员授权写入启动区。</string>
   <key>NSMicrophoneUsageDescription</key><string>按住语音按钮时录音，使用 TinyASR 在本机转成文字。</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
@@ -65,7 +65,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 swiftc -O -target arm64-apple-macos15.0 \
-  -framework AppKit -framework Foundation -framework IOKit -framework SystemConfiguration \
+  -framework AppKit -framework SwiftUI -framework Foundation -framework IOKit -framework SystemConfiguration \
   -framework Carbon -framework Security \
   -import-objc-header "$DIR/../EldenLockSwitch.h" \
   "$DIR/../EldenLockBackdrop.swift" "$DIR/../EldenPluginContract.swift" "$DIR/PluginSupervisor.swift" \

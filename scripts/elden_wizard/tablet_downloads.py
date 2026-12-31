@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
+import time
 import urllib.parse
 import urllib.request
 from typing import Callable, TypeVar
@@ -15,6 +17,51 @@ from . import network, releases
 from .state import WizardState
 
 T = TypeVar("T")
+GUI_PROGRESS_PREFIX = "@@ELDEN_OTA_JSON@@ "
+
+
+def make_gui_download_progress_cb(filename: str) -> Callable[[int, int], None] | None:
+    """Return a throttled structured JSON progress callback when GUI OTA progress is enabled."""
+    if os.environ.get("ELDEN_OTA_GUI_PROGRESS") != "1":
+        return None
+    status_file = os.environ.get("ELDEN_OTA_STATUS_FILE") or ""
+    started = time.monotonic()
+    last_emit = 0.0
+    last_done = -1
+
+    def cb(done: int, total: int) -> None:
+        nonlocal last_emit, last_done
+        now = time.monotonic()
+        finished = total > 0 and done >= total
+        if not finished and done == last_done:
+            return
+        if not finished and (now - last_emit) < 0.12:
+            return
+        last_emit = now
+        last_done = done
+        elapsed = max(now - started, 0.001)
+        speed_bps = int(done / elapsed) if done > 0 else 0
+        payload = {
+            "kind": "download",
+            "file": filename,
+            "done": int(done),
+            "total": int(total),
+            "speed_bps": speed_bps,
+        }
+        line = GUI_PROGRESS_PREFIX + json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+        try:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        except OSError:
+            pass
+        if status_file:
+            try:
+                with open(status_file, "a", encoding="utf-8") as fh:
+                    fh.write(line)
+            except OSError:
+                pass
+
+    return cb
 
 
 class DownloadFailure(RuntimeError):
@@ -130,7 +177,8 @@ class TabletDownloads:
             else:
                 url = network.rewrite_github_url(raw_url, state.mirror_mode, state.custom_mirror_prefix)
             return network.download_verified(url, dst, state=state, expected_sha256=sha,
-                                             validator=validator, mirrored_size=size)
+                                             validator=validator, mirrored_size=size,
+                                             progress_cb=make_gui_download_progress_cb(dst.name))
         return with_consent(state, attempt)
 
 
@@ -138,5 +186,6 @@ def download_dependency(raw_url: str, dst: Path, *, state: WizardState, validato
     # The site only mirrors project releases, not third-party source archives.
     def attempt() -> Path:
         url = network.rewrite_github_url(raw_url, state.mirror_mode, state.custom_mirror_prefix)
-        return network.download_verified(url, dst, state=state, validator=validator)
+        return network.download_verified(url, dst, state=state, validator=validator,
+                                         progress_cb=make_gui_download_progress_cb(dst.name))
     return with_consent(state, attempt, dependency=True)

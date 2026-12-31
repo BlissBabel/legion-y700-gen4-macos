@@ -71,7 +71,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleShortVersionString</key><string>3.0.0</string>
   <key>CFBundleVersion</key><string>300</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
-  <key>NSAppleEventsUsageDescription</key><string>显示重启或关机确认窗口，并在确认安装系统更新后打开终端显示进度。</string>
+  <key>NSAppleEventsUsageDescription</key><string>显示重启或关机确认窗口，以及在确认系统更新时请求管理员授权写入启动区。</string>
   <key>NSMicrophoneUsageDescription</key><string>按住语音按钮或使用语音插件时录音，使用 TinyASR 在本机转成文字。</string>
   <key>NSCameraUsageDescription</key><string>仅在确认录入人脸解锁或使用相机插件时访问前置摄像头。</string>
   <key>NSScreenCaptureUsageDescription</key><string>仅在使用屏幕录制插件或旋转过渡视觉效果时采集屏幕画面。</string>
@@ -88,7 +88,7 @@ UNLOCK_DIR="$TOOLS_DIR/EldenUnlock"
 
 echo "==> [1/7] Compiling EldenCenter microkernel host..."
 swiftc -O -target arm64-apple-macos15.0 -sdk "$SDK" \
-  -framework AppKit -framework Foundation -framework IOKit -framework SystemConfiguration \
+  -framework AppKit -framework SwiftUI -framework Foundation -framework IOKit -framework SystemConfiguration \
   -framework Carbon -framework Security \
   -import-objc-header "$TOOLS_DIR/EldenLockSwitch.h" \
   "$TOOLS_DIR/EldenLockBackdrop.swift" "$TOOLS_DIR/EldenPluginContract.swift" "$STATUS_DIR/PluginSupervisor.swift" \

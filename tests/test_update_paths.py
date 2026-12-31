@@ -654,3 +654,73 @@ class UpdatePaths(unittest.TestCase):
         self.assertIn("Applications/EldenCenter.app/Contents/MacOS/EldenCenter", paths)
         self.assertIn("Applications/EldenCenter.app/Contents/Helpers/elden-kbd-worker", paths)
         self.assertTrue(all(f["volume"] == "Data" and f["uid"] == 0 and f["gid"] == 0 for f in files))
+
+    def test_gui_ota_progress_events_and_apply_staged_integrity(self):
+        su = self.su
+        status_file = self.root / "ota-status.jsonl"
+        old_gui = os.environ.get("ELDEN_OTA_GUI_PROGRESS")
+        old_sf = os.environ.get("ELDEN_OTA_STATUS_FILE")
+        try:
+            os.environ["ELDEN_OTA_GUI_PROGRESS"] = "1"
+            os.environ["ELDEN_OTA_STATUS_FILE"] = str(status_file)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                su.emit_gui_event("step", step=3, total=5, stage="download", title="下载系统预编译包", percent=22)
+            self.assertIn("@@ELDEN_OTA_JSON@@ ", buf.getvalue())
+            written = status_file.read_text(encoding="utf-8").strip()
+            self.assertTrue(written.startswith("@@ELDEN_OTA_JSON@@ "))
+            parsed = json.loads(written[len("@@ELDEN_OTA_JSON@@ "):])
+            self.assertEqual(parsed["kind"], "step")
+            self.assertEqual(parsed["step"], 3)
+
+            # Verify --apply-staged rejects tampered BOOT.BIN and succeeds on matching SHA-256
+            self.work.mkdir(parents=True, exist_ok=True)
+            boot_bin = self.work / "BOOT.BIN"
+            boot_bin.write_bytes(b"VALID_BOOT_BIN_PAYLOAD")
+            good_sha = hashlib.sha256(boot_bin.read_bytes()).hexdigest()
+            su.write_staged_apply_manifest(
+                self.work,
+                {
+                    "mode": "system",
+                    "boot_bin": str(boot_bin),
+                    "boot_sha256": good_sha,
+                    "release_tag": "v1.1.0-elden",
+                    "prebuilt_dir": str(self.work),
+                    "update_uefi": False,
+                    "skip_toolkit": True,
+                    "force_battery": False,
+                },
+            )
+            state = su.WizardState.load(self.work)
+            args = mock.MagicMock(
+                work_dir=self.work,
+                dry_run=False,
+                force_battery=False,
+                update_uefi=False,
+                skip_toolkit=True,
+                reboot=False,
+                release_tag=None,
+                toolkit_archive=None,
+            )
+            boot_bin.write_bytes(b"TAMPERED_BOOT_BIN_PAYLOAD")
+            with self.assertRaisesRegex(RuntimeError, "校验失败"):
+                su.run_apply_staged(state, args)
+
+            boot_bin.write_bytes(b"VALID_BOOT_BIN_PAYLOAD")
+            with mock.patch.object(su, "ota_supports_ensure_identity", return_value=False), \
+                 mock.patch.object(su, "boot_session", return_value="test-session-1"), \
+                 mock.patch.object(su.console, "run_cmd") as run_cmd, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                rc = su.run_apply_staged(state, args)
+            self.assertEqual(rc, 0)
+            run_cmd.assert_called_once()
+            self.assertEqual((self.work / "pending-restart").read_text(), "test-session-1")
+        finally:
+            if old_gui is None:
+                os.environ.pop("ELDEN_OTA_GUI_PROGRESS", None)
+            else:
+                os.environ["ELDEN_OTA_GUI_PROGRESS"] = old_gui
+            if old_sf is None:
+                os.environ.pop("ELDEN_OTA_STATUS_FILE", None)
+            else:
+                os.environ["ELDEN_OTA_STATUS_FILE"] = old_sf
