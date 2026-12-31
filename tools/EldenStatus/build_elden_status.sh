@@ -66,8 +66,10 @@ PLIST
 
 swiftc -O -target arm64-apple-macos15.0 \
   -framework AppKit -framework Foundation -framework IOKit -framework SystemConfiguration \
+  -framework Carbon -framework Security \
   -import-objc-header "$DIR/../EldenLockSwitch.h" \
-  "$DIR/../EldenLockBackdrop.swift" "$DIR/NPU.swift" "$DIR/SleepPolicy.swift" "$DIR/BootSwitch.swift" \
+  "$DIR/../EldenLockBackdrop.swift" "$DIR/../EldenPluginContract.swift" "$DIR/PluginSupervisor.swift" \
+  "$DIR/NPU.swift" "$DIR/SleepPolicy.swift" "$DIR/BootSwitch.swift" \
   "$DIR/../SystemUpdate.swift" "$DIR/LockWakeState.swift" "$DIR/EldenStatus.swift" -o "$APP/Contents/MacOS/EldenStatus"
 
 ICON_DIR="$(mktemp -d)"

@@ -222,6 +222,30 @@ struct EldenSnapshot {
         return min(100, Int(round(Double(fullCapacityMah) * 100.0 / Double(designCapacityMah))))
     }
 
+    /// Read-only JSON-serializable telemetry dictionary exposed to plugins with `telemetry.read`.
+    func toPluginDictionary() -> [String: Any] {
+        [
+            "uptime": uptimeStr,
+            "battery_percent": percent,
+            "is_charging": isCharging,
+            "external_connected": externalConnected,
+            "pack_power_w": (packPowerW * 10).rounded() / 10,
+            "display_power_w": (activeDisplayPowerW * 10).rounded() / 10,
+            "system_load_w": (systemLoadW * 10).rounded() / 10,
+            "battery_temp_c": (batteryTempC * 10).rounded() / 10,
+            "battery_health_pct": batteryHealthPct,
+            "cpu_temp_c": (cpuTempC * 10).rounded() / 10,
+            "skin_temp_c": (skinTempC * 10).rounded() / 10,
+            "brightness_nits": Int(round(brightnessNits)),
+            "refresh_hz": refreshHz,
+            "ws_refresh_hz": wsRefreshHz,
+            "power_profile": powerProfile,
+            "charge_mode_code": chargeModeCode,
+            "wifi_low_latency_mode": wifiLowLatencyMode,
+            "torch_lit": torchLit,
+        ]
+    }
+
     var powerState: String {
         if chargeHeld && externalConnected {
             if chargeModeCode == 1 { return "插电直供" }
@@ -835,16 +859,18 @@ private enum Theme {
 
 @MainActor
 private final class PanelSection: NSStackView {
+    static var activeCornerRadius: CGFloat = 13
+    static var activeCustomOpacity: Double? = nil
 
-    init(rows: [NSView], spacing: CGFloat = 10) {
+    init(rows: [NSView], spacing: CGFloat = 10, paddingV: CGFloat = 9, paddingH: CGFloat = 13) {
         super.init(frame: .zero)
         orientation = .vertical
         alignment = .leading
         self.spacing = spacing
-        edgeInsets = NSEdgeInsets(top: 11, left: 15, bottom: 11, right: 15)
+        edgeInsets = NSEdgeInsets(top: paddingV, left: paddingH, bottom: paddingV, right: paddingH)
         for item in rows {
             addArrangedSubview(item)
-            item.widthAnchor.constraint(equalTo: widthAnchor, constant: -30).isActive = true
+            item.widthAnchor.constraint(equalTo: widthAnchor, constant: -(paddingH * 2)).isActive = true
         }
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -855,8 +881,15 @@ private final class PanelSection: NSStackView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 13, yRadius: 13)
-        NSColor.controlBackgroundColor.withAlphaComponent(Theme.isDark(self) ? 0.42 : 0.62).setFill()
+        let r = Self.activeCornerRadius
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: r, yRadius: r)
+        let alpha: CGFloat
+        if let custom = Self.activeCustomOpacity {
+            alpha = CGFloat(min(0.85, max(0.25, custom)))
+        } else {
+            alpha = Theme.isDark(self) ? 0.42 : 0.62
+        }
+        NSColor.controlBackgroundColor.withAlphaComponent(alpha).setFill()
         path.fill()
         NSColor.separatorColor.withAlphaComponent(0.16).setStroke()
         path.lineWidth = 0.5
@@ -886,16 +919,16 @@ private final class BatteryLevel: NSView {
 
 @MainActor
 private final class Reading: NSStackView {
-    private let value = Theme.number(19, weight: .medium)
+    private let value = Theme.number(16, weight: .medium)
     private let icon: NSImageView
 
     init(_ title: String, symbol: String) {
-        icon = Theme.icon(symbol, size: 12)
+        icon = Theme.icon(symbol, size: 11.5)
         super.init(frame: .zero)
         orientation = .vertical
         alignment = .centerX
-        spacing = 3
-        addArrangedSubview(Theme.row([icon, Theme.label(title, size: 12, color: .secondaryLabelColor)], spacing: 4))
+        spacing = 2
+        addArrangedSubview(Theme.row([icon, Theme.label(title, size: 11.5, color: .secondaryLabelColor)], spacing: 4))
         addArrangedSubview(value)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -921,7 +954,7 @@ private final class RefreshSelector: NSSegmentedControl {
         }
         segmentStyle = .rounded
         segmentDistribution = .fillEqually
-        controlSize = .large
+        controlSize = .regular
         selectedSegmentBezelColor = .controlAccentColor
         setAccessibilityLabel("刷新率，单位赫兹")
     }
@@ -952,6 +985,7 @@ private final class RefreshSelector: NSSegmentedControl {
 private final class ShortcutButton: NSButton {
     private let icon = NSImageView()
     private let caption: NSTextField
+    private var heightConstraint: NSLayoutConstraint?
     var isToggled: Bool {
         get { state == .on }
         set {
@@ -966,16 +1000,18 @@ private final class ShortcutButton: NSButton {
         setButtonType(toggle ? .toggle : .momentaryChange)
         isBordered = false
         self.title = ""
-        icon.image = Theme.symbol(symbol, size: 17)
+        icon.image = Theme.symbol(symbol, size: 15.5)
         let content = NSStackView(views: [icon, caption])
         content.orientation = .vertical
         content.alignment = .centerX
-        content.spacing = 4
+        content.spacing = 3
         content.translatesAutoresizingMaskIntoConstraints = false
         addSubview(content)
+        let hc = heightAnchor.constraint(equalToConstant: 47)
+        heightConstraint = hc
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 57),
-            icon.heightAnchor.constraint(equalToConstant: 21),
+            hc,
+            icon.heightAnchor.constraint(equalToConstant: 19),
             content.centerXAnchor.constraint(equalTo: centerXAnchor),
             content.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
@@ -984,6 +1020,10 @@ private final class ShortcutButton: NSButton {
         layer?.cornerCurve = .continuous
         setAccessibilityLabel(title)
         updateStyle()
+    }
+
+    func applyCompact(_ compact: Bool) {
+        heightConstraint?.constant = compact ? 47 : 56
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -1009,7 +1049,7 @@ private final class ShortcutButton: NSButton {
     }
 }
 
-/// Control Center-style clickable navigation row that pushes an embedded subpage.
+/// Compact Control Center-style 2-column navigation tile that pushes an embedded subpage.
 @MainActor
 private final class NavigationRow: NSButton {
     private let iconView: NSImageView
@@ -1019,7 +1059,10 @@ private final class NavigationRow: NSButton {
 
     var detailText: String {
         get { detailLabel.stringValue }
-        set { detailLabel.stringValue = newValue }
+        set {
+            detailLabel.stringValue = newValue
+            detailLabel.isHidden = newValue.isEmpty
+        }
     }
     var detailColor: NSColor {
         get { detailLabel.textColor ?? .secondaryLabelColor }
@@ -1028,29 +1071,36 @@ private final class NavigationRow: NSButton {
 
     init(_ title: String, symbol: String, detail: String = "") {
         iconView = Theme.icon(symbol, size: 14)
-        titleLabel = Theme.label(title, size: 13, weight: .medium)
-        detailLabel = Theme.label(detail, size: 12, weight: .regular, color: .secondaryLabelColor)
-        chevron = Theme.icon("chevron.right", size: 11)
+        titleLabel = Theme.label(title, size: 12.5, weight: .semibold)
+        detailLabel = Theme.label(detail, size: 11, weight: .regular, color: .secondaryLabelColor)
+        chevron = Theme.icon("chevron.right", size: 10)
         super.init(frame: .zero)
         isBordered = false
         self.title = ""
         wantsLayer = true
-        layer?.cornerRadius = 8
+        layer?.cornerRadius = 11
         layer?.cornerCurve = .continuous
-        iconView.widthAnchor.constraint(equalToConstant: 21).isActive = true
-        detailLabel.alignment = .right
+        iconView.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        detailLabel.isHidden = detail.isEmpty
         detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         chevron.contentTintColor = .tertiaryLabelColor
-        let row = Theme.row([iconView, titleLabel, Theme.spacer(), detailLabel, chevron], spacing: 7)
+
+        let textStack = NSStackView(views: [titleLabel, detailLabel])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 1
+
+        let row = Theme.row([iconView, textStack, Theme.spacer(), chevron], spacing: 6)
         row.translatesAutoresizingMaskIntoConstraints = false
         addSubview(row)
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 32),
-            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            heightAnchor.constraint(equalToConstant: 42),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
             row.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
         setAccessibilityLabel(title)
+        updateBackground(highlighted: false)
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -1058,11 +1108,23 @@ private final class NavigationRow: NSButton {
         super.hitTest(point) == nil ? nil : self
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateBackground(highlighted: false)
+    }
+
     override func highlight(_ flag: Bool) {
         super.highlight(flag)
-        layer?.backgroundColor = flag
-            ? NSColor.labelColor.withAlphaComponent(0.08).cgColor
-            : NSColor.clear.cgColor
+        updateBackground(highlighted: flag)
+    }
+
+    private func updateBackground(highlighted: Bool) {
+        let base = NSColor.controlBackgroundColor.withAlphaComponent(Theme.isDark(self) ? 0.42 : 0.62)
+        layer?.backgroundColor = highlighted
+            ? NSColor.labelColor.withAlphaComponent(0.10).cgColor
+            : base.cgColor
+        layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.16).cgColor
+        layer?.borderWidth = 0.5
     }
 }
 
@@ -1375,6 +1437,7 @@ final class StatusPopoverController: NSViewController {
         case displaySleep
         case bootSwitch
         case appearance
+        case plugins
     }
 
     var dismiss: (() -> Void)?
@@ -1386,9 +1449,16 @@ final class StatusPopoverController: NSViewController {
     }
     private let stack = PanelStack()
     private let scroll = NSScrollView()
+    private var stackWidthConstraint: NSLayoutConstraint?
     private weak var anchorButton: NSStatusBarButton?
     private var currentPage: PanelPage = .home
     private var lastSnapshot = EldenSnapshot()
+    private var popoverLayout = EldenPopoverLayout.load()
+    private var shortcutButtons: [ShortcutButton] = []
+    private var segmentedControls: [NSSegmentedControl] = []
+    private lazy var shortcutsSection = makeShortcuts()
+    private lazy var controlsCard = makeControlsCard()
+    private lazy var headerRow = makeHeader()
 
     // Page containers (only active page is visible inside `stack`)
     private lazy var homePage = makeHomePage()
@@ -1397,6 +1467,17 @@ final class StatusPopoverController: NSViewController {
     private lazy var displaySleepPage = makeDisplaySleepPage()
     private lazy var bootSwitchPage = makeBootSwitchPage()
     private lazy var appearancePage = makeAppearancePage()
+    private lazy var pluginsPage = makePluginsPage()
+
+    // Home — Plugin Fault Banner & Declarative Plugin Cards
+    private let pluginFaultStack = NSStackView()
+    private let homePluginCardsStack = NSStackView()
+    private let pagePluginCardsStack = NSStackView()
+    private var pluginActionBindings: [ObjectIdentifier: (pluginId: String, actionId: String)] = [:]
+    private var renderedFaultsCache: [PluginSupervisor.FaultedPluginBanner] = []
+    private var renderedHomeCardsCache: [PluginSupervisor.RenderedPluginCard] = []
+    private var renderedPageCardsCache: [PluginSupervisor.RenderedPluginCard] = []
+    private var renderedPendingCountCache: Int = -1
 
     // Home — Permission / Service Alert Banner (only shown when action is needed)
     private let bannerTitle = Theme.label("", size: 12.5, weight: .semibold, color: .systemOrange)
@@ -1406,10 +1487,10 @@ final class StatusPopoverController: NSViewController {
     private lazy var permissionBanner = makePermissionBanner()
 
     // Home — Overview
-    private let uptime = Theme.label("", size: 12, color: .secondaryLabelColor)
-    private let percent = Theme.number(30, weight: .semibold)
-    private let powerState = Theme.label("", weight: .semibold)
-    private let power = Theme.number(20)
+    private let uptime = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+    private let percent = Theme.number(26, weight: .semibold)
+    private let powerState = Theme.label("", size: 12.5, weight: .semibold)
+    private let power = Theme.number(18)
     private let batteryLevel = BatteryLevel()
     private let source = Theme.label("", size: 12, color: .secondaryLabelColor)
     private let batteryTemp = Theme.label("", size: 12, color: .secondaryLabelColor)
@@ -1452,11 +1533,14 @@ final class StatusPopoverController: NSViewController {
     private let keepTile = ShortcutButton("息屏保活", symbol: "bolt.horizontal", toggle: true)
     private let sleepMenuTile = ShortcutButton("熄屏 / 定时", symbol: "moon.zzz")
 
-    // Home — Subpage Navigation Rows
+    // Home — Subpage Navigation Grid (2-column compact tiles)
     private let advancedNavRow = NavigationRow("高级与实验室", symbol: "slider.horizontal.3", detail: "Wi-Fi 自动")
     private let displaySleepNavRow = NavigationRow("显示与休眠", symbol: "display.2", detail: "")
     private let bootSwitchNavRow = NavigationRow("切换系统", symbol: "arrow.triangle.2.circlepath", detail: "")
-    private let appearanceNavRow = NavigationRow("外观与系统更新", symbol: "gearshape", detail: "菜单栏 · 更新")
+    private let pluginsNavRow = NavigationRow("扩展插件", symbol: "puzzlepiece.extension", detail: "")
+    private let appearanceNavRow = NavigationRow("外观与更新", symbol: "gearshape", detail: "菜单栏 · 更新")
+    private let navGridStack = NSStackView()
+    private var navGridVisibilityKey: String = ""
 
     // Subpage: Advanced & Labs
     private let wifiModeCodes = ["auto", "on", "off"]
@@ -1509,6 +1593,8 @@ final class StatusPopoverController: NSViewController {
     private let daemonGrantBtn = NSButton(title: "登录项设置", target: nil, action: nil)
     private let updateSourcePopup = NSPopUpButton()
     private let checkUpdateBtn = NSButton(title: "检查系统更新…", target: nil, action: nil)
+    private let layoutDensitySeg = NSSegmentedControl(labels: ["自动", "紧凑", "舒展"], trackingMode: .selectOne, target: nil, action: nil)
+    private let navColumnsSeg = NSSegmentedControl(labels: ["双列磁贴", "单列列表"], trackingMode: .selectOne, target: nil, action: nil)
 
     private var caffeinateProc: Process?
 
@@ -1533,21 +1619,85 @@ final class StatusPopoverController: NSViewController {
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 0
-        stack.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 14, right: 14)
+        stack.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 10, right: 12)
         scroll.drawsBackground = false
-        scroll.hasVerticalScroller = true
+        scroll.hasVerticalScroller = false
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
+        scroll.verticalScrollElasticity = .none
         scroll.autoresizingMask = [.width, .height]
         root.addSubview(scroll)
-        stack.widthAnchor.constraint(equalToConstant: 392).isActive = true
+        let wc = stack.widthAnchor.constraint(equalToConstant: popoverLayout.resolvedWidth)
+        wc.isActive = true
+        stackWidthConstraint = wc
         scroll.documentView = stack
-        for page in [homePage, refreshDetailsPage, advancedPage, displaySleepPage, bootSwitchPage, appearancePage] {
+        for page in [homePage, refreshDetailsPage, advancedPage, displaySleepPage, bootSwitchPage, appearancePage, pluginsPage] {
             stack.addArrangedSubview(page)
-            page.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -28).isActive = true
+            page.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true
         }
         view = root
+        applyPopoverLayout(EldenPopoverLayout.load(), forceRebuild: true)
+        refreshPluginUI()
         showPage(.home, animated: false)
+    }
+
+    func reloadPopoverLayout() {
+        applyPopoverLayout(EldenPopoverLayout.load(), forceRebuild: true)
+        refreshPluginUI()
+        resizePanel()
+    }
+
+    private func applyPopoverLayout(_ layout: EldenPopoverLayout, forceRebuild: Bool = false) {
+        let changed = forceRebuild || (layout != popoverLayout)
+        popoverLayout = layout
+        PanelSection.activeCornerRadius = layout.resolvedCornerRadius
+        PanelSection.activeCustomOpacity = layout.cardOpacity
+        stackWidthConstraint?.constant = layout.resolvedWidth
+
+        let screenH = (anchorButton?.window?.screen ?? view.window?.screen ?? NSScreen.main)?.visibleFrame.height
+        let compact = layout.isCompact(screenVisibleHeight: screenH)
+        stack.edgeInsets = compact
+            ? NSEdgeInsets(top: 8, left: 12, bottom: 10, right: 12)
+            : NSEdgeInsets(top: 10, left: 14, bottom: 14, right: 14)
+        homePage.spacing = compact ? 6 : 8
+        for btn in shortcutButtons { btn.applyCompact(compact) }
+        for seg in segmentedControls { seg.controlSize = compact ? .regular : .large }
+        refreshSelector.controlSize = compact ? .regular : .large
+        percent.font = .monospacedDigitSystemFont(ofSize: compact ? 26 : 30, weight: .semibold)
+        power.font = .monospacedDigitSystemFont(ofSize: compact ? 18 : 20, weight: .semibold)
+
+        let hidden = layout.resolvedHiddenControls
+        pointerRow.isHidden = hidden.contains("pointer")
+        torchRow.isHidden = hidden.contains("torch") || !lastSnapshot.torchAvailable
+
+        if changed {
+            rebuildHomeSectionOrder()
+            navGridVisibilityKey = ""
+            rebuildNavGrid()
+            view.needsDisplay = true
+        }
+    }
+
+    private func rebuildHomeSectionOrder() {
+        for v in homePage.arrangedSubviews {
+            homePage.removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        var ordered: [NSView] = [headerRow, permissionBanner, pluginFaultStack]
+        let map: [String: NSView] = [
+            "overview": overview,
+            "shortcuts": shortcutsSection,
+            "controls": controlsCard,
+            "plugins": homePluginCardsStack,
+            "nav": navGridStack,
+        ]
+        for key in popoverLayout.resolvedHomeSections {
+            if let v = map[key] { ordered.append(v) }
+        }
+        for v in ordered {
+            homePage.addArrangedSubview(v)
+            v.widthAnchor.constraint(equalTo: homePage.widthAnchor).isActive = true
+        }
     }
 
     func handleEscapeKey() -> Bool {
@@ -1564,9 +1714,11 @@ final class StatusPopoverController: NSViewController {
         displaySleepPage.isHidden = (page != .displaySleep)
         bootSwitchPage.isHidden = (page != .bootSwitch)
         appearancePage.isHidden = (page != .appearance)
+        pluginsPage.isHidden = (page != .plugins)
         if page == .advanced { npu.update() }
         if page == .displaySleep { refreshEmbeddedSleepPage() }
         if page == .appearance { refreshAppearancePage(with: lastSnapshot) }
+        if page == .plugins { refreshPluginUI() }
         stack.scroll(.zero)
         resizePanel()
         if animated {
@@ -1580,6 +1732,7 @@ final class StatusPopoverController: NSViewController {
     @objc private func openDisplaySleepPage() { showPage(.displaySleep) }
     @objc private func openBootSwitchPage() { showPage(.bootSwitch) }
     @objc private func openAppearancePage() { showPage(.appearance) }
+    @objc private func openPluginsPage() { showPage(.plugins) }
 
     private func makePageStack(_ views: [NSView], spacing: CGFloat = 8) -> NSStackView {
         let s = NSStackView(views: views)
@@ -1599,6 +1752,7 @@ final class StatusPopoverController: NSViewController {
         back.isBordered = false
         back.font = .systemFont(ofSize: 13, weight: .medium)
         back.contentTintColor = .controlAccentColor
+        back.widthAnchor.constraint(equalToConstant: 56).isActive = true
         back.heightAnchor.constraint(equalToConstant: 28).isActive = true
         let titleLbl = Theme.label(title, size: 15, weight: .semibold)
         var items: [NSView] = [back, Theme.spacer(), titleLbl, Theme.spacer()]
@@ -1606,7 +1760,7 @@ final class StatusPopoverController: NSViewController {
             items.append(trailing)
         } else {
             let balance = NSView()
-            balance.widthAnchor.constraint(equalToConstant: 44).isActive = true
+            balance.widthAnchor.constraint(equalToConstant: 56).isActive = true
             items.append(balance)
         }
         let row = Theme.row(items, spacing: 6)
@@ -1635,12 +1789,15 @@ final class StatusPopoverController: NSViewController {
         let top = Theme.row(headerItems, spacing: 6)
         note.maximumNumberOfLines = 2
         note.lineBreakMode = .byWordWrapping
-        let box = NSStackView(views: [top, note])
+        let noteWrap = NSStackView(views: [note])
+        noteWrap.orientation = .horizontal
+        noteWrap.edgeInsets = NSEdgeInsets(top: 0, left: 26, bottom: 0, right: 0)
+        let box = NSStackView(views: [top, noteWrap])
         box.orientation = .vertical
         box.alignment = .leading
         box.spacing = 3
         top.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
-        note.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
+        noteWrap.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
         return box
     }
 
@@ -1695,14 +1852,14 @@ final class StatusPopoverController: NSViewController {
 
     // MARK: - Home Page
 
-    private func makeHomePage() -> NSStackView {
+    private func makeControlsCard() -> PanelSection {
         let refreshHeader = makeRefreshInlineHeader()
         refreshSelector.target = self
         refreshSelector.action = #selector(changeRefreshMode(_:))
         let refreshBlock = NSStackView(views: [refreshHeader, refreshSelector])
         refreshBlock.orientation = .vertical
         refreshBlock.alignment = .leading
-        refreshBlock.spacing = 7
+        refreshBlock.spacing = 5
         refreshHeader.widthAnchor.constraint(equalTo: refreshBlock.widthAnchor).isActive = true
         refreshSelector.widthAnchor.constraint(equalTo: refreshBlock.widthAnchor).isActive = true
 
@@ -1711,15 +1868,69 @@ final class StatusPopoverController: NSViewController {
         chargeSeg.setToolTip("保持电量在 40%–60%，适合长期插电使用", forSegment: 2)
         chargeSeg.setToolTip("插电直供系统供电，不给电池充电", forSegment: 3)
 
-        let controlsCard = PanelSection(rows: [pointerRow, refreshBlock, chargeRow, fwUnlockRow, torchRow], spacing: 9)
+        return PanelSection(rows: [pointerRow, refreshBlock, chargeRow, fwUnlockRow, torchRow], spacing: 7)
+    }
 
+    private func makeHomePage() -> NSStackView {
         advancedNavRow.target = self; advancedNavRow.action = #selector(openAdvancedPage)
         displaySleepNavRow.target = self; displaySleepNavRow.action = #selector(openDisplaySleepPage)
         bootSwitchNavRow.target = self; bootSwitchNavRow.action = #selector(openBootSwitchPage)
+        pluginsNavRow.target = self; pluginsNavRow.action = #selector(openPluginsPage)
+        pluginsNavRow.isHidden = true
         appearanceNavRow.target = self; appearanceNavRow.action = #selector(openAppearancePage)
-        let navCard = PanelSection(rows: [advancedNavRow, displaySleepNavRow, bootSwitchNavRow, appearanceNavRow], spacing: 4)
 
-        return makePageStack([makeHeader(), permissionBanner, overview, makeShortcuts(), controlsCard, navCard], spacing: 8)
+        navGridStack.orientation = .vertical
+        navGridStack.alignment = .leading
+        navGridStack.spacing = 6
+        rebuildNavGrid()
+
+        pluginFaultStack.orientation = .vertical
+        pluginFaultStack.alignment = .leading
+        pluginFaultStack.spacing = 6
+        pluginFaultStack.isHidden = true
+
+        homePluginCardsStack.orientation = .vertical
+        homePluginCardsStack.alignment = .leading
+        homePluginCardsStack.spacing = 6
+        homePluginCardsStack.isHidden = true
+
+        return makePageStack([headerRow, permissionBanner, pluginFaultStack, overview, shortcutsSection, controlsCard, homePluginCardsStack, navGridStack], spacing: 6)
+    }
+
+    private func rebuildNavGrid() {
+        let cols = popoverLayout.resolvedNavColumns
+        let allTiles: [(String, NavigationRow)] = [
+            ("adv", advancedNavRow),
+            ("disp", displaySleepNavRow),
+            ("boot", bootSwitchNavRow),
+            ("plug", pluginsNavRow),
+            ("app", appearanceNavRow),
+        ]
+        let visible = allTiles.filter { !$0.1.isHidden }
+        let key = "\(cols):" + visible.map(\.0).joined(separator: ",")
+        guard key != navGridVisibilityKey else { return }
+        navGridVisibilityKey = key
+
+        for row in navGridStack.arrangedSubviews {
+            navGridStack.removeArrangedSubview(row)
+            row.removeFromSuperview()
+        }
+        var idx = 0
+        while idx < visible.count {
+            if cols == 2 && idx + 1 < visible.count {
+                let r = Theme.row([visible[idx].1, visible[idx + 1].1], spacing: 6)
+                r.distribution = .fillEqually
+                navGridStack.addArrangedSubview(r)
+                r.widthAnchor.constraint(equalTo: navGridStack.widthAnchor).isActive = true
+                idx += 2
+            } else {
+                let r = Theme.row([visible[idx].1], spacing: 6)
+                r.distribution = .fillEqually
+                navGridStack.addArrangedSubview(r)
+                r.widthAnchor.constraint(equalTo: navGridStack.widthAnchor).isActive = true
+                idx += 1
+            }
+        }
     }
 
     private func makeHeader() -> NSStackView {
@@ -1759,12 +1970,12 @@ final class StatusPopoverController: NSViewController {
         group.spacing = 4
         profile.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
         profileNote.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
-        return PanelSection(rows: [headline, batteryLevel, detail, divider, readings, group], spacing: 9)
+        return PanelSection(rows: [headline, batteryLevel, detail, divider, readings, group], spacing: 7)
     }
 
     private func makeRefreshInlineHeader() -> NSStackView {
         let icon = Theme.icon("display", size: 13)
-        icon.widthAnchor.constraint(equalToConstant: 21).isActive = true
+        icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
         let title = Theme.label("刷新率", size: 13, weight: .medium)
         refreshRate.alignment = .right
         refreshRate.stringValue = "120 Hz"
@@ -1789,16 +2000,17 @@ final class StatusPopoverController: NSViewController {
 
     private func controlRow(_ title: String, symbol: String, control: NSSegmentedControl, action: Selector) -> NSStackView {
         let icon = Theme.icon(symbol)
-        icon.widthAnchor.constraint(equalToConstant: 21).isActive = true
-        control.controlSize = .large
+        icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        control.controlSize = .regular
         control.font = .systemFont(ofSize: 12, weight: .medium)
         control.segmentStyle = .rounded
         control.segmentDistribution = .fillEqually
-        control.widthAnchor.constraint(equalToConstant: 238).isActive = true
+        control.widthAnchor.constraint(equalToConstant: 218).isActive = true
         control.setAccessibilityLabel(title)
         control.target = self
         control.action = action
-        return Theme.row([icon, Theme.label(title), Theme.spacer(), control])
+        segmentedControls.append(control)
+        return Theme.row([icon, Theme.label(title), Theme.spacer(), control], spacing: 6)
     }
 
     private func makeShortcuts() -> NSStackView {
@@ -1814,7 +2026,8 @@ final class StatusPopoverController: NSViewController {
 
         let row1Buttons = [keyboard, rotLockTile, caffeinateTile]
         let row2Buttons = [keepTile, lock, sleepMenuTile]
-        for button in row1Buttons + row2Buttons { button.target = self }
+        shortcutButtons = row1Buttons + row2Buttons
+        for button in shortcutButtons { button.target = self }
         let r1 = Theme.row(row1Buttons, spacing: 7)
         r1.distribution = .fillEqually
         let r2 = Theme.row(row2Buttons, spacing: 7)
@@ -1931,16 +2144,24 @@ final class StatusPopoverController: NSViewController {
         kbAuthBtn.isBordered = false
         kbAuthBtn.font = .systemFont(ofSize: 12, weight: .medium)
         kbAuthBtn.contentTintColor = .controlAccentColor
-        let ioCard = PanelSection(rows: [makeGroupHeading("接口与输入"), usbMuxBlock, kbAutoBlock, kbAuthBtn], spacing: 9)
+        let kbAuthWrap = NSStackView(views: [kbAuthBtn, Theme.spacer()])
+        kbAuthWrap.orientation = .horizontal
+        kbAuthWrap.edgeInsets = NSEdgeInsets(top: 0, left: 26, bottom: 0, right: 0)
+        let ioCard = PanelSection(rows: [makeGroupHeading("接口与输入"), usbMuxBlock, kbAutoBlock, kbAuthWrap], spacing: 9)
 
         // Group 4: Compute (NPU)
-        let npuTop = Theme.row([Theme.icon("cpu", size: 13), Theme.label("NPU 硬件加速", size: 13, weight: .medium),
+        let npuIcon = Theme.icon("cpu", size: 13)
+        npuIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        let npuTop = Theme.row([npuIcon, Theme.label("NPU 硬件加速", size: 13, weight: .medium),
                                 Theme.label("实验性", size: 10.5, color: .secondaryLabelColor),
                                 Theme.spacer(), npu.toggle], spacing: 6)
-        let npuBox = NSStackView(views: [npuTop, npu.note])
+        let npuNoteWrap = NSStackView(views: [npu.note])
+        npuNoteWrap.orientation = .horizontal
+        npuNoteWrap.edgeInsets = NSEdgeInsets(top: 0, left: 26, bottom: 0, right: 0)
+        let npuBox = NSStackView(views: [npuTop, npuNoteWrap])
         npuBox.orientation = .vertical; npuBox.alignment = .leading; npuBox.spacing = 3
         npuTop.widthAnchor.constraint(equalTo: npuBox.widthAnchor).isActive = true
-        npu.note.widthAnchor.constraint(equalTo: npuBox.widthAnchor).isActive = true
+        npuNoteWrap.widthAnchor.constraint(equalTo: npuBox.widthAnchor).isActive = true
         let computeCard = PanelSection(rows: [makeGroupHeading("算力加速"), npuBox], spacing: 8)
 
         return makePageStack([makeSubpageHeader("高级与实验室"), netCard, dispCard, ioCard, computeCard], spacing: 8)
@@ -1954,9 +2175,13 @@ final class StatusPopoverController: NSViewController {
         desktopModeSeg.segmentDistribution = .fillEqually
         desktopModeSeg.target = self
         desktopModeSeg.action = #selector(embeddedDesktopModeChanged(_:))
-        desktopModeNote.maximumNumberOfLines = 2
+        desktopModeNote.maximumNumberOfLines = 1
+        desktopModeNote.alignment = .right
+        desktopModeNote.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let extIcon = Theme.icon("display.2", size: 13)
+        extIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
         let extCard = PanelSection(rows: [
-            Theme.row([Theme.icon("display.2", size: 13), Theme.label("外接显示器模式", size: 13, weight: .semibold),
+            Theme.row([extIcon, Theme.label("外接显示器模式", size: 13, weight: .semibold),
                        Theme.spacer(), desktopModeNote], spacing: 6),
             desktopModeSeg
         ], spacing: 8)
@@ -1974,8 +2199,10 @@ final class StatusPopoverController: NSViewController {
             ("自动息屏", [(0, "跟随系统")] + times),
             ("息屏后休眠", [(-1, "跟随系统"), (0, "永不")] + times)
         ]
+        let policyIcon = Theme.icon("power", size: 13)
+        policyIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
         var policyRows: [NSView] = [
-            Theme.row([Theme.icon("power", size: 13), Theme.label("电源与休眠策略", size: 13, weight: .semibold),
+            Theme.row([policyIcon, Theme.label("电源与休眠策略", size: 13, weight: .semibold),
                        Theme.spacer(), sleepStatusLabel], spacing: 6),
             Theme.row([Theme.spacer(), colLabel("使用电池"), colLabel("接入电源")], spacing: 6)
         ]
@@ -2128,6 +2355,9 @@ final class StatusPopoverController: NSViewController {
         for i in BarField.allCases.indices {
             let name = Theme.label("", size: 12.5)
             let value = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+            value.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+            value.alignment = .right
+            value.widthAnchor.constraint(equalToConstant: 64).isActive = true
             let toggle = NSSwitch()
             toggle.tag = i
             toggle.target = self
@@ -2164,7 +2394,9 @@ final class StatusPopoverController: NSViewController {
             updateSourcePopup.addItem(withTitle: src.title)
             updateSourcePopup.lastItem?.representedObject = src.rawValue
         }
-        let sourceRow = Theme.row([Theme.icon("arrow.down.circle", size: 13), Theme.label("更新下载源", size: 13),
+        let srcIcon = Theme.icon("arrow.down.circle", size: 13)
+        srcIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        let sourceRow = Theme.row([srcIcon, Theme.label("更新下载源", size: 13),
                                    Theme.spacer(), updateSourcePopup], spacing: 6)
 
         checkUpdateBtn.target = self; checkUpdateBtn.action = #selector(openSelfUpdate)
@@ -2181,13 +2413,279 @@ final class StatusPopoverController: NSViewController {
         axGrantBtn.bezelStyle = .rounded; axGrantBtn.controlSize = .small
         daemonGrantBtn.target = self; daemonGrantBtn.action = #selector(openDaemonLoginItemsGuide)
         daemonGrantBtn.bezelStyle = .rounded; daemonGrantBtn.controlSize = .small
-        let axRow = Theme.row([Theme.icon("hand.raised", size: 13), Theme.label("系统与App保护覆盖", size: 12.5),
+        let axIcon = Theme.icon("hand.raised", size: 13)
+        axIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        let axRow = Theme.row([axIcon, Theme.label("系统与App保护覆盖", size: 12.5),
                                Theme.spacer(), axStatusLabel, axGrantBtn], spacing: 6)
-        let daemonRow = Theme.row([Theme.icon("bolt.shield", size: 13), Theme.label("后台电源服务", size: 12.5),
+        let daemonIcon = Theme.icon("bolt.shield", size: 13)
+        daemonIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        let daemonRow = Theme.row([daemonIcon, Theme.label("后台电源服务", size: 12.5),
                                    Theme.spacer(), daemonStatusLabel, daemonGrantBtn], spacing: 6)
         let permCard = PanelSection(rows: [makeGroupHeading("权限与后台服务"), axRow, daemonRow], spacing: 8)
 
-        return makePageStack([makeSubpageHeader("外观与系统更新"), barCard, wakeCard, permCard, sysCard], spacing: 8)
+        // Customizable Popover Layout card (user & community layout.json)
+        let densityRow = controlRow("弹窗密度", symbol: "rectangle.compress.vertical", control: layoutDensitySeg,
+                                    action: #selector(layoutDensityChanged(_:)))
+        let navColRow = controlRow("底部导航", symbol: "square.grid.2x2", control: navColumnsSeg,
+                                   action: #selector(navColumnsChanged(_:)))
+        let editLayoutBtn = NSButton(title: "自定义布局 JSON…", target: self, action: #selector(openLayoutJSONFile))
+        editLayoutBtn.bezelStyle = .rounded; editLayoutBtn.controlSize = .small
+        let resetLayoutBtn = NSButton(title: "恢复默认布局", target: self, action: #selector(resetPopoverLayout))
+        resetLayoutBtn.bezelStyle = .rounded; resetLayoutBtn.controlSize = .small
+        let layoutTip = Theme.label("支持社区自定义面板宽度、板块排序、圆角与显隐。", size: 11, color: .secondaryLabelColor)
+        layoutTip.maximumNumberOfLines = 2
+        let layoutCard = PanelSection(rows: [
+            makeGroupHeading("弹窗布局（支持社区自定义）"),
+            densityRow,
+            navColRow,
+            Theme.row([editLayoutBtn, resetLayoutBtn, Theme.spacer()], spacing: 6),
+            layoutTip,
+        ], spacing: 7)
+
+        return makePageStack([makeSubpageHeader("外观与系统更新"), barCard, layoutCard, wakeCard, permCard, sysCard], spacing: 8)
+    }
+
+    @objc private func layoutDensityChanged(_ sender: NSSegmentedControl) {
+        let modes: [EldenPopoverDensity] = [.auto, .compact, .comfortable]
+        guard modes.indices.contains(sender.selectedSegment) else { return }
+        var layout = EldenPopoverLayout.load()
+        layout.density = modes[sender.selectedSegment].rawValue
+        try? layout.save()
+        applyPopoverLayout(layout, forceRebuild: true)
+        resizePanel()
+    }
+
+    @objc private func navColumnsChanged(_ sender: NSSegmentedControl) {
+        var layout = EldenPopoverLayout.load()
+        layout.navColumns = (sender.selectedSegment == 1) ? 1 : 2
+        try? layout.save()
+        applyPopoverLayout(layout, forceRebuild: true)
+        resizePanel()
+    }
+
+    @objc private func openLayoutJSONFile() {
+        let url = EldenPopoverLayout.ensureTemplateFile()
+        dismiss?()
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc private func resetPopoverLayout() {
+        try? EldenPopoverLayout.default.save()
+        applyPopoverLayout(.default, forceRebuild: true)
+        refreshAppearancePage(with: lastSnapshot)
+        resizePanel()
+    }
+
+    // MARK: - Subpage 6: Out-of-Process Plugins & Declarative Cards
+
+    private func makePluginsPage() -> NSStackView {
+        let manageBtn = NSButton(title: "工具箱管理", target: self, action: #selector(openToolboxPlugins))
+        manageBtn.bezelStyle = .rounded
+        manageBtn.controlSize = .small
+        manageBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
+        pagePluginCardsStack.orientation = .vertical
+        pagePluginCardsStack.alignment = .leading
+        pagePluginCardsStack.spacing = 8
+        return makePageStack([makeSubpageHeader("扩展插件", trailing: manageBtn), pagePluginCardsStack], spacing: 8)
+    }
+
+    @objc private func openToolboxPlugins() {
+        dismiss?()
+        let url = URL(fileURLWithPath: "/Applications/EldenToolbox.app")
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    func refreshPluginUI() {
+        let faults = PluginSupervisor.shared.faultedBanners
+        let homeCards = PluginSupervisor.shared.cards(for: .home)
+        let pageCards = PluginSupervisor.shared.cards(for: .pluginsPage)
+        let pending = PluginSupervisor.shared.pendingCount
+        // Skip full view rebuild if declarative state is unchanged (preserves scroll position & zero CPU churn).
+        if faults == renderedFaultsCache &&
+           homeCards == renderedHomeCardsCache &&
+           pageCards == renderedPageCardsCache &&
+           pending == renderedPendingCountCache {
+            return
+        }
+        renderedFaultsCache = faults
+        renderedHomeCardsCache = homeCards
+        renderedPageCardsCache = pageCards
+        renderedPendingCountCache = pending
+
+        pluginActionBindings.removeAll()
+
+        // 1. Faulted plugin banners (circuit breaker tripped)
+        for v in pluginFaultStack.arrangedSubviews { pluginFaultStack.removeArrangedSubview(v); v.removeFromSuperview() }
+        for f in faults {
+            let icon = Theme.icon("exclamationmark.octagon.fill", size: 14)
+            icon.contentTintColor = .systemRed
+            let title = Theme.label("插件「\(f.pluginName)」已自动停用", size: 12.5, weight: .semibold, color: .systemRed)
+            let detail = Theme.label(f.reason, size: 11.5, color: .secondaryLabelColor)
+            detail.maximumNumberOfLines = 2
+            detail.lineBreakMode = .byWordWrapping
+            let btn = NSButton(title: "重启", target: self, action: #selector(handlePluginFaultRestart(_:)))
+            btn.bezelStyle = .rounded; btn.controlSize = .small
+            pluginActionBindings[ObjectIdentifier(btn)] = (f.pluginId, "__restart__")
+            let card = PanelSection(rows: [Theme.row([icon, title, Theme.spacer(), btn], spacing: 6), detail], spacing: 4)
+            pluginFaultStack.addArrangedSubview(card)
+            card.widthAnchor.constraint(equalTo: pluginFaultStack.widthAnchor).isActive = true
+        }
+        pluginFaultStack.isHidden = faults.isEmpty
+
+        // 2. Home-placed declarative plugin cards
+        for v in homePluginCardsStack.arrangedSubviews { homePluginCardsStack.removeArrangedSubview(v); v.removeFromSuperview() }
+        for c in homeCards {
+            let cardView = buildDeclarativePluginCard(c)
+            homePluginCardsStack.addArrangedSubview(cardView)
+            cardView.widthAnchor.constraint(equalTo: homePluginCardsStack.widthAnchor).isActive = true
+        }
+        homePluginCardsStack.isHidden = homeCards.isEmpty
+
+        // 3. Dedicated plugins subpage cards + pending count indicator
+        for v in pagePluginCardsStack.arrangedSubviews { pagePluginCardsStack.removeArrangedSubview(v); v.removeFromSuperview() }
+        if pageCards.isEmpty {
+            let hint = Theme.label(
+                pending > 0
+                    ? "发现 \(pending) 个待信任社区插件，请点击右上角「工具箱管理」审批启用。"
+                    : "暂无分配到此页的插件卡片。可在 Elden 工具箱 → 插件管理中添加社区插件。",
+                size: 12, color: .secondaryLabelColor
+            )
+            hint.maximumNumberOfLines = 3
+            hint.lineBreakMode = .byWordWrapping
+            let emptyCard = PanelSection(rows: [hint], spacing: 6)
+            pagePluginCardsStack.addArrangedSubview(emptyCard)
+            emptyCard.widthAnchor.constraint(equalTo: pagePluginCardsStack.widthAnchor).isActive = true
+        } else {
+            for c in pageCards {
+                let cardView = buildDeclarativePluginCard(c)
+                pagePluginCardsStack.addArrangedSubview(cardView)
+                cardView.widthAnchor.constraint(equalTo: pagePluginCardsStack.widthAnchor).isActive = true
+            }
+        }
+
+        let showNav = !pageCards.isEmpty || pending > 0
+        pluginsNavRow.isHidden = !showNav
+        if pending > 0 {
+            pluginsNavRow.detailText = "\(pending) 个待信任"
+            pluginsNavRow.detailColor = .systemOrange
+        } else if !pageCards.isEmpty {
+            pluginsNavRow.detailText = "\(pageCards.count) 个卡片"
+            pluginsNavRow.detailColor = .secondaryLabelColor
+        }
+        rebuildNavGrid()
+        resizePanel()
+    }
+
+    private func toneColor(_ tone: String?) -> NSColor {
+        switch tone {
+        case "green": return .systemGreen
+        case "orange": return .systemOrange
+        case "red": return .systemRed
+        case "blue": return .systemBlue
+        case "secondary": return .secondaryLabelColor
+        default: return .labelColor
+        }
+    }
+
+    private func buildDeclarativePluginCard(_ card: PluginSupervisor.RenderedPluginCard) -> PanelSection {
+        let headerIcon = Theme.icon(card.spec.symbol ?? "puzzlepiece.extension", size: 13)
+        headerIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        let titleLbl = Theme.label(card.spec.title, size: 12.5, weight: .semibold, color: .secondaryLabelColor)
+        var rows: [NSView] = [Theme.row([headerIcon, titleLbl, Theme.spacer()], spacing: 6)]
+
+        if let degraded = card.degradedNote, !degraded.isEmpty {
+            let warn = Theme.label(degraded, size: 11.5, color: .systemOrange)
+            warn.maximumNumberOfLines = 2
+            rows.append(warn)
+        }
+
+        for item in card.spec.items.prefix(12) {
+            let iconName = item.symbol ?? "circle.fill"
+            switch item.kind {
+            case "metric":
+                let icon = Theme.icon(iconName, size: 13)
+                icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+                let val = Theme.label(item.value ?? "—", size: 12.5, weight: .medium, color: toneColor(item.tone))
+                val.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
+                val.alignment = .right
+                rows.append(Theme.row([icon, Theme.label(item.title ?? "", size: 13), Theme.spacer(), val], spacing: 6))
+
+            case "toggle":
+                let sw = NSSwitch()
+                sw.state = (item.boolValue == true) ? .on : .off
+                sw.target = self
+                sw.action = #selector(handlePluginToggle(_:))
+                if let aid = item.id {
+                    pluginActionBindings[ObjectIdentifier(sw)] = (card.pluginId, aid)
+                }
+                let icon = Theme.icon(iconName, size: 13)
+                icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+                let top = Theme.row([icon, Theme.label(item.title ?? "", size: 13, weight: .medium), Theme.spacer(), sw], spacing: 6)
+                if let sub = item.subtitle, !sub.isEmpty {
+                    let subLbl = Theme.label(sub, size: 11.5, color: .secondaryLabelColor)
+                    subLbl.maximumNumberOfLines = 2
+                    let wrap = NSStackView(views: [subLbl])
+                    wrap.orientation = .horizontal
+                    wrap.edgeInsets = NSEdgeInsets(top: 0, left: 26, bottom: 0, right: 0)
+                    let box = NSStackView(views: [top, wrap])
+                    box.orientation = .vertical; box.alignment = .leading; box.spacing = 3
+                    top.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
+                    wrap.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
+                    rows.append(box)
+                } else {
+                    rows.append(top)
+                }
+
+            case "segmented":
+                let opts = Array((item.options ?? []).prefix(5))
+                if !opts.isEmpty {
+                    let seg = NSSegmentedControl(labels: opts, trackingMode: .selectOne, target: self, action: #selector(handlePluginSegmented(_:)))
+                    seg.selectedSegment = max(0, min(opts.count - 1, item.intValue ?? 0))
+                    if let aid = item.id {
+                        pluginActionBindings[ObjectIdentifier(seg)] = (card.pluginId, aid)
+                    }
+                    rows.append(controlRow(item.title ?? "", symbol: iconName, control: seg, action: #selector(handlePluginSegmented(_:))))
+                }
+
+            case "button":
+                let icon = Theme.icon(iconName, size: 13)
+                icon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+                let btn = NSButton(title: item.buttonTitle ?? "执行", target: self, action: #selector(handlePluginButton(_:)))
+                btn.bezelStyle = .rounded
+                btn.controlSize = .small
+                if let aid = item.id {
+                    pluginActionBindings[ObjectIdentifier(btn)] = (card.pluginId, aid)
+                }
+                rows.append(Theme.row([icon, Theme.label(item.title ?? "", size: 13), Theme.spacer(), btn], spacing: 6))
+
+            default: // "note"
+                let note = Theme.label(item.title ?? item.subtitle ?? "", size: 11.5, color: toneColor(item.tone ?? "secondary"))
+                note.maximumNumberOfLines = 2
+                note.lineBreakMode = .byWordWrapping
+                rows.append(note)
+            }
+        }
+        return PanelSection(rows: rows, spacing: 8)
+    }
+
+    @objc private func handlePluginToggle(_ sender: NSSwitch) {
+        guard let b = pluginActionBindings[ObjectIdentifier(sender)] else { return }
+        PluginSupervisor.shared.dispatchUIAction(pluginId: b.pluginId, actionId: b.actionId, value: sender.state == .on)
+    }
+
+    @objc private func handlePluginSegmented(_ sender: NSSegmentedControl) {
+        guard let b = pluginActionBindings[ObjectIdentifier(sender)] else { return }
+        PluginSupervisor.shared.dispatchUIAction(pluginId: b.pluginId, actionId: b.actionId, value: sender.selectedSegment)
+    }
+
+    @objc private func handlePluginButton(_ sender: NSButton) {
+        guard let b = pluginActionBindings[ObjectIdentifier(sender)] else { return }
+        PluginSupervisor.shared.dispatchUIAction(pluginId: b.pluginId, actionId: b.actionId, value: true)
+    }
+
+    @objc private func handlePluginFaultRestart(_ sender: NSButton) {
+        guard let b = pluginActionBindings[ObjectIdentifier(sender)] else { return }
+        PluginSupervisor.shared.resetFaultAndRestart(pluginId: b.pluginId)
     }
 
     private func refreshAppearancePage(with s: EldenSnapshot) {
@@ -2201,6 +2699,13 @@ final class StatusPopoverController: NSViewController {
             }
         }
         quickWakeSwitch.state = StatusPreferences.quickWake ? .on : .off
+        let layout = EldenPopoverLayout.load()
+        switch layout.parsedDensity {
+        case .auto: layoutDensitySeg.selectedSegment = 0
+        case .compact: layoutDensitySeg.selectedSegment = 1
+        case .comfortable: layoutDensitySeg.selectedSegment = 2
+        }
+        navColumnsSeg.selectedSegment = (layout.resolvedNavColumns == 1) ? 1 : 0
         let axOk = AXIsProcessTrusted()
         axStatusLabel.stringValue = axOk ? "已授权" : "未授权"
         axStatusLabel.textColor = axOk ? .systemGreen : .systemOrange
@@ -2273,6 +2778,7 @@ final class StatusPopoverController: NSViewController {
         let state = BootSwitchBackend.readState()
         bootSwitchState = state
         bootSwitchNavRow.isHidden = !state.available
+        rebuildNavGrid()
         guard state.available else { return }
         bootSwitchAndroidTile.isHidden = !state.haveAndroid
         bootSwitchLinuxTile.isHidden = !state.haveLinux
@@ -2435,6 +2941,7 @@ final class StatusPopoverController: NSViewController {
 
     func prepareToShow(from button: NSStatusBarButton) {
         anchorButton = button
+        applyPopoverLayout(EldenPopoverLayout.load())
         showPage(.home, animated: false)
         update(with: EldenSnapshot.collect())
         stack.scroll(.zero)
@@ -2442,12 +2949,17 @@ final class StatusPopoverController: NSViewController {
 
     private func resizePanel() {
         let content = stack.fittingSize
-        if stack.frame.size != content { stack.setFrameSize(content) }
-        var size = content
+        let fixedWidth = popoverLayout.resolvedWidth
+        let targetStackSize = NSSize(width: fixedWidth, height: content.height)
+        if stack.frame.size != targetStackSize { stack.setFrameSize(targetStackSize) }
+        var size = targetStackSize
         if let screen = anchorButton?.window?.screen ?? view.window?.screen ?? NSScreen.main {
             // Leave room for the popover arrow and margins below the menu bar.
-            size.height = min(content.height, max(1, screen.visibleFrame.height - 40))
+            size.height = min(content.height, max(1, screen.visibleFrame.height - 32))
         }
+        let needsScroll = content.height > size.height + 1
+        scroll.hasVerticalScroller = needsScroll
+        scroll.verticalScrollElasticity = needsScroll ? .automatic : .none
         if preferredContentSize != size {
             preferredContentSize = size
             if view.window == nil { view.setFrameSize(size) }
@@ -3812,6 +4324,22 @@ fileprivate struct MenuLayout {
         }
         return result
     }
+
+    /// Computes a worst-case stable width for the currently enabled menu bar fields so live digit
+    /// changes (e.g. 4.2W -> +24.8W) never resize statusItem.length and shift the anchored popover.
+    @MainActor func stableTitleWidth() -> CGFloat {
+        var sample = EldenSnapshot()
+        sample.percent = 100
+        sample.isCharging = true
+        sample.externalConnected = true
+        sample.packPowerW = 65.0
+        sample.systemInW = 65.0
+        sample.refreshHz = 165
+        sample.cpuTempC = 99
+        sample.batteryTempC = 99
+        sample.skinTempC = 99
+        return ceil(title(sample).size().width)
+    }
 }
 
 @MainActor
@@ -4678,6 +5206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var timer: Timer?
     private var globalMonitor: Any?
     private var localMonitor: Any?
+    private var resignKeyObserver: NSObjectProtocol?
     private var closing = false
     private var closingEventTime: TimeInterval = -1
     private var displaySleeping = false
@@ -4685,6 +5214,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let powerHold = PowerHold()
     private let preferences = StatusPreferences()
     private var barWidth: CGFloat = 0
+    private var pendingBarWidth: CGFloat?
+    private var lastPluginBarKey: String = ""
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var daemonSyncTasks: [DispatchWorkItem] = []
 
@@ -4733,6 +5264,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let btn = statusItem.button {
             btn.imagePosition = .imageLeading
             btn.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            btn.lineBreakMode = .byTruncatingTail
+            (btn.cell as? NSButtonCell)?.usesSingleLineMode = true
             preferences.changed = { [weak self] in
                 self?.barWidth = 0
                 self?.refresh()
@@ -4765,7 +5298,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             HelperSupervisor.shared, selector: #selector(HelperSupervisor.handleKeyboardRestartRequest(_:)),
             name: .init("org.elden.EldenKeyboard.requestRestart"), object: nil
         )
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(handleReloadLayout(_:)),
+            name: EldenPluginPaths.reloadLayoutNotificationName, object: nil
+        )
         HelperSupervisor.shared.startManagedKeyboardIfEligible(show: false)
+        PluginSupervisor.shared.telemetryProvider = { [weak self] in
+            self?.lastTelemetrySnapshot.toPluginDictionary() ?? EldenSnapshot.collect().toPluginDictionary()
+        }
+        PluginSupervisor.shared.onUIUpdated = { [weak self] in
+            guard let self else { return }
+            // NEVER call self.refresh() / broadcastTelemetry() or reset barWidth unconditionally here
+            // (prevents feedback loops and horizontal popover shifting while open).
+            self.panelVC.refreshPluginUI()
+            self.updateStatusBarTitleOnly()
+        }
+        PluginSupervisor.shared.start()
         let wsnc = NSWorkspace.shared.notificationCenter
         lifecycleObservers.append(wsnc.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification,
             object: nil, queue: .main) { [weak self] _ in
@@ -4831,6 +5379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         lifecycleObservers.removeAll()
         removePanelMonitors()
         DesktopController.shared.restore()
+        PluginSupervisor.shared.stopAll()
         HelperSupervisor.shared.stopAll()
         powerHold.stop()
         EldenLockManager.shared.stop()
@@ -4910,31 +5459,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         timer = t
     }
 
+    private var lastTelemetrySnapshot = EldenSnapshot()
+    private var lastKnownAxTrusted: Bool = AXIsProcessTrusted()
+
+    private func updateStatusBarTitleOnly() {
+        let s = lastTelemetrySnapshot
+        let fields = preferences.layout.visible
+        guard let btn = statusItem.button else { return }
+        let baseTitle = preferences.layout.title(s)
+        let pluginSegs = PluginSupervisor.shared.statusBarSegments
+        let title: NSAttributedString
+        if pluginSegs.isEmpty {
+            title = baseTitle
+        } else {
+            let combined = NSMutableAttributedString(attributedString: baseTitle)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+            ]
+            for (_, seg) in pluginSegs {
+                let text = seg.sanitizedText
+                if !text.isEmpty {
+                    combined.append(NSAttributedString(string: " · " + text, attributes: attrs))
+                }
+            }
+            title = combined
+        }
+        if !btn.attributedTitle.isEqual(to: title) { btn.attributedTitle = title }
+        let pluginKey = pluginSegs.map(\.pluginId).joined(separator: "|")
+        let pluginLayoutChanged = (pluginKey != lastPluginBarKey)
+        if pluginLayoutChanged { lastPluginBarKey = pluginKey }
+
+        // Pre-allocate worst-case width for built-in fields (+65.0W / 100% / 165Hz) plus actual plugin
+        // segment width so normal power fluctuations NEVER resize statusItem.length or shift the popover,
+        // while toggling a plugin status bar segment immediately expands/shrinks cleanly on a single line.
+        let baseStable = preferences.layout.stableTitleWidth()
+        let baseActual = ceil(baseTitle.size().width)
+        let extraPluginWidth = max(0, ceil(title.size().width) - baseActual)
+        let rawTarget = max(26, max(baseStable + extraPluginWidth, ceil(title.size().width)) + 16)
+        let quantizedTarget = ceil(rawTarget / 8.0) * 8.0
+
+        if barWidth == 0 || pluginLayoutChanged || quantizedTarget > barWidth {
+            barWidth = quantizedTarget
+            statusItem.length = quantizedTarget
+            pendingBarWidth = nil
+        } else if quantizedTarget < barWidth - 16 {
+            if popover.isShown {
+                pendingBarWidth = quantizedTarget
+            } else {
+                barWidth = quantizedTarget
+                statusItem.length = quantizedTarget
+                pendingBarWidth = nil
+            }
+        }
+        let description = fields.map { $0.value(s) }.joined(separator: "，")
+        btn.setAccessibilityLabel("Y700 状态中心，" + description)
+        btn.toolTip = description
+    }
+
     private func refresh() {
+        // If user just granted Accessibility in System Settings, immediately respawn hosted keyboard worker
+        // so its CGPreflightPostEventAccess() cache picks up the new grant on the first try.
+        let nowAxTrusted = AXIsProcessTrusted()
+        if !lastKnownAxTrusted && nowAxTrusted {
+            lastKnownAxTrusted = true
+            if HelperSupervisor.shared.kbdWorkerURL != nil {
+                HelperSupervisor.shared.handleKeyboardRestartRequest(
+                    Notification(name: NSNotification.Name("org.elden.EldenKeyboard.requestRestart"))
+                )
+            }
+        } else {
+            lastKnownAxTrusted = nowAxTrusted
+        }
+
         syncDisplayRefreshFromDaemon()
         let fields = preferences.layout.visible
         panelVC.checkAlwaysOn()
         DesktopController.shared.reconcile()
         let s = popover.isShown ? EldenSnapshot.collect() : EldenSnapshot.collectMenuBar(
             thermal: fields.contains(.cpu) || fields.contains(.skin))
-        if let btn = statusItem.button {
-            let title = preferences.layout.title(s)
-            if !btn.attributedTitle.isEqual(to:title) { btn.attributedTitle = title }
-            // Grow to fit the widest reading observed until the selection changes.
-            let width = max(26,ceil(title.size().width)+16)
-            if width > barWidth {
-                barWidth = width
-                statusItem.length = width
-            }
-            let description = fields.map { $0.value(s) }.joined(separator:"，")
-            btn.setAccessibilityLabel("Y700 状态中心，" + description)
-            btn.toolTip = description
-        }
+        lastTelemetrySnapshot = s
+        updateStatusBarTitleOnly()
         if preferences.isVisible { preferences.update(popover.isShown ? s : EldenSnapshot.collect()) }
         if SleepPreferences.shared.isVisible { SleepPreferences.shared.refresh() }
         if popover.isShown {
             panelVC.update(with: s)
         }
+        PluginSupervisor.shared.broadcastTelemetry(s.toPluginDictionary())
+    }
+
+    @objc private func handleReloadLayout(_ note: Notification) {
+        panelVC.reloadPopoverLayout()
     }
 
     @objc private func frontAppChanged(_ note: Notification) {
@@ -4974,6 +5588,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func removePanelMonitors() {
         if let m = globalMonitor { NSEvent.removeMonitor(m); globalMonitor = nil }
         if let m = localMonitor { NSEvent.removeMonitor(m); localMonitor = nil }
+        if let obs = resignKeyObserver { NotificationCenter.default.removeObserver(obs); resignKeyObserver = nil }
     }
 
     func popoverWillClose(_ notification: Notification) {
@@ -4987,6 +5602,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func popoverDidClose(_ notification: Notification) {
         closing = false
+        if let pending = pendingBarWidth {
+            pendingBarWidth = nil
+            barWidth = pending
+            statusItem.length = pending
+        }
         rescheduleTimer()
     }
 
@@ -4994,15 +5614,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         statusItem.button?.highlight(true)
     }
 
+    private func isPointInsidePopoverOrAnchor(_ screenPoint: NSPoint) -> Bool {
+        if let popFrame = panelVC.view.window?.frame, popFrame.contains(screenPoint) { return true }
+        if let btnWin = statusItem.button?.window, btnWin.frame.contains(screenPoint) { return true }
+        return false
+    }
+
     private func monitorPanel() {
         removePanelMonitors()
-        // Direct touch can arrive without a matching mouse down on the tablet.
-        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .directTouch]
-        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] event in
-            if event.type == .directTouch && !event.phase.contains(.began) && event.touches(matching: .began, in: nil).isEmpty { return }
-            self?.closePanel()
+        // Use standard click mask for global monitor (mixing .directTouch can suppress delivery on macOS 27.3).
+        let mouseClicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mouseClicks) { [weak self] _ in
+            guard let self, self.popover.isShown else { return }
+            if !self.isPointInsidePopoverOrAnchor(NSEvent.mouseLocation) {
+                self.closePanel()
+            }
         }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks.union(.keyDown)) { [weak self] event in
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: mouseClicks.union(.keyDown)) { [weak self] event in
             guard let self, self.popover.isShown else { return event }
             if event.type == .keyDown {
                 if event.keyCode == 53 {
@@ -5011,11 +5639,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
                 return event
             }
-            guard let window = event.window, window !== self.statusItem.button?.window,
-                  window !== self.panelVC.view.window, window.parent !== self.panelVC.view.window,
-                  window.level.rawValue < NSWindow.Level.popUpMenu.rawValue else { return event }
-            self.closePanel()
+            if let window = event.window {
+                if window === self.statusItem.button?.window ||
+                   window === self.panelVC.view.window ||
+                   window.parent === self.panelVC.view.window ||
+                   window.level.rawValue >= NSWindow.Level.popUpMenu.rawValue {
+                    return event
+                }
+                self.closePanel()
+                return event
+            }
+            // Click landed outside all EldenStatus windows (e.g. desktop wallpaper).
+            if !self.isPointInsidePopoverOrAnchor(NSEvent.mouseLocation) {
+                self.closePanel()
+            }
             return event
+        }
+        if let popWin = panelVC.view.window {
+            resignKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: popWin,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.popover.isShown else { return }
+                    // Keep open if an internal popup menu / NSPopUpButton dropdown is currently tracking.
+                    let hasPopup = NSApp.windows.contains {
+                        $0.isVisible && $0 !== popWin && $0.level.rawValue >= NSWindow.Level.popUpMenu.rawValue
+                    }
+                    if !hasPopup {
+                        self.closePanel()
+                    }
+                }
+            }
         }
     }
 
@@ -5025,10 +5681,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if sender is NSStatusBarButton, NSApp.currentEvent?.timestamp == closingEventTime { return }
         if popover.isShown { closePanel(); return }
         panelVC.prepareToShow(from: btn)
-        NSApp.activate()
+        // Explicit ignoringOtherApps activation ensures LSUIElement popover becomes key window so
+        // transient dismiss & didResignKey fire reliably when tapping outside on macOS 27.3.
+        NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
         guard popover.isShown else { return }
-        panelVC.view.window?.makeKey()
+        panelVC.view.window?.makeKeyAndOrderFront(nil)
         monitorPanel()
         rescheduleTimer()
     }
@@ -5065,7 +5723,9 @@ struct EldenStatusMain {
         let target = NSAppleEventDescriptor(bundleIdentifier: bundleId)
         guard let desc = target.aeDesc else { return "unknown" }
         var status = AEDeterminePermissionToAutomateTarget(desc, typeWildCard, typeWildCard, askUserIfNeeded)
-        if status == OSStatus(procNotFound) && bundleId == "com.apple.systemevents" {
+        // Only cold-launch System Events when explicitly requesting user consent; passive probes must stay <100ms
+        // so EldenToolbox's permission check never times out and misreports Accessibility as "unknown".
+        if askUserIfNeeded && status == OSStatus(procNotFound) && bundleId == "com.apple.systemevents" {
             ensureSystemEventsRunning()
             status = AEDeterminePermissionToAutomateTarget(desc, typeWildCard, typeWildCard, askUserIfNeeded)
         }

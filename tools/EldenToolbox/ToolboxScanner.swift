@@ -51,12 +51,18 @@ enum ToolboxScanner {
         guard fileExists(appBundlePath), isExecutable(executablePath) else { return nil }
         // Launch via LaunchServices (`open -n -g -W`) so macOS attributes TCC responsibility
         // strictly to the target app bundle instead of inheriting EldenToolbox as responsible parent.
-        let tmpPath = NSTemporaryDirectory() + "elden-probe-\(UUID().uuidString).json"
+        let tmpDir: String = {
+            let candidate = NSTemporaryDirectory()
+            // Avoid root-only /var/folders/zz/... when invoked via sudo/launchctl so LaunchServices child can write.
+            if candidate.contains("/var/folders/zz/") { return "/tmp/" }
+            return candidate.hasSuffix("/") ? candidate : candidate + "/"
+        }()
+        let tmpPath = tmpDir + "elden-probe-\(UUID().uuidString).json"
         defer { try? FileManager.default.removeItem(atPath: tmpPath) }
         let (openRc, _) = runCapture(
             "/usr/bin/open",
             ["-n", "-g", "-W", appBundlePath, "--args", "--probe-permissions-file", tmpPath],
-            timeoutSec: 3.5
+            timeoutSec: 6.0
         )
         if openRc == 0,
            let text = try? String(contentsOfFile: tmpPath, encoding: .utf8),
@@ -364,6 +370,14 @@ enum ToolboxScanner {
         let (rotDeg, rotLocked) = readRotationState()
         let (_, espOut) = runCapture("/usr/sbin/ioreg", ["-rc", "EldenEspDisk", "-d", "1"], timeoutSec: 1.5)
         let espReady = espOut.contains("EldenEspDisk")
+        let deviceIdentity: DeviceIdentityStatus
+        if espReady {
+            let (_, peOut) = runCapture("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], timeoutSec: 1.5)
+            deviceIdentity = DeviceIdentityInspector.evaluate(espLeaseReady: espReady, platformExpertOutput: peOut)
+        } else {
+            deviceIdentity = .notApplicable
+        }
+        let ensureOtaPath = resolveEnsureIdentityOtaPath(appBundleURL: Bundle.main.bundleURL)
 
         let osVer = ProcessInfo.processInfo.operatingSystemVersionString
         let restorePath = fileExists("/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh")
@@ -378,7 +392,9 @@ enum ToolboxScanner {
             espLeaseReady: espReady,
             toolkitScriptPath: installer(in: Bundle.main.bundleURL),
             blackboxScriptPath: Bundle.main.path(forResource: "collect_blackbox_logs", ofType: "sh"),
-            restoreAuthDbPath: restorePath
+            restoreAuthDbPath: restorePath,
+            deviceIdentity: deviceIdentity,
+            ensureIdentityOtaPath: ensureOtaPath
         )
 
         return ToolboxSnapshot(
@@ -654,6 +670,27 @@ enum ToolboxScanner {
         }
         let detail = admOut.isEmpty ? out.trimmingCharacters(in: .whitespacesAndNewlines) : admOut
         return (false, detail.isEmpty ? "重置旧授权记录失败。" : detail)
+    }
+
+    static func resolveEnsureIdentityOtaPath(appBundleURL: URL = Bundle.main.bundleURL) -> String? {
+        let candidates = [
+            "/usr/local/bin/elden-ota",
+            appBundleURL.appendingPathComponent(ComponentPackage.resources + "/EldenOta/elden-ota").path,
+        ]
+        for path in candidates where isExecutable(path) {
+            let (_, helpOut) = runCapture(path, ["--help"], timeoutSec: 2.0)
+            if helpOut.contains("ensure-identity") {
+                return path
+            }
+        }
+        return nil
+    }
+
+    static func ensureDeviceIdentity(otaPath: String) -> (Bool, String) {
+        guard isExecutable(otaPath), !otaPath.contains("'") else {
+            return (false, "找不到支持 ensure-identity 的 elden-ota 工具，请先在「组件与自启」页更新工具箱组件。")
+        }
+        return runAdminScript(shellCommand: "'\(otaPath)' ensure-identity")
     }
 
     static func runAdminScript(shellCommand: String) -> (Bool, String) {

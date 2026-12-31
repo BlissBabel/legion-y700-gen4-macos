@@ -5,6 +5,7 @@ import Foundation
 enum ToolboxSection: String, CaseIterable, Identifiable {
     case overview
     case permissions
+    case plugins
     case tools
     case diagnostics
     case hardware
@@ -15,6 +16,7 @@ enum ToolboxSection: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return "总览与引导"
         case .permissions: return "权限与授权"
+        case .plugins: return "插件管理"
         case .tools: return "组件与自启"
         case .diagnostics: return "系统与排障"
         case .hardware: return "我的设备"
@@ -25,6 +27,7 @@ enum ToolboxSection: String, CaseIterable, Identifiable {
         switch self {
         case .overview: return "square.grid.2x2"
         case .permissions: return "checkmark.shield"
+        case .plugins: return "puzzlepiece.extension"
         case .tools: return "shippingbox"
         case .diagnostics: return "wrench.and.screwdriver"
         case .hardware: return "ipad"
@@ -267,6 +270,42 @@ struct UnlockDaemonSnapshot: Decodable, Sendable {
     let username: String?
 }
 
+enum DeviceIdentityStatus: String, Sendable, Equatable {
+    case present
+    case missing
+    case notApplicable
+}
+
+enum DeviceIdentityInspector {
+    /// Inspect `ioreg -rd1 -c IOPlatformExpertDevice` output without root privileges.
+    /// DarwinLoader only publishes serial-number and mlb-serial-number when EFI/DARWIN/IDENTITY.BIN is valid.
+    static func evaluate(espLeaseReady: Bool, platformExpertOutput: String) -> DeviceIdentityStatus {
+        guard espLeaseReady else { return .notApplicable }
+        let serialPattern = #""IOPlatformSerialNumber"\s*=\s*"([^"]+)""#
+        guard let serialRange = platformExpertOutput.range(of: serialPattern, options: .regularExpression) else {
+            return .missing
+        }
+        let matched = String(platformExpertOutput[serialRange])
+        guard let eqIdx = matched.firstIndex(of: "="),
+              let firstQuote = matched[eqIdx...].firstIndex(of: "\""),
+              let lastQuote = matched.lastIndex(of: "\""),
+              lastQuote > firstQuote else {
+            return .missing
+        }
+        let serial = String(matched[matched.index(after: firstQuote)..<lastQuote])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if serial.count < 8 || serial.caseInsensitiveCompare("Unavailable") == .orderedSame {
+            return .missing
+        }
+
+        let mlbPattern = #""mlb-serial-number"\s*=\s*<[^>]+>"#
+        guard platformExpertOutput.range(of: mlbPattern, options: .regularExpression) != nil else {
+            return .missing
+        }
+        return .present
+    }
+}
+
 struct SystemHealthSnapshot: Sendable {
     let macOSVersion: String
     let sipSummary: String
@@ -277,6 +316,8 @@ struct SystemHealthSnapshot: Sendable {
     let toolkitScriptPath: String?
     let blackboxScriptPath: String?
     let restoreAuthDbPath: String?
+    var deviceIdentity: DeviceIdentityStatus = .notApplicable
+    var ensureIdentityOtaPath: String? = nil
 }
 
 struct ToolboxSnapshot: Sendable {

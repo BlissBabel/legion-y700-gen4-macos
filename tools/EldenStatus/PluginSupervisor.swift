@@ -1,0 +1,915 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Stage 3 Out-of-Process PluginSupervisor & Local Unix Domain Socket JSON-RPC Broker for EldenStatus.app.
+// - Zero in-process dlopen: community plugins run in isolated child processes.
+// - Local AF_UNIX socket (0600, current UID verified via getpeereid) + per-launch cryptographic token.
+// - Strict capability enforcement (telemetry.read, ui.statusbar, ui.card, ui.overlay, input.insert_text).
+// - 1.5s RPC action timeout with graceful UI degradation + 3 crashes / 60s circuit breaker.
+import AppKit
+import Carbon
+import Darwin
+import Foundation
+import Security
+
+/// Reusable rolling-window circuit breaker (3 unexpected exits within 60s -> faulted).
+struct PluginCircuitBreaker {
+    let maxCrashes: Int
+    let windowSeconds: TimeInterval
+    private var crashTimestamps: [TimeInterval] = []
+    private(set) var faulted: Bool = false
+
+    init(maxCrashes: Int = 3, windowSeconds: TimeInterval = 60.0) {
+        self.maxCrashes = maxCrashes
+        self.windowSeconds = windowSeconds
+    }
+
+    mutating func recordCrash(at now: TimeInterval) -> Bool {
+        crashTimestamps = crashTimestamps.filter { now - $0 <= windowSeconds }
+        crashTimestamps.append(now)
+        if crashTimestamps.count >= maxCrashes {
+            faulted = true
+            return true
+        }
+        return false
+    }
+
+    mutating func reset() {
+        crashTimestamps.removeAll()
+        faulted = false
+    }
+}
+
+/// Non-activating translucent HUD pill rendered by host on behalf of plugins with `ui.overlay`.
+@MainActor
+private final class PluginOverlayHUD {
+    static let shared = PluginOverlayHUD()
+    private var panel: NSPanel?
+    private var dismissTask: DispatchWorkItem?
+
+    func show(_ spec: EldenPluginOverlaySpec) {
+        guard !Self.isSessionLockedOrOffConsole() else { return }
+        dismissTask?.cancel()
+        if panel == nil {
+            let p = NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 260, height: 64),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            p.level = .statusBar
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = true
+            p.ignoresMouseEvents = true
+            p.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
+            panel = p
+        }
+        guard let panel else { return }
+        let vfx = NSVisualEffectView()
+        vfx.material = .hudWindow
+        vfx.blendingMode = .behindWindow
+        vfx.state = .active
+        vfx.wantsLayer = true
+        vfx.layer?.cornerRadius = 16
+        vfx.layer?.masksToBounds = true
+
+        let titleLbl = NSTextField(labelWithString: String(spec.title.prefix(48)))
+        titleLbl.font = .systemFont(ofSize: 14, weight: .semibold)
+        titleLbl.textColor = .labelColor
+
+        var textStackViews: [NSView] = [titleLbl]
+        if let sub = spec.subtitle, !sub.isEmpty {
+            let subLbl = NSTextField(labelWithString: String(sub.prefix(80)))
+            subLbl.font = .systemFont(ofSize: 11.5)
+            subLbl.textColor = .secondaryLabelColor
+            textStackViews.append(subLbl)
+        }
+        let textStack = NSStackView(views: textStackViews)
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 2
+
+        var rowViews: [NSView] = []
+        if let sym = spec.symbol, !sym.isEmpty,
+           let img = NSImage(systemSymbolName: sym, accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 20, weight: .medium)) {
+            img.isTemplate = true
+            let iv = NSImageView(image: img)
+            iv.contentTintColor = .controlAccentColor
+            rowViews.append(iv)
+        }
+        rowViews.append(textStack)
+        let row = NSStackView(views: rowViews)
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 10
+        row.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        vfx.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: vfx.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: vfx.trailingAnchor),
+            row.topAnchor.constraint(equalTo: vfx.topAnchor),
+            row.bottomAnchor.constraint(equalTo: vfx.bottomAnchor),
+        ])
+        panel.contentView = vfx
+        let fitting = row.fittingSize
+        let size = NSSize(width: max(180, min(360, fitting.width)), height: max(48, fitting.height))
+        if let screen = NSScreen.main ?? NSScreen.screens.first {
+            let vf = screen.visibleFrame
+            let origin = NSPoint(x: vf.midX - size.width / 2, y: vf.maxY - size.height - 56)
+            panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        }
+        panel.alphaValue = 1.0
+        panel.orderFrontRegardless()
+
+        let durationSec = Double(min(5000, max(500, spec.durationMs ?? 1800))) / 1000.0
+        let task = DispatchWorkItem { [weak self] in
+            self?.panel?.orderOut(nil)
+        }
+        dismissTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + durationSec, execute: task)
+    }
+
+    static func isSessionLockedOrOffConsole() -> Bool {
+        guard let s = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
+        let onConsole = (s[kCGSessionOnConsoleKey as String] as? Bool) ?? false
+        let loginDone = (s[kCGSessionLoginDoneKey as String] as? Bool) ?? false
+        let locked = (s["CGSSessionScreenIsLocked"] as? Bool) ?? false
+        return (!onConsole) || (!loginDone) || locked
+    }
+}
+
+/// Manages out-of-process plugin lifecycles, Unix Domain Socket broker, capability gating,
+/// and declarative UI state published to EldenStatus.
+@MainActor
+final class PluginSupervisor {
+    static let shared = PluginSupervisor()
+
+    struct RenderedPluginCard: Equatable {
+        let pluginId: String
+        let pluginName: String
+        let spec: EldenPluginCardSpec
+        let degradedNote: String?
+    }
+
+    struct FaultedPluginBanner: Equatable {
+        let pluginId: String
+        let pluginName: String
+        let reason: String
+    }
+
+    private final class ManagedPlugin {
+        let plugin: EldenDiscoveredPlugin
+        let capabilities: Set<EldenPluginCapability>
+        var process: Process?
+        var token: String = ""
+        var clientFD: Int32 = -1
+        var state: EldenPluginRuntimeState = .stopped
+        var breaker = PluginCircuitBreaker(maxCrashes: 3, windowSeconds: 60.0)
+        var faultReason: String?
+        var statusBarSegment: EldenPluginStatusBarSegment?
+        var cardSpec: EldenPluginCardSpec?
+        var degradedNote: String?
+        var lastHeartbeatAt: TimeInterval?
+        var pendingActionTimers: [String: DispatchWorkItem] = [:]
+        var intentionallyStopped = false
+
+        init(plugin: EldenDiscoveredPlugin) {
+            self.plugin = plugin
+            self.capabilities = Set(plugin.manifest.parsedCapabilities)
+        }
+    }
+
+    /// Callback invoked on main actor whenever plugin UI (status bar / cards / fault banners) updates.
+    var onUIUpdated: (() -> Void)?
+
+    /// Provider returning latest host telemetry JSON dictionary without re-polling IOKit.
+    var telemetryProvider: (() -> [String: Any])?
+
+    /// Custom directory overrides for unit testing.
+    var builtinDirOverride: URL?
+    var adminDirOverride: URL?
+    var userDirOverride: URL?
+    var trustStateFileOverride: URL?
+    var runtimeSnapshotFileOverride: URL?
+    var socketURLOverride: URL?
+
+    private var listenFD: Int32 = -1
+    private var acceptSource: DispatchSourceRead?
+    private var clientSources: [Int32: DispatchSourceRead] = [:]
+    private var clientBuffers: [Int32: Data] = [:]
+    private var clientPluginByFD: [Int32: String] = [:]
+    private var managed: [String: ManagedPlugin] = [:]
+    private var discoveredAll: [EldenDiscoveredPlugin] = []
+    private var started = false
+    private var pendingUIUpdateWork: DispatchWorkItem?
+    private var pendingSnapshotWork: DispatchWorkItem?
+    private let socketQueue = DispatchQueue(label: "org.elden.PluginBroker", qos: .utility)
+
+    var socketURL: URL { socketURLOverride ?? EldenPluginPaths.brokerSocketFile }
+    private var trustFileURL: URL { trustStateFileOverride ?? EldenPluginPaths.trustStateFile }
+    private var runtimeFileURL: URL { runtimeSnapshotFileOverride ?? EldenPluginPaths.runtimeSnapshotFile }
+
+    // MARK: - Public UI Queries
+
+    var statusBarSegments: [(pluginId: String, segment: EldenPluginStatusBarSegment)] {
+        managed.values
+            .filter { $0.state == .running && $0.capabilities.contains(.uiStatusbar) }
+            .sorted { $0.plugin.id < $1.plugin.id }
+            .compactMap { m in
+                guard let seg = m.statusBarSegment, !seg.sanitizedText.isEmpty else { return nil }
+                return (m.plugin.id, seg)
+            }
+    }
+
+    func cards(for placement: EldenPluginPlacement) -> [RenderedPluginCard] {
+        managed.values
+            .filter { $0.state == .running && $0.capabilities.contains(.uiCard) }
+            .sorted { $0.plugin.id < $1.plugin.id }
+            .compactMap { m in
+                guard let spec = m.cardSpec, spec.resolvedPlacement == placement else { return nil }
+                return RenderedPluginCard(
+                    pluginId: m.plugin.id,
+                    pluginName: m.plugin.manifest.name,
+                    spec: spec,
+                    degradedNote: m.degradedNote
+                )
+            }
+    }
+
+    var faultedBanners: [FaultedPluginBanner] {
+        managed.values
+            .filter { $0.state == .faulted }
+            .sorted { $0.plugin.id < $1.plugin.id }
+            .map {
+                FaultedPluginBanner(
+                    pluginId: $0.plugin.id,
+                    pluginName: $0.plugin.manifest.name,
+                    reason: $0.faultReason ?? "插件多次异常已自动停用"
+                )
+            }
+    }
+
+    var pendingCount: Int {
+        let store = EldenPluginTrustStore.load(from: trustFileURL)
+        return discoveredAll.filter { store.effectiveTrust(for: $0).trust == .pending }.count
+    }
+
+    // MARK: - Lifecycle
+
+    func start() {
+        guard !started else { return }
+        started = true
+        // Never allow a dying plugin socket to terminate the host via SIGPIPE.
+        Darwin.signal(SIGPIPE, SIG_IGN)
+        ensurePluginDirectories()
+        startSocketServer()
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleReloadNotification(_:)),
+            name: EldenPluginPaths.reloadNotificationName,
+            object: nil
+        )
+        reloadPlugins()
+    }
+
+    func stopAll() {
+        started = false
+        pendingUIUpdateWork?.cancel()
+        pendingUIUpdateWork = nil
+        pendingSnapshotWork?.cancel()
+        pendingSnapshotWork = nil
+        DistributedNotificationCenter.default().removeObserver(
+            self, name: EldenPluginPaths.reloadNotificationName, object: nil
+        )
+        for m in managed.values {
+            stopManagedPlugin(m, clearUI: true)
+        }
+        managed.removeAll()
+        stopSocketServer()
+    }
+
+    /// Coalesces rapid plugin UI pushes so a chatty plugin can never starve MainActor or stall scrolling.
+    private func scheduleUIUpdate(immediate: Bool = false) {
+        if immediate {
+            pendingUIUpdateWork?.cancel()
+            pendingUIUpdateWork = nil
+            onUIUpdated?()
+            return
+        }
+        guard pendingUIUpdateWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingUIUpdateWork = nil
+            self.onUIUpdated?()
+        }
+        pendingUIUpdateWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    private func scheduleRuntimeSnapshot(immediate: Bool = false) {
+        if immediate {
+            pendingSnapshotWork?.cancel()
+            pendingSnapshotWork = nil
+            writeRuntimeSnapshot()
+            return
+        }
+        guard pendingSnapshotWork == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingSnapshotWork = nil
+            self.writeRuntimeSnapshot()
+        }
+        pendingSnapshotWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    @objc private func handleReloadNotification(_ note: Notification) {
+        reloadPlugins()
+    }
+
+    func reloadPlugins() {
+        let discovered = EldenPluginDiscovery.discoverAll(
+            builtinDir: builtinDirOverride ?? EldenPluginPaths.builtinPluginsDir,
+            adminDir: adminDirOverride ?? EldenPluginPaths.adminPluginsDir,
+            userDir: userDirOverride ?? EldenPluginPaths.userPluginsDir
+        )
+        discoveredAll = discovered
+        let store = EldenPluginTrustStore.load(from: trustFileURL)
+        let activeIds = Set(discovered.map(\.id))
+
+        // Stop plugins removed from disk.
+        for (id, m) in managed where !activeIds.contains(id) {
+            stopManagedPlugin(m, clearUI: true)
+            managed.removeValue(forKey: id)
+        }
+
+        for plugin in discovered {
+            let eval = store.effectiveTrust(for: plugin)
+            let existing = managed[plugin.id]
+
+            // If manifest/entrypoint changed, restart cleanly under new validation.
+            if let ex = existing, ex.plugin.manifestDigest != plugin.manifestDigest {
+                stopManagedPlugin(ex, clearUI: true)
+                managed.removeValue(forKey: plugin.id)
+            }
+
+            let entry = managed[plugin.id] ?? ManagedPlugin(plugin: plugin)
+            managed[plugin.id] = entry
+
+            if eval.trust != .approved {
+                stopManagedPlugin(entry, clearUI: true)
+                entry.state = .pendingApproval
+                entry.faultReason = eval.reason
+                continue
+            }
+            if !eval.enabled {
+                stopManagedPlugin(entry, clearUI: true)
+                entry.state = .disabled
+                entry.faultReason = nil
+                entry.breaker.reset()
+                continue
+            }
+
+            // Approved and enabled: reset fault only if user explicitly reloaded after toggling,
+            // or launch if currently stopped.
+            if entry.state == .faulted {
+                // Keep faulted until explicitly reset via resetFault(pluginId:) or disabled->enabled.
+                continue
+            }
+            if entry.process?.isRunning != true {
+                spawnPlugin(entry)
+            }
+        }
+        scheduleRuntimeSnapshot(immediate: true)
+        scheduleUIUpdate(immediate: true)
+    }
+
+    func resetFaultAndRestart(pluginId: String) {
+        guard let entry = managed[pluginId] else { return }
+        entry.breaker.reset()
+        entry.faultReason = nil
+        entry.degradedNote = nil
+        entry.state = .stopped
+        reloadPlugins()
+    }
+
+    /// Sends a user interaction from a declarative UI widget (`ui.card`) to the plugin with a 1.5s timeout.
+    func dispatchUIAction(pluginId: String, actionId: String, value: Any?) {
+        guard let entry = managed[pluginId], entry.state == .running, entry.clientFD >= 0 else { return }
+        let reqId = UUID().uuidString
+        var params: [String: Any] = ["action_id": actionId]
+        if let v = value { params["value"] = v }
+        let msg: [String: Any] = [
+            "id": reqId,
+            "event": "ui.action",
+            "params": params,
+        ]
+        sendJSON(msg, to: entry.clientFD)
+
+        // 1.5s timeout: gracefully degrade card status without ever blocking host UI.
+        let timer = DispatchWorkItem { [weak self, weak entry] in
+            guard let self, let entry else { return }
+            guard entry.pendingActionTimers.removeValue(forKey: reqId) != nil else { return }
+            entry.degradedNote = "插件响应超时（>1.5s），已降级占位"
+            self.scheduleUIUpdate()
+        }
+        entry.pendingActionTimers[reqId] = timer
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: timer)
+    }
+
+    /// Broadcasts latest telemetry snapshot to connected plugins that declared `telemetry.read`.
+    func broadcastTelemetry(_ snapshotDict: [String: Any]) {
+        let payload: [String: Any] = ["event": "telemetry.update", "params": snapshotDict]
+        for entry in managed.values where entry.state == .running && entry.clientFD >= 0 && entry.capabilities.contains(.telemetryRead) {
+            sendJSON(payload, to: entry.clientFD)
+        }
+    }
+
+    // MARK: - Subprocess Management
+
+    private func ensurePluginDirectories() {
+        try? FileManager.default.createDirectory(at: EldenPluginPaths.userPluginsDir, withIntermediateDirectories: true)
+    }
+
+    private func randomTokenHex() -> String {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func spawnPlugin(_ entry: ManagedPlugin) {
+        stopManagedPlugin(entry, clearUI: false)
+        entry.intentionallyStopped = false
+        entry.token = randomTokenHex()
+        entry.degradedNote = nil
+        entry.faultReason = nil
+
+        let proc = Process()
+        proc.executableURL = entry.plugin.entrypointURL
+        proc.arguments = entry.plugin.manifest.args ?? []
+        proc.currentDirectoryURL = entry.plugin.directoryURL
+
+        var env = ProcessInfo.processInfo.environment
+        env["ELDEN_BROKER_SOCK"] = socketURL.path
+        env["ELDEN_PLUGIN_ID"] = entry.plugin.id
+        env["ELDEN_PLUGIN_TOKEN"] = entry.token
+        env["ELDEN_PLUGIN_DIR"] = entry.plugin.directoryURL.path
+        env["ELDEN_HOST_PID"] = String(getpid())
+        proc.environment = env
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+
+        proc.terminationHandler = { [weak self, weak entry] terminated in
+            Task { @MainActor in
+                guard let self, let entry, entry.process === terminated else { return }
+                entry.process = nil
+                self.closeClientFD(entry.clientFD)
+                entry.clientFD = -1
+                for (_, t) in entry.pendingActionTimers { t.cancel() }
+                entry.pendingActionTimers.removeAll()
+
+                if entry.intentionallyStopped {
+                    entry.state = .stopped
+                    self.scheduleRuntimeSnapshot()
+                    self.scheduleUIUpdate()
+                    return
+                }
+
+                let now = ProcessInfo.processInfo.systemUptime
+                let tripped = entry.breaker.recordCrash(at: now)
+                if tripped {
+                    entry.state = .faulted
+                    entry.statusBarSegment = nil
+                    entry.cardSpec = nil
+                    entry.faultReason = "60 秒内异常退出达到 3 次（退出码 \(terminated.terminationStatus)），已自动熔断停用"
+                    NSLog("[PluginSupervisor] plugin %@ faulted: %@", entry.plugin.id, entry.faultReason ?? "")
+                } else {
+                    entry.state = .stopped
+                    entry.degradedNote = "插件异常退出，正在重试…"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self, weak entry] in
+                        guard let self, let entry, self.started, !entry.intentionallyStopped, !entry.breaker.faulted else { return }
+                        if entry.process?.isRunning != true {
+                            self.spawnPlugin(entry)
+                        }
+                    }
+                }
+                self.scheduleRuntimeSnapshot()
+                self.scheduleUIUpdate()
+            }
+        }
+
+        do {
+            try proc.run()
+            entry.process = proc
+            entry.state = .running
+            entry.lastHeartbeatAt = Date().timeIntervalSince1970
+        } catch {
+            entry.state = .faulted
+            entry.faultReason = "启动失败：\(error.localizedDescription)"
+            NSLog("[PluginSupervisor] failed to launch %@: %@", entry.plugin.id, error.localizedDescription)
+        }
+    }
+
+    private func stopManagedPlugin(_ entry: ManagedPlugin, clearUI: Bool) {
+        entry.intentionallyStopped = true
+        for (_, t) in entry.pendingActionTimers { t.cancel() }
+        entry.pendingActionTimers.removeAll()
+        if entry.clientFD >= 0 {
+            closeClientFD(entry.clientFD)
+            entry.clientFD = -1
+        }
+        if let proc = entry.process {
+            entry.process = nil
+            if proc.isRunning { proc.terminate() }
+        }
+        if clearUI {
+            entry.statusBarSegment = nil
+            entry.cardSpec = nil
+            entry.degradedNote = nil
+        }
+    }
+
+    // MARK: - Local Unix Domain Socket Server (0600, Current UID Only)
+
+    private func startSocketServer() {
+        stopSocketServer()
+        let path = socketURL.path
+        try? FileManager.default.createDirectory(at: socketURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        unlink(path)
+
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            NSLog("[PluginSupervisor] socket() failed: %d", errno)
+            return
+        }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
+        guard path.utf8.count <= maxLen else {
+            Darwin.close(fd)
+            NSLog("[PluginSupervisor] socket path too long: %@", path)
+            return
+        }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: maxLen + 1) { dst in
+                _ = strncpy(dst, path, maxLen)
+                dst[maxLen] = 0
+            }
+        }
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bindRC == 0 else {
+            NSLog("[PluginSupervisor] bind(%@) failed: %d", path, errno)
+            Darwin.close(fd)
+            return
+        }
+        // Strictly restrict socket permissions to owner-only (0600).
+        chmod(path, 0o600)
+        guard Darwin.listen(fd, 16) == 0 else {
+            NSLog("[PluginSupervisor] listen() failed: %d", errno)
+            Darwin.close(fd)
+            unlink(path)
+            return
+        }
+        _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+        listenFD = fd
+
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: socketQueue)
+        src.setEventHandler { [weak self] in
+            self?.acceptPendingClients()
+        }
+        src.setCancelHandler {
+            Darwin.close(fd)
+        }
+        acceptSource = src
+        src.resume()
+    }
+
+    private func stopSocketServer() {
+        for fd in Array(clientSources.keys) {
+            closeClientFD(fd)
+        }
+        if let src = acceptSource {
+            acceptSource = nil
+            src.cancel()
+        }
+        listenFD = -1
+        unlink(socketURL.path)
+    }
+
+    nonisolated private func acceptPendingClients() {
+        Task { @MainActor in
+            guard self.listenFD >= 0 else { return }
+            while true {
+                var clientAddr = sockaddr_un()
+                var addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+                let cfd = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.accept(self.listenFD, sa, &addrLen)
+                    }
+                }
+                if cfd < 0 { break }
+                // Enforce current-UID peer identity via kernel getpeereid.
+                var peerUID: uid_t = uid_t.max
+                var peerGID: gid_t = gid_t.max
+                guard Darwin.getpeereid(cfd, &peerUID, &peerGID) == 0, peerUID == getuid() else {
+                    Darwin.close(cfd)
+                    continue
+                }
+                var noSigPipe: Int32 = 1
+                _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                _ = fcntl(cfd, F_SETFL, O_NONBLOCK)
+                self.attachClientFD(cfd)
+            }
+        }
+    }
+
+    private func attachClientFD(_ cfd: Int32) {
+        clientBuffers[cfd] = Data()
+        let src = DispatchSource.makeReadSource(fileDescriptor: cfd, queue: socketQueue)
+        src.setEventHandler { [weak self] in
+            var buf = [UInt8](repeating: 0, count: 4096)
+            let n = Darwin.read(cfd, &buf, buf.count)
+            if n <= 0 {
+                Task { @MainActor in self?.closeClientFD(cfd) }
+                return
+            }
+            let chunk = Data(buf[0..<n])
+            Task { @MainActor in self?.consumeClientData(chunk, fd: cfd) }
+        }
+        src.setCancelHandler {
+            Darwin.close(cfd)
+        }
+        clientSources[cfd] = src
+        src.resume()
+    }
+
+    private func closeClientFD(_ fd: Int32) {
+        guard fd >= 0 else { return }
+        clientBuffers.removeValue(forKey: fd)
+        if let pid = clientPluginByFD.removeValue(forKey: fd), let entry = managed[pid], entry.clientFD == fd {
+            entry.clientFD = -1
+        }
+        if let src = clientSources.removeValue(forKey: fd) {
+            src.cancel()
+        }
+    }
+
+    private func consumeClientData(_ chunk: Data, fd: Int32) {
+        guard var buf = clientBuffers[fd] else { return }
+        buf.append(chunk)
+        // Guard against unbounded line flood from buggy plugin (64 KiB cap).
+        if buf.count > 65_536 {
+            closeClientFD(fd)
+            return
+        }
+        while let nl = buf.firstIndex(of: 0x0A) {
+            let lineData = buf.subdata(in: buf.startIndex..<nl)
+            buf.removeSubrange(buf.startIndex...nl)
+            if !lineData.isEmpty {
+                handleLine(lineData, fd: fd)
+            }
+        }
+        clientBuffers[fd] = buf
+    }
+
+    private func sendJSON(_ obj: [String: Any], to fd: Int32) {
+        guard fd >= 0,
+              var data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+        data.append(0x0A)
+        let written = data.withUnsafeBytes { raw -> ssize_t in
+            guard let base = raw.baseAddress else { return -1 }
+            return Darwin.write(fd, base, data.count)
+        }
+        if written < 0 && (errno == EPIPE || errno == ECONNRESET || errno == EBADF) {
+            closeClientFD(fd)
+        }
+    }
+
+    private func reply(id: String?, ok: Bool, result: Any? = nil, error: String? = nil, to fd: Int32) {
+        var resp: [String: Any] = ["ok": ok]
+        if let id { resp["id"] = id }
+        if let result { resp["result"] = result }
+        if let error { resp["error"] = error }
+        sendJSON(resp, to: fd)
+    }
+
+    private func handleLine(_ data: Data, fd: Int32) {
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            reply(id: nil, ok: false, error: "invalid_json", to: fd)
+            return
+        }
+        let reqId = obj["id"] as? String
+
+        // Handle plugin acknowledgement to host-initiated `ui.action` (clears 1.5s timeout).
+        if obj["method"] == nil, let reqId, let pluginId = clientPluginByFD[fd], let entry = managed[pluginId] {
+            if let timer = entry.pendingActionTimers.removeValue(forKey: reqId) {
+                timer.cancel()
+                let hadDegraded = (entry.degradedNote != nil)
+                entry.degradedNote = nil
+                entry.lastHeartbeatAt = Date().timeIntervalSince1970
+                if hadDegraded { scheduleUIUpdate() }
+            }
+            return
+        }
+
+        guard let method = obj["method"] as? String else {
+            reply(id: reqId, ok: false, error: "missing_method", to: fd)
+            return
+        }
+        let params = (obj["params"] as? [String: Any]) ?? [:]
+
+        // 1. Handshake authentication (`hello`)
+        if method == "hello" {
+            guard let pluginId = params["plugin_id"] as? String,
+                  let token = params["token"] as? String,
+                  let entry = managed[pluginId],
+                  !entry.token.isEmpty,
+                  Self.constantTimeEquals(entry.token, token) else {
+                reply(id: reqId, ok: false, error: "unauthorized", to: fd)
+                closeClientFD(fd)
+                return
+            }
+            if entry.clientFD >= 0 && entry.clientFD != fd {
+                closeClientFD(entry.clientFD)
+            }
+            entry.clientFD = fd
+            entry.lastHeartbeatAt = Date().timeIntervalSince1970
+            clientPluginByFD[fd] = pluginId
+            reply(id: reqId, ok: true, result: [
+                "host_version": "2.4.0",
+                "capabilities": entry.capabilities.map(\.rawValue).sorted(),
+            ], to: fd)
+            scheduleRuntimeSnapshot()
+            return
+        }
+
+        // All subsequent calls MUST belong to an authenticated plugin session.
+        guard let pluginId = clientPluginByFD[fd], let entry = managed[pluginId] else {
+            reply(id: reqId, ok: false, error: "not_authenticated", to: fd)
+            return
+        }
+        entry.lastHeartbeatAt = Date().timeIntervalSince1970
+
+        switch method {
+        case "telemetry.get":
+            guard entry.capabilities.contains(.telemetryRead) else {
+                reply(id: reqId, ok: false, error: "capability_denied:telemetry.read", to: fd)
+                return
+            }
+            let snap = telemetryProvider?() ?? [:]
+            reply(id: reqId, ok: true, result: snap, to: fd)
+
+        case "ui.statusbar.set":
+            guard entry.capabilities.contains(.uiStatusbar) else {
+                reply(id: reqId, ok: false, error: "capability_denied:ui.statusbar", to: fd)
+                return
+            }
+            let newSeg: EldenPluginStatusBarSegment?
+            if let text = params["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let sym = params["symbol"] as? String
+                newSeg = EldenPluginStatusBarSegment(text: text, symbol: sym)
+            } else {
+                newSeg = nil
+            }
+            if entry.statusBarSegment != newSeg {
+                entry.statusBarSegment = newSeg
+                scheduleRuntimeSnapshot()
+                scheduleUIUpdate()
+            }
+            reply(id: reqId, ok: true, to: fd)
+
+        case "ui.card.set":
+            guard entry.capabilities.contains(.uiCard) else {
+                reply(id: reqId, ok: false, error: "capability_denied:ui.card", to: fd)
+                return
+            }
+            let newSpec: EldenPluginCardSpec?
+            if params.isEmpty {
+                newSpec = nil
+            } else if let pData = try? JSONSerialization.data(withJSONObject: params),
+                      let spec = try? JSONDecoder().decode(EldenPluginCardSpec.self, from: pData) {
+                newSpec = spec
+            } else {
+                reply(id: reqId, ok: false, error: "invalid_card_schema", to: fd)
+                return
+            }
+            let changed = (entry.cardSpec != newSpec) || (entry.degradedNote != nil)
+            entry.cardSpec = newSpec
+            entry.degradedNote = nil
+            if changed {
+                scheduleRuntimeSnapshot()
+                scheduleUIUpdate()
+            }
+            reply(id: reqId, ok: true, to: fd)
+
+        case "ui.overlay.show":
+            guard entry.capabilities.contains(.uiOverlay) else {
+                reply(id: reqId, ok: false, error: "capability_denied:ui.overlay", to: fd)
+                return
+            }
+            if let pData = try? JSONSerialization.data(withJSONObject: params),
+               let spec = try? JSONDecoder().decode(EldenPluginOverlaySpec.self, from: pData) {
+                PluginOverlayHUD.shared.show(spec)
+                reply(id: reqId, ok: true, to: fd)
+            } else {
+                reply(id: reqId, ok: false, error: "invalid_overlay_schema", to: fd)
+            }
+
+        case "input.insert_text":
+            guard entry.capabilities.contains(.inputInsertText) else {
+                reply(id: reqId, ok: false, error: "capability_denied:input.insert_text", to: fd)
+                return
+            }
+            guard let rawText = params["text"] as? String else {
+                reply(id: reqId, ok: false, error: "missing_text", to: fd)
+                return
+            }
+            let sessionLocked = PluginOverlayHUD.isSessionLockedOrOffConsole()
+            let secureInput = IsSecureEventInputEnabled()
+            switch EldenPluginInputGate.sanitizeAndValidate(
+                text: rawText,
+                sessionOnConsole: !sessionLocked,
+                screenLocked: sessionLocked,
+                secureEventInputEnabled: secureInput
+            ) {
+            case .failure(let err):
+                reply(id: reqId, ok: false, error: err.code, to: fd)
+            case .success(let cleaned):
+                guard AXIsProcessTrusted() || CGPreflightPostEventAccess() else {
+                    reply(id: reqId, ok: false, error: "host_missing_accessibility", to: fd)
+                    return
+                }
+                Self.postPlainUnicodeText(cleaned)
+                reply(id: reqId, ok: true, result: ["inserted_chars": cleaned.count], to: fd)
+            }
+
+        default:
+            reply(id: reqId, ok: false, error: "unknown_method", to: fd)
+        }
+    }
+
+    private static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8), bb = Array(b.utf8)
+        guard ab.count == bb.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count { diff |= ab[i] ^ bb[i] }
+        return diff == 0
+    }
+
+    /// Inserts plain Unicode characters without any Cmd/Ctrl/Option modifiers.
+    private static func postPlainUnicodeText(_ text: String) {
+        let utf16 = Array(text.utf16)
+        guard !utf16.isEmpty else { return }
+        let src = CGEventSource(stateID: .hidSystemState)
+        // Chunk in <= 16 UTF-16 code units per CGEvent for broad app compatibility.
+        var offset = 0
+        while offset < utf16.count {
+            let end = min(utf16.count, offset + 16)
+            var slice = Array(utf16[offset..<end])
+            if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+               let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                down.flags = []
+                up.flags = []
+                down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+                up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+            }
+            offset = end
+        }
+    }
+
+    // MARK: - Runtime Snapshot Persistence (for EldenToolbox UI)
+
+    private func writeRuntimeSnapshot() {
+        var entries: [String: EldenPluginRuntimeEntry] = [:]
+        for plugin in discoveredAll {
+            if let m = managed[plugin.id] {
+                entries[plugin.id] = EldenPluginRuntimeEntry(
+                    id: plugin.id,
+                    state: m.state,
+                    pid: m.process?.isRunning == true ? m.process?.processIdentifier : nil,
+                    faultReason: m.faultReason,
+                    statusBarText: m.statusBarSegment?.sanitizedText,
+                    cardTitle: m.cardSpec?.title,
+                    lastHeartbeatAt: m.lastHeartbeatAt
+                )
+            }
+        }
+        let snap = EldenPluginRuntimeSnapshot(
+            updatedAt: Date().timeIntervalSince1970,
+            socketPath: socketURL.path,
+            plugins: entries
+        )
+        let dir = runtimeFileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(snap) {
+            try? data.write(to: runtimeFileURL, options: .atomic)
+        }
+    }
+}
