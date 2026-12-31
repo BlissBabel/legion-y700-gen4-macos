@@ -34,9 +34,9 @@ for p in [PowerPreset.eco,.balanced,.performance] {
     assert(run(sample(50,.nan),40) == PowerPreset.eco.limits(2))
     var lp=PowerCurve()
     assert(lp.evaluate(p,sample(),low:true,now:41).0==PowerPreset.eco.limits(0))
-    // Display-off keep-alive clamps ALL presets to lowest verified eco ceiling and restores immediately on wake.
+    // Display-off keep-alive clamps ALL presets to verified low dark-screen OPPs (0.96/1.21 GHz, GPU 160 MHz, interactive_floor=0) and restores immediately on wake.
     let dark = lp.evaluate(p,sample(),low:false,now:42,displayOn:false)
-    assert(dark.0 == PowerPreset.eco.limits(2) && dark.1 == "息屏节能")
+    assert(dark.0 == PowerPreset.darkScreenLimits && dark.0.interactiveFloorMode == 0 && dark.1 == "息屏节能")
     assert(lp.evaluate(p,sample(),low:false,now:43,displayOn:true).0 == normal)
     print(p, "PASS thresholds, cooldown, GPU, pressure, sensor loss, low power")
 }
@@ -57,7 +57,7 @@ do {
         }))
         assert(writes == 2)
     }
-    assert(c.evaluate(.eco,cold,low:false,now:22,displayOn:false).0 == PowerPreset.eco.limits(2))
+    assert(c.evaluate(.eco,cold,low:false,now:22,displayOn:false).0 == PowerPreset.darkScreenLimits)
     assert(c.evaluate(.eco,cold,low:true,now:24).0 == saver)
     assert(c.evaluate(.eco,cold,low:false,now:26).0 == interactive)
     assert(c.evaluate(.eco,sample(64),low:false,now:28).0 == ClockLimits(1996800,2246400,525))
@@ -127,9 +127,10 @@ do {
         "kern.erhai_cpu.cap0_khz","kern.erhai_cpu.cap1_khz","machdep.sm8750_gpu_max_mhz",
         ClockLimits.thermalProfileKey,ClockLimits.allClustersKey,
         ClockLimits.min0Key,ClockLimits.min1Key,ClockLimits.downRateLimitKey,
+        ClockLimits.interactiveFloorKey,
         ClockLimits.gpuMinKey,ClockLimits.gpuBusyTargetKey,
     ]
-    var caps = Dictionary(uniqueKeysWithValues: zip(keys,[Int32(3072000),3801600,967,0,0,0,0,1000,0,750]))
+    var caps = Dictionary(uniqueKeysWithValues: zip(keys,[Int32(3072000),3801600,967,0,0,0,0,1000,1,0,750]))
     var writes = 0
     var c = PowerCurve()
     let free = PowerPreset.performance.limits(0)
@@ -137,6 +138,7 @@ do {
         "kern.erhai_cpu.cap0_khz": 0, "kern.erhai_cpu.cap1_khz": 0, "machdep.sm8750_gpu_max_mhz": 0,
         ClockLimits.thermalProfileKey: 1, ClockLimits.allClustersKey: 1,
         ClockLimits.min0Key: 1785600, ClockLimits.min1Key: 2246400, ClockLimits.downRateLimitKey: 20000,
+        ClockLimits.interactiveFloorKey: 1,
         ClockLimits.gpuMinKey: 525, ClockLimits.gpuBusyTargetKey: 550,
     ]
     for (i,s) in [sample(),sample(86),sample(97),sample(50,47),
@@ -197,14 +199,15 @@ exitValues[ClockLimits.allClustersKey] = 1
 exitValues[ClockLimits.min0Key] = 1785600
 exitValues[ClockLimits.min1Key] = 2246400
 exitValues[ClockLimits.downRateLimitKey] = 20000
+exitValues[ClockLimits.interactiveFloorKey] = 0
 exitValues[ClockLimits.gpuMinKey] = 525
 exitValues[ClockLimits.gpuBusyTargetKey] = 550
 ClockLimits.restoreOnExit(initialCaps: oldValues, read: { exitValues[$0] }, write: { exitValues[$0] = $1; return true })
 assert(exitValues[ClockLimits.thermalProfileKey] == 0 && exitValues[ClockLimits.allClustersKey] == 0)
 assert(exitValues[ClockLimits.min0Key] == 0 && exitValues[ClockLimits.min1Key] == 0)
-assert(exitValues[ClockLimits.downRateLimitKey] == 1000 && exitValues[ClockLimits.gpuMinKey] == 0 && exitValues[ClockLimits.gpuBusyTargetKey] == 750)
+assert(exitValues[ClockLimits.downRateLimitKey] == 1000 && exitValues[ClockLimits.interactiveFloorKey] == 1 && exitValues[ClockLimits.gpuMinKey] == 0 && exitValues[ClockLimits.gpuBusyTargetKey] == 750)
 for optKey in [ClockLimits.thermalProfileKey, ClockLimits.allClustersKey, ClockLimits.min0Key, ClockLimits.min1Key,
-               ClockLimits.downRateLimitKey, ClockLimits.gpuMinKey, ClockLimits.gpuBusyTargetKey] {
+               ClockLimits.downRateLimitKey, ClockLimits.interactiveFloorKey, ClockLimits.gpuMinKey, ClockLimits.gpuBusyTargetKey] {
     exitValues.removeValue(forKey: optKey)
 }
 assert(exitValues == oldValues)

@@ -320,12 +320,41 @@ struct SystemHealthSnapshot: Sendable {
     var ensureIdentityOtaPath: String? = nil
 }
 
+struct LegacyResidueInfo: Sendable, Equatable {
+    var hostedByStatus: Bool = false
+    var legacyKeyboardApp: Bool = false
+    var legacyKeyboardAgent: Bool = false
+    var legacyKeyboardRunning: Bool = false
+    var legacyPadApp: Bool = false
+
+    var hasLegacyResidue: Bool {
+        hostedByStatus && (legacyKeyboardApp || legacyKeyboardAgent || legacyKeyboardRunning || legacyPadApp)
+    }
+
+    var residueItems: [String] {
+        var items: [String] = []
+        if legacyKeyboardApp { items.append("独立版 EldenKeyboard.app") }
+        if legacyKeyboardAgent { items.append("旧键盘开机自启项") }
+        if legacyKeyboardRunning { items.append("后台运行中的旧键盘进程") }
+        if legacyPadApp { items.append("独立版/旧嵌套 EldenPad.app") }
+        return items
+    }
+}
+
+struct LegacyCleanupResult: Sendable, Equatable {
+    let ok: Bool
+    let cleanedItems: [String]
+    let manualTccRemovals: [String]
+    let message: String
+}
+
 struct ToolboxSnapshot: Sendable {
     let scannedAt: Date
     let tools: [ToolRecord]
     let permissions: [PermissionItem]
     let unlockStatus: UnlockDaemonSnapshot?
     let system: SystemHealthSnapshot
+    var legacyResidue: LegacyResidueInfo = LegacyResidueInfo()
 
     var installedCount: Int { tools.filter(\.installed).count }
     var runningCount: Int { tools.filter(\.running).count }

@@ -25,6 +25,7 @@ ROTATION_ARG=""
 AUTOSTART_MODE="default"   # default | on | off
 DRY_RUN=0
 ASSUME_YES=0
+KEEP_LEGACY_APPS=0
 STATUS_INSTALLED_IN_RUN=0
 UNLOCK_INSTALLED_IN_RUN=0
 TCC_REFRESH_APPS=()
@@ -47,9 +48,10 @@ usage() {
   bash tools/install_elden_toolkit.sh --lock-rotation <on|off> # 可选开启或关闭自动旋转锁定
 
 选项:
-  --no-autostart   安装时仅拷贝程序/CLI，不注册或禁用开机自启（适合手动按需运行）
-  --autostart      安装时同时为应用级工具（EldenStatus / EldenKeyboard）注册登录自启
-  --yes            跳过确认提示
+  --no-autostart     安装时仅拷贝程序/CLI，不注册或禁用开机自启（适合手动按需运行）
+  --autostart        安装时同时为应用级工具（EldenStatus / EldenKeyboard）注册登录自启
+  --keep-legacy-apps 升级单权限宿主时不自动卸载旧版独立 EldenKeyboard.app / EldenPad.app
+  --yes              跳过确认提示
   --dry-run        仅打印将执行的安装/卸载命令，不修改系统文件
   -h, --help       显示本帮助
 
@@ -85,6 +87,7 @@ while [ $# -gt 0 ]; do
     --lock-rotation) ACTION="lock-rotation"; ROTATION_ARG="${2:-}"; shift 2 ;;
     --no-autostart) AUTOSTART_MODE="off"; shift ;;
     --autostart) AUTOSTART_MODE="on"; shift ;;
+    --keep-legacy-apps) KEEP_LEGACY_APPS=1; shift ;;
     --yes) ASSUME_YES=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -412,6 +415,50 @@ install_tool() {
       }
       plist_src="$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
 
+      # Upgrade migration: when installing single-permission microkernel EldenStatus.app (with hosted workers),
+      # reset legacy TCC grants BEFORE deleting old .app bundles (avoids LaunchServices OSStatus -10814 orphans),
+      # then unload legacy LaunchAgents and remove redundant standalone apps while preserving user preferences.
+      if [ "$KEEP_LEGACY_APPS" -eq 0 ] && [ -x "$app_src/Contents/Helpers/elden-kbd-worker" ] && [ "$(uname -s)" = Darwin ]; then
+        local manual_tcc_orphans=()
+        local legacy_found=0
+        if [ -d "$APPS_DIR/EldenStatus.app/Contents/PlugIns/EldenPad.app" ] || [ -d "$APPS_DIR/EldenPad.app" ]; then
+          legacy_found=1
+          echo "    [升级迁移] 清理旧版 EldenPad 权限记录（先于删包，防止孤儿残留）..."
+          if [ "$DRY_RUN" -eq 0 ]; then
+            if ! run_as_user /usr/bin/tccutil reset All org.elden.EldenPad >/dev/null 2>&1; then
+              if ! run_root /usr/bin/tccutil reset All org.elden.EldenPad >/dev/null 2>&1; then
+                manual_tcc_orphans+=("EldenPad (org.elden.EldenPad)")
+              fi
+            fi
+          fi
+        fi
+        if [ -d "$APPS_DIR/EldenKeyboard.app" ] || [ -f "$TARGET_HOME/Library/LaunchAgents/org.elden.EldenKeyboard.plist" ] || [ -f "/Library/LaunchAgents/org.elden.EldenKeyboard.plist" ]; then
+          legacy_found=1
+          echo "    [升级迁移] 清理旧版独立 EldenKeyboard 权限、自启项与冗余程序（保留个人键盘配置）..."
+          if [ "$DRY_RUN" -eq 0 ]; then
+            if [ -d "$APPS_DIR/EldenKeyboard.app" ]; then
+              if ! run_as_user /usr/bin/tccutil reset All org.elden.EldenKeyboard >/dev/null 2>&1; then
+                if ! run_root /usr/bin/tccutil reset All org.elden.EldenKeyboard >/dev/null 2>&1; then
+                  manual_tcc_orphans+=("EldenKeyboard (org.elden.EldenKeyboard)")
+                fi
+              fi
+            fi
+            disable_user_app_agent "org.elden.EldenKeyboard"
+            run_as_user pkill -x EldenKeyboard 2>/dev/null || true
+            run_as_user pkill -x EldenPad 2>/dev/null || true
+            run_root rm -rf "$APPS_DIR/EldenKeyboard.app" "$APPS_DIR/EldenPad.app"
+          else
+            echo "    [DRY-RUN] tccutil reset All org.elden.EldenKeyboard && rm -rf $APPS_DIR/EldenKeyboard.app $APPS_DIR/EldenPad.app"
+          fi
+        fi
+        if [ "${#manual_tcc_orphans[@]}" -gt 0 ]; then
+          echo "    [强提示] 以下旧权限条目无法自动移除（旧包已提前删除）：${manual_tcc_orphans[*]}"
+          echo "             请打开「系统设置 → 隐私与安全性 → 系统与App保护覆盖」，选中上述旧条目并点击左下角「-」号手动移除（或打开 Elden 工具箱 → 权限与授权 按弹窗指引操作）。"
+        elif [ "$legacy_found" -eq 1 ]; then
+          echo "    [升级迁移] 旧版多余独立组件与旧权限已清理完毕，仅保留单权限宿主 EldenStatus。"
+        fi
+      fi
+
       install_user_app_bundle "$app_src" "$APPS_DIR/EldenStatus.app"
       if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -f "$SCRIPT_DIR/elden_codesign.sh" ]; then
         # Stage 2: anchor EldenStatus.app + Contents/Helpers/* to a stable local certificate when
@@ -430,9 +477,10 @@ install_tool() {
         queue_tcc_refresh_app "$APPS_DIR/EldenStatus.app/Contents/PlugIns/EldenPad.app"
       fi
       if [ -x "$APPS_DIR/EldenStatus.app/Contents/Helpers/elden-kbd-worker" ]; then
-        # Avoid duplicate keyboard instances when EldenStatus hosts elden-kbd-worker directly.
+        # Avoid duplicate keyboard instances when EldenStatus hosts elden-kbd-worker directly:
+        # bootout AND remove the legacy LaunchAgent plist so it never respawns after reboot.
         if [ "$DRY_RUN" -eq 0 ]; then
-          run_as_user launchctl bootout "gui/${TARGET_UID}/org.elden.EldenKeyboard" 2>/dev/null || true
+          disable_user_app_agent "org.elden.EldenKeyboard"
           run_as_user pkill -x EldenKeyboard 2>/dev/null || true
         fi
         echo "    [单权限宿主] 触控板与悬浮键盘已内置托管于 EldenStatus.app，仅需为 EldenStatus 开启一次「系统与App保护覆盖」权限"
@@ -451,6 +499,10 @@ install_tool() {
       ;;
 
     keyboard)
+      if [ "$KEEP_LEGACY_APPS" -eq 0 ] && [ -x "$APPS_DIR/EldenStatus.app/Contents/Helpers/elden-kbd-worker" ]; then
+        echo "==> [keyboard] 悬浮键盘已内置托管于 EldenStatus.app，自动跳过安装冗余独立版 EldenKeyboard.app（如需强制安装请加 --keep-legacy-apps）"
+        return 0
+      fi
       echo "==> [keyboard] 安装 EldenKeyboard.app（应用级）..."
       local kbd_src
       kbd_src="$(find_artifact "EldenKeyboard/EldenKeyboard.app" "EldenKeyboard/build/EldenKeyboard.app")" || {
@@ -460,7 +512,11 @@ install_tool() {
       install_user_app_bundle "$kbd_src" "$APPS_DIR/EldenKeyboard.app"
       queue_tcc_refresh_app "$APPS_DIR/EldenKeyboard.app"
       if [ "$AUTOSTART_MODE" = "on" ]; then
-        write_user_app_agent "org.elden.EldenKeyboard" "$APPS_DIR/EldenKeyboard.app/Contents/MacOS/EldenKeyboard"
+        if [ -x "$APPS_DIR/EldenStatus.app/Contents/Helpers/elden-kbd-worker" ]; then
+          echo "    [提示] 悬浮键盘已由 EldenStatus.app 同包托管，跳过重复注册 org.elden.EldenKeyboard 登录自启"
+        else
+          write_user_app_agent "org.elden.EldenKeyboard" "$APPS_DIR/EldenKeyboard.app/Contents/MacOS/EldenKeyboard"
+        fi
       else
         echo "    [提示] EldenKeyboard.app 已装到 $APPS_DIR/EldenKeyboard.app（默认不自启，可随时在程序坞或 EldenStatus 菜单中打开）"
       fi

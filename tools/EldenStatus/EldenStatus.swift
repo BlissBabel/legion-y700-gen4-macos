@@ -994,6 +994,13 @@ private final class ShortcutButton: NSButton {
         }
     }
 
+    func setCaption(_ text: String) {
+        if caption.stringValue != text {
+            caption.stringValue = text
+            setAccessibilityLabel(text)
+        }
+    }
+
     init(_ title: String, symbol: String, toggle: Bool = false) {
         caption = Theme.label(title, size: 11.5)
         super.init(frame: .zero)
@@ -1023,7 +1030,7 @@ private final class ShortcutButton: NSButton {
     }
 
     func applyCompact(_ compact: Bool) {
-        heightConstraint?.constant = compact ? 47 : 56
+        heightConstraint?.constant = compact ? 44 : 54
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -1569,10 +1576,18 @@ final class StatusPopoverController: NSViewController {
 
     // Subpage: Display & Sleep (embedded)
     private let sleepStatusLabel = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+    private let keepAliveSeg = NSSegmentedControl(labels: ["标准深睡", "仅插电保活", "始终保活"], trackingMode: .selectOne, target: nil, action: nil)
+    private let keepAliveNote = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+    private let policyDisclosureSummary = Theme.label("", size: 11.5, color: .secondaryLabelColor)
+    private let policyDisclosureChevron = NSImageView()
+    private var policyDetailStack = NSStackView()
+    private var policyDetailExpanded = false
+    private let policyOverrideNote = Theme.label("", size: 11, color: .secondaryLabelColor)
     private let desktopModeSeg = NSSegmentedControl(labels: ["双屏", "仅外屏", "黑屏触控板"], trackingMode: .selectOne, target: nil, action: nil)
     private let desktopModeNote = Theme.label("", size: 11.5, color: .secondaryLabelColor)
     private var sleepPopups = [(button: NSPopUpButton, path: WritableKeyPath<SleepSettings, SleepProfile>, row: Int)]()
     private var sleepSwitches = [(button: NSSwitch, path: WritableKeyPath<SleepSettings, Bool>)]()
+    private var sleepOptSwitches = [(button: NSSwitch, path: WritableKeyPath<SleepSettings, Bool?>, live: (SleepReport?) -> Bool?)]()
 
     // Subpage: Boot Switch
     private let bootSwitchAndroidTile = ShortcutButton("Android", symbol: "candybarphone", toggle: true)
@@ -1672,6 +1687,7 @@ final class StatusPopoverController: NSViewController {
         refreshBlock.isHidden = hidden.contains("refresh")
         chargeRow.isHidden = hidden.contains("charge") || !lastSnapshot.chargeCtrlEnabled
         torchRow.isHidden = hidden.contains("torch") || !lastSnapshot.torchAvailable
+        controlsCard.isHidden = pointerRow.isHidden && refreshBlock.isHidden && chargeRow.isHidden && fwUnlockRow.isHidden && torchRow.isHidden
 
         if changed {
             rebuildHomeSectionOrder()
@@ -1874,7 +1890,7 @@ final class StatusPopoverController: NSViewController {
         chargeSeg.setToolTip("保持电量在 40%–60%，适合长期插电使用", forSegment: 2)
         chargeSeg.setToolTip("插电直供系统供电，不给电池充电", forSegment: 3)
 
-        return PanelSection(rows: [pointerRow, refreshBlock, chargeRow, fwUnlockRow, torchRow], spacing: 7)
+        return PanelSection(rows: [pointerRow, refreshBlock, chargeRow, fwUnlockRow, torchRow], spacing: 6, paddingV: 8)
     }
 
     private func makeHomePage() -> NSStackView {
@@ -1887,7 +1903,7 @@ final class StatusPopoverController: NSViewController {
 
         navGridStack.orientation = .vertical
         navGridStack.alignment = .leading
-        navGridStack.spacing = 6
+        navGridStack.spacing = 5
         rebuildNavGrid()
 
         pluginFaultStack.orientation = .vertical
@@ -1906,11 +1922,11 @@ final class StatusPopoverController: NSViewController {
     private func rebuildNavGrid() {
         let cols = popoverLayout.resolvedNavColumns
         let allTiles: [(String, NavigationRow)] = [
-            ("adv", advancedNavRow),
             ("disp", displaySleepNavRow),
+            ("adv", advancedNavRow),
             ("boot", bootSwitchNavRow),
-            ("plug", pluginsNavRow),
             ("app", appearanceNavRow),
+            ("plug", pluginsNavRow),
         ]
         let visible = allTiles.filter { !$0.1.isHidden }
         let key = "\(cols):" + visible.map(\.0).joined(separator: ",")
@@ -1973,10 +1989,10 @@ final class StatusPopoverController: NSViewController {
         let group = NSStackView(views: [profile, profileNote])
         group.orientation = .vertical
         group.alignment = .centerX
-        group.spacing = 4
+        group.spacing = 3
         profile.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
         profileNote.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
-        return PanelSection(rows: [headline, batteryLevel, detail, divider, readings, group], spacing: 7)
+        return PanelSection(rows: [headline, batteryLevel, detail, divider, readings, group], spacing: 6, paddingV: 8)
     }
 
     private func makeRefreshInlineHeader() -> NSStackView {
@@ -2055,35 +2071,57 @@ final class StatusPopoverController: NSViewController {
         dailySeg.target = self
         dailySeg.action = #selector(refreshAutoOptionChanged(_:))
         dailySeg.setAccessibilityLabel("日常默认刷新率")
-        let dailyRow = Theme.row([Theme.icon("display", size: 13), Theme.label("日常默认刷新率"), Theme.spacer(), dailySeg], spacing: 6)
-        let dailyNote = Theme.label("日常滑动浏览时的目标刷新率；玩游戏或串流时仍会自动拉高。", size: 11.5, color: .secondaryLabelColor)
-        dailyNote.maximumNumberOfLines = 2
-        let dailyBox = NSStackView(views: [dailyRow, dailyNote])
+        let dailyIcon = Theme.icon("display", size: 13)
+        dailyIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        let dailyRow = Theme.row([dailyIcon, Theme.label("日常默认刷新率", size: 13, weight: .medium), Theme.spacer(), dailySeg], spacing: 6)
+        let dailyNote = Theme.label("日常滑动目标刷新率，游戏或串流自动拉高", size: 11, color: .secondaryLabelColor)
+        dailyNote.maximumNumberOfLines = 1
+        dailyNote.lineBreakMode = .byTruncatingTail
+        let dailyNoteWrap = NSStackView(views: [dailyNote])
+        dailyNoteWrap.orientation = .horizontal
+        dailyNoteWrap.edgeInsets = NSEdgeInsets(top: 0, left: 26, bottom: 0, right: 0)
+        let dailyBox = NSStackView(views: [dailyRow, dailyNoteWrap])
         dailyBox.orientation = .vertical; dailyBox.alignment = .leading; dailyBox.spacing = 3
         dailyRow.widthAnchor.constraint(equalTo: dailyBox.widthAnchor).isActive = true
-        dailyNote.widthAnchor.constraint(equalTo: dailyBox.widthAnchor).isActive = true
+        dailyNoteWrap.widthAnchor.constraint(equalTo: dailyBox.widthAnchor).isActive = true
+        dailyBox.toolTip = "日常滑动浏览时的目标刷新率；玩游戏或串流时仍会自动拉高。"
 
-        let idleBlock = makeSwitchBlock(
-            "静置时降至 60 Hz", symbol: "hourglass",
+        let idleBlock = makeCompactSwitchRow(
+            "静置降至 60 Hz", symbol: "hourglass",
             toggle: idleDrop,
-            note: Theme.label("阅读或画面静止几秒后自动降至 60 Hz 省电，触碰屏幕立即恢复高刷。", size: 11.5, color: .secondaryLabelColor),
+            subtitle: "阅读静止数秒自动降刷，触屏秒恢复",
+            tooltip: "阅读或画面静止几秒后自动降至 60 Hz 省电，触碰屏幕立即恢复高刷。",
             action: #selector(refreshAutoOptionChanged(_:))
         )
-        let thermalBlock = makeSwitchBlock(
+        let thermalBlock = makeCompactSwitchRow(
             "高负载温控降刷", symbol: "thermometer.medium",
             toggle: thermalCap,
-            note: Theme.label("机身明显发烫时平滑下调刷新率上限，降低发热与功耗。", size: 11.5, color: .secondaryLabelColor),
+            subtitle: "机身明显发烫时平滑降刷降温",
+            tooltip: "机身明显发烫时平滑下调刷新率上限，降低发热与功耗。",
             action: #selector(refreshAutoOptionChanged(_:))
         )
-        let battBlock = makeSwitchBlock(
+        let battBlock = makeCompactSwitchRow(
             "离电智能省电", symbol: "battery.50percent",
             toggle: batterySmart,
-            note: Theme.label("不插电时更快进入静置降刷，电量偏低时自动限制高刷上限。", size: 11.5, color: .secondaryLabelColor),
+            subtitle: "不插电更快降刷，低电量限制上限",
+            tooltip: "不插电时更快进入静置降刷，电量偏低时自动限制高刷上限。",
             action: #selector(refreshAutoOptionChanged(_:))
         )
 
-        let card = PanelSection(rows: [dailyBox, idleBlock, thermalBlock, battBlock], spacing: 11)
-        return makePageStack([makeSubpageHeader("自动刷新率策略"), card], spacing: 8)
+        let card = PanelSection(rows: [
+            dailyBox,
+            makeHairlineDivider(),
+            idleBlock,
+            makeHairlineDivider(),
+            thermalBlock,
+            makeHairlineDivider(),
+            battBlock
+        ], spacing: 7)
+        return makePageStack([
+            makeSubpageHeader("自动刷新率策略"),
+            makeSectionSubheader("日常与省电策略", trailing: Theme.label("自动模式生效", size: 11, color: .tertiaryLabelColor)),
+            card
+        ], spacing: 6)
     }
 
     // MARK: - Subpage 2: Advanced & Labs
@@ -2091,27 +2129,83 @@ final class StatusPopoverController: NSViewController {
     private func makeUsbMuxBlock() -> NSStackView {
         let row = controlRow("USB 外设口", symbol: "cable.connector.horizontal", control: usbMuxSeg,
                              action: #selector(usbMuxChanged(_:)))
-        usbMuxNote.maximumNumberOfLines = 2
-        let box = NSStackView(views: [row, usbMuxNote])
+        usbMuxNote.maximumNumberOfLines = 1
+        usbMuxNote.lineBreakMode = .byTruncatingTail
+        let noteWrap = NSStackView(views: [usbMuxNote])
+        noteWrap.orientation = .horizontal
+        noteWrap.edgeInsets = NSEdgeInsets(top: 0, left: 26, bottom: 0, right: 0)
+        let box = NSStackView(views: [row, noteWrap])
         box.orientation = .vertical; box.alignment = .leading; box.spacing = 3
         row.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
-        usbMuxNote.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
+        noteWrap.widthAnchor.constraint(equalTo: box.widthAnchor).isActive = true
         return box
     }
 
     private func makeAdvancedPage() -> NSStackView {
-        // Group 1: Network & Wi-Fi
+        // Group 1: Everyday Network, USB & Input (high-frequency tuning)
         let wifiRow = controlRow("Wi-Fi 低延迟", symbol: "wifi", control: wifiLowLatencySeg,
                                  action: #selector(wifiLowLatencyChanged(_:)))
         wifiLowLatencySeg.setToolTip("插电、性能模式、游戏或网络活跃时自动防卡顿，安静后自动省电", forSegment: 0)
         wifiLowLatencySeg.setToolTip("始终关闭 Wi-Fi 休眠，适合重度远程桌面或低延迟串流", forSegment: 1)
         wifiLowLatencySeg.setToolTip("优先延长电池续航，允许 Wi-Fi 随时休眠", forSegment: 2)
-        wifiLowLatencyNote.maximumNumberOfLines = 2
-        let wifiBox = NSStackView(views: [wifiRow, wifiLowLatencyNote])
+        wifiLowLatencyNote.maximumNumberOfLines = 1
+        wifiLowLatencyNote.lineBreakMode = .byTruncatingTail
+        let wifiNoteWrap = NSStackView(views: [wifiLowLatencyNote])
+        wifiNoteWrap.orientation = .horizontal
+        wifiNoteWrap.edgeInsets = NSEdgeInsets(top: 0, left: 26, bottom: 0, right: 0)
+        let wifiBox = NSStackView(views: [wifiRow, wifiNoteWrap])
         wifiBox.orientation = .vertical; wifiBox.alignment = .leading; wifiBox.spacing = 3
         wifiRow.widthAnchor.constraint(equalTo: wifiBox.widthAnchor).isActive = true
-        wifiLowLatencyNote.widthAnchor.constraint(equalTo: wifiBox.widthAnchor).isActive = true
+        wifiNoteWrap.widthAnchor.constraint(equalTo: wifiBox.widthAnchor).isActive = true
 
+        let kbAuthTarget = HelperSupervisor.shared.kbdWorkerURL != nil ? "EldenStatus" : "EldenKeyboard"
+        let kbAutoBlock = makeCompactSwitchRow(
+            "输入框自动弹键盘", symbol: "keyboard",
+            toggle: kbAutoShowSwitch,
+            subtitle: "外接物理键盘时自动避让",
+            tooltip: "仅需在“系统与App保护覆盖”中授权 \(kbAuthTarget)，外接物理键盘时自动避让。",
+            action: #selector(kbAutoShowChanged(_:))
+        )
+        let kbAuthBtn = NSButton(title: "权限指引 ›", target: self, action: #selector(openKeyboardAccessibilityGuide))
+        kbAuthBtn.isBordered = false
+        kbAuthBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
+        kbAuthBtn.contentTintColor = .controlAccentColor
+        let kbAuthWrap = NSStackView(views: [kbAuthBtn, Theme.spacer()])
+        kbAuthWrap.orientation = .horizontal
+        kbAuthWrap.edgeInsets = NSEdgeInsets(top: 0, left: 26, bottom: 0, right: 0)
+        let kbBox = NSStackView(views: [kbAutoBlock, kbAuthWrap])
+        kbBox.orientation = .vertical; kbBox.alignment = .leading; kbBox.spacing = 2
+        kbAutoBlock.widthAnchor.constraint(equalTo: kbBox.widthAnchor).isActive = true
+        kbAuthWrap.widthAnchor.constraint(equalTo: kbBox.widthAnchor).isActive = true
+
+        let dailyCard = PanelSection(rows: [
+            wifiBox,
+            makeHairlineDivider(),
+            usbMuxBlock,
+            makeHairlineDivider(),
+            kbBox
+        ], spacing: 7)
+
+        // Group 2: Display & External Screen
+        let vigBlock = makeSwitchBlock(
+            "外接屏硬件缩放", symbol: "rectangle.expand.vertical",
+            toggle: dpuExtVigSwitch, note: dpuExtVigNote, action: #selector(experimentalToggleChanged(_:))
+        )
+        dpuExtVigSwitch.tag = 1
+        let yuvBlock = makeSwitchBlock(
+            "视频硬件直出 (NV12)", symbol: "film", badge: "实验性",
+            toggle: dpuYuvSwitch, note: dpuYuvNote, action: #selector(experimentalToggleChanged(_:))
+        )
+        yuvBlock.toolTip = "即时生效。正在播放视频时无法直接关闭，请先暂停视频播放。"
+        dpuYuvSwitch.tag = 2
+        let dispCard = PanelSection(rows: [
+            vigBlock,
+            makeHairlineDivider(),
+            yuvBlock,
+            hdmi120Block
+        ], spacing: 7)
+
+        // Group 3: Kernel Labs (all experimental kernel accelerations consolidated cleanly)
         let tsoBlock = makeSwitchBlock(
             "Wi-Fi 发送加速 (TSO)", symbol: "arrow.up.circle", badge: "实验性",
             toggle: wifiTsoSwitch, note: wifiTsoNote, action: #selector(experimentalToggleChanged(_:))
@@ -2122,44 +2216,11 @@ final class StatusPopoverController: NSViewController {
             toggle: wifiLroSwitch, note: wifiLroNote, action: #selector(experimentalToggleChanged(_:))
         )
         wifiLroSwitch.tag = 4
-        let netCard = PanelSection(rows: [makeGroupHeading("网络与 Wi-Fi"), wifiBox, tsoBlock, lroBlock], spacing: 10)
 
-        // Group 2: Display & External Screen
-        let vigBlock = makeSwitchBlock(
-            "外接屏硬件缩放", symbol: "rectangle.expand.vertical",
-            toggle: dpuExtVigSwitch, note: dpuExtVigNote, action: #selector(experimentalToggleChanged(_:))
-        )
-        dpuExtVigSwitch.tag = 1
-        let yuvBlock = makeSwitchBlock(
-            "视频色彩硬件直出 (NV12)", symbol: "film", badge: "实验性",
-            toggle: dpuYuvSwitch, note: dpuYuvNote, action: #selector(experimentalToggleChanged(_:))
-        )
-        yuvBlock.toolTip = "即时生效。正在播放视频时无法直接关闭，请先暂停视频播放。"
-        dpuYuvSwitch.tag = 2
-        let dispCard = PanelSection(rows: [makeGroupHeading("显示与外接屏"), vigBlock, yuvBlock, hdmi120Block], spacing: 10)
-
-        // Group 3: Peripherals & Input
-        let kbAuthTarget = HelperSupervisor.shared.kbdWorkerURL != nil ? "EldenStatus" : "EldenKeyboard"
-        let kbAutoBlock = makeSwitchBlock(
-            "点击输入框自动弹出键盘", symbol: "keyboard",
-            toggle: kbAutoShowSwitch,
-            note: Theme.label("仅需在“系统与App保护覆盖”中授权 \(kbAuthTarget)，外接物理键盘时自动避让。", size: 11.5, color: .secondaryLabelColor),
-            action: #selector(kbAutoShowChanged(_:))
-        )
-        let kbAuthBtn = NSButton(title: "前往授权系统与App保护覆盖 ›", target: self, action: #selector(openKeyboardAccessibilityGuide))
-        kbAuthBtn.isBordered = false
-        kbAuthBtn.font = .systemFont(ofSize: 12, weight: .medium)
-        kbAuthBtn.contentTintColor = .controlAccentColor
-        let kbAuthWrap = NSStackView(views: [kbAuthBtn, Theme.spacer()])
-        kbAuthWrap.orientation = .horizontal
-        kbAuthWrap.edgeInsets = NSEdgeInsets(top: 0, left: 26, bottom: 0, right: 0)
-        let ioCard = PanelSection(rows: [makeGroupHeading("接口与输入"), usbMuxBlock, kbAutoBlock, kbAuthWrap], spacing: 9)
-
-        // Group 4: Compute (NPU)
         let npuIcon = Theme.icon("cpu", size: 13)
         npuIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
         let npuTop = Theme.row([npuIcon, Theme.label("NPU 硬件加速", size: 13, weight: .medium),
-                                Theme.label("实验性", size: 10.5, color: .secondaryLabelColor),
+                                Theme.label("实验性", size: 10.5, weight: .medium, color: .secondaryLabelColor),
                                 Theme.spacer(), npu.toggle], spacing: 6)
         let npuNoteWrap = NSStackView(views: [npu.note])
         npuNoteWrap.orientation = .horizontal
@@ -2168,34 +2229,68 @@ final class StatusPopoverController: NSViewController {
         npuBox.orientation = .vertical; npuBox.alignment = .leading; npuBox.spacing = 3
         npuTop.widthAnchor.constraint(equalTo: npuBox.widthAnchor).isActive = true
         npuNoteWrap.widthAnchor.constraint(equalTo: npuBox.widthAnchor).isActive = true
-        let computeCard = PanelSection(rows: [makeGroupHeading("算力加速"), npuBox], spacing: 8)
 
-        return makePageStack([makeSubpageHeader("高级与实验室"), netCard, dispCard, ioCard, computeCard], spacing: 8)
+        let labsCard = PanelSection(rows: [
+            tsoBlock,
+            makeHairlineDivider(),
+            lroBlock,
+            makeHairlineDivider(),
+            npuBox
+        ], spacing: 7)
+
+        return makePageStack([
+            makeSubpageHeader("高级与实验室"),
+            makeSectionSubheader("网络、接口与输入", trailing: Theme.label("常用调节", size: 11, color: .tertiaryLabelColor)),
+            dailyCard,
+            makeSectionSubheader("显示管线", trailing: Theme.label("外接与视频", size: 11, color: .tertiaryLabelColor)),
+            dispCard,
+            makeSectionSubheader("内核实验室", trailing: Theme.label("实验性加速", size: 11, color: .tertiaryLabelColor)),
+            labsCard
+        ], spacing: 6)
     }
 
     // MARK: - Subpage 3: Display & Sleep (embedded)
 
+    private func makeSectionSubheader(_ title: String, trailing: NSView? = nil) -> NSStackView {
+        let heading = Theme.label(title, size: 11.5, weight: .semibold, color: .secondaryLabelColor)
+        var items: [NSView] = [heading, Theme.spacer()]
+        if let trailing { items.append(trailing) }
+        let row = Theme.row(items, spacing: 6)
+        row.edgeInsets = NSEdgeInsets(top: 3, left: 4, bottom: 0, right: 4)
+        return row
+    }
+
+    private func makeHairlineDivider() -> NSBox {
+        let box = NSBox()
+        box.boxType = .separator
+        return box
+    }
+
+    private func makeCompactSwitchRow(_ title: String, symbol: String, badge: String? = nil,
+                                      toggle: NSSwitch, subtitle: String, tooltip: String,
+                                      action: Selector) -> NSStackView {
+        let note = Theme.label(subtitle, size: 11, color: .secondaryLabelColor)
+        note.maximumNumberOfLines = 1
+        note.lineBreakMode = .byTruncatingTail
+        let block = makeSwitchBlock(title, symbol: symbol, badge: badge, toggle: toggle, note: note, action: action)
+        block.toolTip = tooltip
+        return block
+    }
+
     private func makeDisplaySleepPage() -> NSStackView {
-        desktopModeSeg.controlSize = .regular
-        desktopModeSeg.segmentStyle = .rounded
-        desktopModeSeg.segmentDistribution = .fillEqually
-        desktopModeSeg.target = self
-        desktopModeSeg.action = #selector(embeddedDesktopModeChanged(_:))
-        desktopModeNote.maximumNumberOfLines = 1
-        desktopModeNote.alignment = .right
-        desktopModeNote.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let extIcon = Theme.icon("display.2", size: 13)
-        extIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
-        let extCard = PanelSection(rows: [
-            Theme.row([extIcon, Theme.label("外接显示器模式", size: 13, weight: .semibold),
-                       Theme.spacer(), desktopModeNote], spacing: 6),
-            desktopModeSeg
-        ], spacing: 8)
+        // 1. Primary section: Standby & Keep-Alive plan + collapsible fine-tuning matrix
+        keepAliveSeg.target = self
+        keepAliveSeg.action = #selector(embeddedKeepAliveChanged(_:))
+        keepAliveSeg.controlSize = .regular
+        keepAliveSeg.segmentStyle = .rounded
+        keepAliveSeg.segmentDistribution = .fillEqually
+        keepAliveNote.maximumNumberOfLines = 2
+        keepAliveNote.lineBreakMode = .byWordWrapping
 
         func colLabel(_ text: String) -> NSTextField {
-            let f = Theme.label(text, size: 11.5, color: .secondaryLabelColor)
+            let f = Theme.label(text, size: 11, weight: .medium, color: .secondaryLabelColor)
             f.alignment = .center
-            f.widthAnchor.constraint(equalToConstant: 108).isActive = true
+            f.widthAnchor.constraint(equalToConstant: 104).isActive = true
             return f
         }
         let times = [(30, "30 秒"), (60, "1 分钟"), (120, "2 分钟"), (300, "5 分钟"),
@@ -2203,23 +2298,21 @@ final class StatusPopoverController: NSViewController {
         let fields = [
             ("短按电源键", [(0, "锁屏并休眠"), (1, "锁屏并息屏"), (2, "仅锁屏")]),
             ("自动息屏", [(0, "跟随系统")] + times),
-            ("息屏后休眠", [(-1, "跟随系统"), (0, "永不")] + times)
+            ("息屏后休眠", [(-1, "跟随系统")] + times)
         ]
-        let policyIcon = Theme.icon("power", size: 13)
-        policyIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
-        var policyRows: [NSView] = [
-            Theme.row([policyIcon, Theme.label("电源与休眠策略", size: 13, weight: .semibold),
-                       Theme.spacer(), sleepStatusLabel], spacing: 6),
+        policyOverrideNote.maximumNumberOfLines = 2
+        policyOverrideNote.lineBreakMode = .byWordWrapping
+        var detailRows: [NSView] = [
             Theme.row([Theme.spacer(), colLabel("使用电池"), colLabel("接入电源")], spacing: 6)
         ]
         let sources = [\SleepSettings.battery, \SleepSettings.plugged]
         for (index, field) in fields.enumerated() {
-            var controls: [NSView] = [Theme.label(field.0, size: 12.5), Theme.spacer()]
+            var controls: [NSView] = [Theme.label(field.0, size: 12), Theme.spacer()]
             for path in sources {
                 let btn = NSPopUpButton()
-                btn.controlSize = .regular
-                btn.font = .systemFont(ofSize: 12)
-                btn.widthAnchor.constraint(equalToConstant: 108).isActive = true
+                btn.controlSize = .small
+                btn.font = .systemFont(ofSize: 11.5)
+                btn.widthAnchor.constraint(equalToConstant: 104).isActive = true
                 for (value, title) in field.1 {
                     btn.addItem(withTitle: title)
                     btn.lastItem?.tag = value
@@ -2229,55 +2322,226 @@ final class StatusPopoverController: NSViewController {
                 sleepPopups.append((btn, path, index))
                 controls.append(btn)
             }
-            policyRows.append(Theme.row(controls, spacing: 6))
+            detailRows.append(Theme.row(controls, spacing: 6))
         }
-        let policyCard = PanelSection(rows: policyRows, spacing: 8)
+        detailRows.append(policyOverrideNote)
+        policyDetailStack = NSStackView(views: detailRows)
+        policyDetailStack.orientation = .vertical
+        policyDetailStack.alignment = .leading
+        policyDetailStack.spacing = 6
+        policyDetailStack.edgeInsets = NSEdgeInsets(top: 4, left: 0, bottom: 2, right: 0)
+        for v in detailRows {
+            v.widthAnchor.constraint(equalTo: policyDetailStack.widthAnchor).isActive = true
+        }
+        policyDetailStack.isHidden = !policyDetailExpanded
 
-        func sleepToggle(_ name: String, _ symbol: String, _ key: WritableKeyPath<SleepSettings, Bool>, _ desc: String) -> NSView {
+        let tuneIcon = Theme.icon("slider.horizontal.3", size: 12.5)
+        tuneIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        policyDisclosureSummary.alignment = .right
+        policyDisclosureSummary.maximumNumberOfLines = 1
+        policyDisclosureSummary.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        policyDisclosureChevron.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)
+        policyDisclosureChevron.contentTintColor = .secondaryLabelColor
+        policyDisclosureChevron.symbolConfiguration = .init(pointSize: 11, weight: .semibold)
+        let disclosureRow = Theme.row([
+            tuneIcon,
+            Theme.label("电源键与定时细调", size: 12.5, weight: .medium),
+            Theme.spacer(),
+            policyDisclosureSummary,
+            policyDisclosureChevron
+        ], spacing: 6)
+        disclosureRow.toolTip = "点击展开或收起「使用电池 / 接入电源」的短按电源键与自动休眠时长"
+        let disclosureClick = NSClickGestureRecognizer(target: self, action: #selector(togglePolicyDisclosure))
+        disclosureRow.addGestureRecognizer(disclosureClick)
+
+        let planCard = PanelSection(rows: [
+            keepAliveSeg,
+            keepAliveNote,
+            makeHairlineDivider(),
+            disclosureRow,
+            policyDetailStack
+        ], spacing: 7)
+
+        func sleepToggle(_ name: String, _ symbol: String, badge: String? = nil,
+                         _ key: WritableKeyPath<SleepSettings, Bool>,
+                         _ shortDesc: String, tip: String) -> NSView {
             let sw = NSSwitch()
-            sw.target = self
-            sw.action = #selector(embeddedSleepSwitchChanged(_:))
             sleepSwitches.append((sw, key))
-            return makeSwitchBlock(
-                name, symbol: symbol, toggle: sw,
-                note: Theme.label(desc, size: 11.5, color: .secondaryLabelColor),
-                action: #selector(embeddedSleepSwitchChanged(_:))
-            )
+            return makeCompactSwitchRow(name, symbol: symbol, badge: badge, toggle: sw,
+                                        subtitle: shortDesc, tooltip: tip,
+                                        action: #selector(embeddedSleepSwitchChanged(_:)))
         }
-        let keepCard = PanelSection(rows: [
-            makeGroupHeading("息屏保活与唤醒"),
-            sleepToggle("息屏保活（保持运行）", "bolt.horizontal", \.keepRunning, "锁屏或熄屏后继续运行后台任务，定时休眠优先。"),
-            sleepToggle("传输文件时自动保活", "arrow.up.arrow.down", \.protectTransfers, "检测到活跃网络/磁盘传输时阻止休眠，结束后 30 秒恢复。"),
-            sleepToggle("播放音频时允许息屏", "speaker.wave.2", \.protectAudio, "放歌或播客时可先熄灭屏幕，但保持播放不中断。"),
-            sleepToggle("低电量自动省电", "battery.25percent", \.saveAtLowCharge, "电量低于 10% 时暂停保活并缩短息屏休眠时间。"),
-            sleepToggle("外接键鼠唤亮屏幕", "keyboard", \.wakeWithKeyboard, "连接 USB 或蓝牙键鼠时，按键或动鼠标可点亮屏幕。")
-        ], spacing: 9)
+        func sleepOptToggle(_ name: String, _ symbol: String,
+                            _ key: WritableKeyPath<SleepSettings, Bool?>,
+                            live: @escaping (SleepReport?) -> Bool?,
+                            _ shortDesc: String, tip: String) -> NSView {
+            let sw = NSSwitch()
+            sleepOptSwitches.append((sw, key, live))
+            return makeCompactSwitchRow(name, symbol: symbol, toggle: sw,
+                                        subtitle: shortDesc, tooltip: tip,
+                                        action: #selector(embeddedSleepOptSwitchChanged(_:)))
+        }
 
-        return makePageStack([makeSubpageHeader("显示与休眠"), extCard, policyCard, keepCard], spacing: 8)
+        // 2. Smart auto-guards (orthogonal to always-on keep-alive)
+        let guardCard = PanelSection(rows: [
+            sleepToggle("传输防休眠", "arrow.up.arrow.down", \.protectTransfers,
+                        "网络或磁盘传输结束 30 秒后自动休眠",
+                        tip: "检测到活跃网络（≥16 KB/s）或磁盘读写（≥1 MB/s）时暂缓休眠，结束后 30 秒自动恢复。"),
+            makeHairlineDivider(),
+            sleepToggle("播音频允许息屏", "speaker.wave.2", \.protectAudio,
+                        "息屏保持播放，暂停后恢复休眠",
+                        tip: "放歌或播客时可先熄灭屏幕，但保持音频播放不中断。"),
+            makeHairlineDivider(),
+            sleepToggle("低电强制深睡", "battery.25percent", badge: "≤10%", \.saveAtLowCharge,
+                        "用电池低于 10% 时暂停保活防关机",
+                        tip: "仅在使用电池且电量不超过 10% 时触发，暂停所有保活并尽快深睡。")
+        ], spacing: 7)
+
+        // 3. Background power reduction during dark-screen keep-alive
+        let bgEcoCard = PanelSection(rows: [
+            sleepToggle("息屏自动低电量", "leaf", \.darkLowPowerMode,
+                        "保活期压制同步与索引，亮屏秒恢复",
+                        tip: "息屏保活期间自动启用 macOS 低电量模式，压制 iCloud 同步、照片分析与重度后台任务，亮屏瞬间自动恢复你原本的设置。"),
+            makeHairlineDivider(),
+            sleepOptToggle("关闭 Power Nap", "moon.zzz", \.disablePowerNap, live: { $0?.powerNapDisabled },
+                           "停用系统息屏后的定期后台唤醒",
+                           tip: "关闭 macOS 息屏后的 Power Nap 定期后台同步与唤醒（邮件、iCloud、备份等）。"),
+            makeHairlineDivider(),
+            sleepOptToggle("暂停 Spotlight 索引", "magnifyingglass", \.disableSpotlightIndexing, live: { $0?.spotlightDisabled },
+                           "暂停磁盘索引减少读写，随时可恢复",
+                           tip: "暂停磁盘后台索引（mds_stores）减少息屏读写耗电；暂停期间新文件不更新聚焦搜索，随时可重新开启。")
+        ], spacing: 7)
+
+        // 4. External display & peripherals grouped cleanly together
+        desktopModeSeg.controlSize = .regular
+        desktopModeSeg.segmentStyle = .rounded
+        desktopModeSeg.segmentDistribution = .fillEqually
+        desktopModeSeg.target = self
+        desktopModeSeg.action = #selector(embeddedDesktopModeChanged(_:))
+        desktopModeNote.maximumNumberOfLines = 1
+        desktopModeNote.alignment = .right
+        desktopModeNote.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let extCard = PanelSection(rows: [
+            desktopModeSeg,
+            makeHairlineDivider(),
+            sleepToggle("外接键鼠唤亮", "keyboard", \.wakeWithKeyboard,
+                        "USB 或蓝牙键鼠按键、移动可唤亮屏幕",
+                        tip: "连接外接 USB 或蓝牙键鼠时保持监听，按键或移动鼠标可直接点亮屏幕。")
+        ], spacing: 7)
+
+        sleepStatusLabel.alignment = .right
+        sleepStatusLabel.maximumNumberOfLines = 1
+        sleepStatusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        return makePageStack([
+            makeSubpageHeader("显示与休眠"),
+            makeSectionSubheader("待机与息屏方案", trailing: sleepStatusLabel),
+            planCard,
+            makeSectionSubheader("智能守护", trailing: Theme.label("按需防打断", size: 11, color: .tertiaryLabelColor)),
+            guardCard,
+            makeSectionSubheader("后台降耗", trailing: Theme.label("压低息屏耗电", size: 11, color: .tertiaryLabelColor)),
+            bgEcoCard,
+            makeSectionSubheader("外接设备", trailing: desktopModeNote),
+            extCard
+        ], spacing: 6)
+    }
+
+    @objc private func togglePolicyDisclosure() {
+        policyDetailExpanded.toggle()
+        policyDetailStack.isHidden = !policyDetailExpanded
+        policyDisclosureChevron.image = NSImage(
+            systemSymbolName: policyDetailExpanded ? "chevron.down" : "chevron.right",
+            accessibilityDescription: nil
+        )
+        resizePanel()
+    }
+
+    private func shortKeyLabel(_ key: ShortPress) -> String {
+        switch key {
+        case .sleep: return "深睡"
+        case .display: return "息屏"
+        case .lock: return "锁屏"
+        }
     }
 
     private func refreshEmbeddedSleepPage() {
         let prefs = SleepPreferences.shared
         let current = prefs.report
+        let saving = current?.saving == true
+        let mode = prefs.settings.keepAliveMode
         sleepStatusLabel.stringValue = prefs.status
         desktopModeSeg.selectedSegment = DesktopController.shared.mode.rawValue
         desktopModeSeg.isEnabled = DesktopController.shared.supported
         desktopModeNote.stringValue = DesktopController.shared.status
-        for (btn, path, row) in sleepPopups {
-            let profile = prefs.settings[keyPath: path]
-            let tags = [Int(profile.key.rawValue), profile.idleSeconds, profile.sleepSeconds]
-            btn.selectItem(withTag: tags[row])
-            btn.isEnabled = (row == 0) ? (current?.keyMode != nil) : (current != nil)
-        }
-        for (sw, path) in sleepSwitches {
-            sw.state = prefs.settings[keyPath: path] ? .on : .off
-            if path == \SleepSettings.keepRunning && current?.saving == true {
-                sw.state = .off
-                sw.isEnabled = false
-            } else {
-                sw.isEnabled = current != nil
+
+        keepAliveSeg.selectedSegment = saving ? 0 : mode.rawValue
+        keepAliveSeg.isEnabled = current != nil && !saving
+        if saving {
+            keepAliveNote.stringValue = "电量 ≤10%，已临时暂停保活并优先允许深度休眠。"
+        } else {
+            switch mode {
+            case .off:
+                keepAliveNote.stringValue = "正常进入深度休眠，过夜约 3% 耗电，适合拔电待机。"
+            case .pluggedOnly:
+                keepAliveNote.stringValue = "插电不断网保活，拔电用电池自动进入深度休眠（推荐）。"
+            case .always:
+                keepAliveNote.stringValue = "插电与电池下均保持运行不深睡，纯电池过夜耗电较高。"
             }
         }
+
+        let battHeld = !saving && mode == .always
+        let plugHeld = !saving && (mode == .pluggedOnly || mode == .always)
+        let battText = battHeld ? "保活" : shortKeyLabel(prefs.settings.battery.key)
+        let plugText = plugHeld ? "保活" : shortKeyLabel(prefs.settings.plugged.key)
+        policyDisclosureSummary.stringValue = "电池\(battText) · 插电\(plugText)"
+        policyDisclosureChevron.image = NSImage(
+            systemSymbolName: policyDetailExpanded ? "chevron.down" : "chevron.right",
+            accessibilityDescription: nil
+        )
+
+        for (btn, path, row) in sleepPopups {
+            let profile = prefs.settings[keyPath: path]
+            let sleepTag = profile.sleepSeconds == 0 ? -1 : profile.sleepSeconds
+            let tags = [Int(profile.key.rawValue), profile.idleSeconds, sleepTag]
+            if !btn.selectItem(withTag: tags[row]) { btn.selectItem(at: 0) }
+            let colHeld = (path == \SleepSettings.battery) ? battHeld : plugHeld
+            let overriddenByKeepAlive = colHeld && (row == 0 || row == 2)
+            let baseEnabled = (row == 0) ? (current?.keyMode != nil) : (current != nil)
+            btn.isEnabled = baseEnabled && !overriddenByKeepAlive
+            btn.toolTip = overriddenByKeepAlive ? "当前由上方方案接管（短按仅息屏、不自动休眠）" : nil
+        }
+        if battHeld && plugHeld {
+            policyOverrideNote.stringValue = "提示：两列电源键与休眠当前均由「始终保活」接管。"
+            policyOverrideNote.isHidden = false
+        } else if plugHeld {
+            policyOverrideNote.stringValue = "提示：「接入电源」列由「仅插电保活」接管；电池列正常生效。"
+            policyOverrideNote.isHidden = false
+        } else {
+            policyOverrideNote.isHidden = true
+        }
+
+        for (sw, path) in sleepSwitches {
+            sw.state = prefs.settings[keyPath: path] ? .on : .off
+            sw.isEnabled = current != nil
+        }
+        for (sw, path, live) in sleepOptSwitches {
+            let effective = prefs.settings[keyPath: path] ?? live(current) ?? false
+            sw.state = effective ? .on : .off
+            sw.isEnabled = current != nil
+        }
+    }
+
+    @objc private func embeddedKeepAliveChanged(_ sender: NSSegmentedControl) {
+        guard let mode = SleepSettings.KeepAliveMode(rawValue: sender.selectedSegment) else { return }
+        SleepPreferences.shared.change { settings in
+            settings.keepAliveMode = mode
+            // Normalize legacy "never sleep" (0) out of the per-source sleep dropdown so keep-alive is the single source of truth.
+            if settings.battery.sleepSeconds == 0 { settings.battery.sleepSeconds = -1 }
+            if settings.plugged.sleepSeconds == 0 { settings.plugged.sleepSeconds = -1 }
+        }
+        refreshEmbeddedSleepPage()
+        updateSleepShortcuts()
+        resizePanel()
     }
 
     @objc private func embeddedDesktopModeChanged(_ sender: NSSegmentedControl) {
@@ -2302,6 +2566,13 @@ final class StatusPopoverController: NSViewController {
 
     @objc private func embeddedSleepSwitchChanged(_ sender: NSSwitch) {
         guard let entry = sleepSwitches.first(where: { $0.button === sender }) else { return }
+        SleepPreferences.shared.change { $0[keyPath: entry.path] = (sender.state == .on) }
+        refreshEmbeddedSleepPage()
+        updateSleepShortcuts()
+    }
+
+    @objc private func embeddedSleepOptSwitchChanged(_ sender: NSSwitch) {
+        guard let entry = sleepOptSwitches.first(where: { $0.button === sender }) else { return }
         SleepPreferences.shared.change { $0[keyPath: entry.path] = (sender.state == .on) }
         refreshEmbeddedSleepPage()
         updateSleepShortcuts()
@@ -2334,30 +2605,29 @@ final class StatusPopoverController: NSViewController {
 
         let tileRow = Theme.row([bootSwitchAndroidTile, bootSwitchLinuxTile, bootSwitchMenuTile], spacing: 8)
         tileRow.distribution = .fillEqually
-        bootSwitchNote.maximumNumberOfLines = 3
+        bootSwitchNote.maximumNumberOfLines = 2
         bootSwitchNote.lineBreakMode = .byWordWrapping
-        let tip = Theme.label("选择后仅对下一次重启生效，不会更改默认启动系统。", size: 11.5, color: .secondaryLabelColor)
-        tip.maximumNumberOfLines = 2
-        let card = PanelSection(rows: [tileRow, bootSwitchNote, tip], spacing: 10)
-        return makePageStack([makeSubpageHeader("切换系统", trailing: bootSwitchCancelBtn), card], spacing: 8)
+        let card = PanelSection(rows: [tileRow, makeHairlineDivider(), bootSwitchNote], spacing: 8)
+        return makePageStack([
+            makeSubpageHeader("切换系统", trailing: bootSwitchCancelBtn),
+            makeSectionSubheader("下次重启进入", trailing: Theme.label("单次生效，不改默认系统", size: 11, color: .tertiaryLabelColor)),
+            card
+        ], spacing: 6)
     }
 
     // MARK: - Subpage 5: Appearance & System Updates
 
     private func makeAppearancePage() -> NSStackView {
         let resetBtn = NSButton(title: "恢复默认", target: self, action: #selector(restoreBarDefaults))
-        resetBtn.bezelStyle = .rounded
-        resetBtn.controlSize = .small
+        resetBtn.isBordered = false
         resetBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
+        resetBtn.contentTintColor = .controlAccentColor
 
         barPreviewLabel.alignment = .center
         barPreviewLabel.lineBreakMode = .byTruncatingMiddle
-        barPreviewLabel.heightAnchor.constraint(equalToConstant: 22).isActive = true
+        barPreviewLabel.heightAnchor.constraint(equalToConstant: 20).isActive = true
 
-        var fieldRows: [NSView] = [
-            Theme.row([makeGroupHeading("顶部菜单栏显示项"), Theme.spacer(), resetBtn], spacing: 6),
-            barPreviewLabel
-        ]
+        var fieldRows: [NSView] = [barPreviewLabel, makeHairlineDivider()]
         for i in BarField.allCases.indices {
             let name = Theme.label("", size: 12.5)
             let value = Theme.label("", size: 11.5, color: .secondaryLabelColor)
@@ -2376,45 +2646,33 @@ final class StatusPopoverController: NSViewController {
                 b.isBordered = false
                 b.tag = i
                 b.isEnabled = up ? i > 0 : (i + 1 < BarField.allCases.count)
-                b.widthAnchor.constraint(equalToConstant: 26).isActive = true
-                b.heightAnchor.constraint(equalToConstant: 26).isActive = true
+                b.widthAnchor.constraint(equalToConstant: 24).isActive = true
+                b.heightAnchor.constraint(equalToConstant: 24).isActive = true
                 b.setAccessibilityLabel(up ? "左移" : "右移")
                 return b
             }
-            fieldRows.append(Theme.row([name, Theme.spacer(), value, arrow(true), arrow(false), toggle], spacing: 6))
+            fieldRows.append(Theme.row([name, Theme.spacer(), value, arrow(true), arrow(false), toggle], spacing: 5))
         }
         let barCard = PanelSection(rows: fieldRows, spacing: 5)
 
-        let quickWakeBlock = makeSwitchBlock(
-            "锁屏后快速回亮", symbol: "moon.zzz.fill",
-            toggle: quickWakeSwitch,
-            note: Theme.label("锁定后短暂延迟深度睡眠，方便立刻按电源键亮屏。", size: 11.5, color: .secondaryLabelColor),
-            action: #selector(quickWakeChanged(_:))
-        )
-        let wakeCard = PanelSection(rows: [quickWakeBlock], spacing: 6)
+        // Customizable Popover Layout card (user & community layout.json)
+        let densityRow = controlRow("弹窗密度", symbol: "rectangle.compress.vertical", control: layoutDensitySeg,
+                                    action: #selector(layoutDensityChanged(_:)))
+        let navColRow = controlRow("底部导航", symbol: "square.grid.2x2", control: navColumnsSeg,
+                                   action: #selector(navColumnsChanged(_:)))
+        let editLayoutBtn = NSButton(title: "编辑 layout.json…", target: self, action: #selector(openLayoutJSONFile))
+        editLayoutBtn.bezelStyle = .rounded; editLayoutBtn.controlSize = .small
+        editLayoutBtn.toolTip = "自由自定义面板宽度、板块排序、圆角、透明度与隐藏项"
+        let resetLayoutBtn = NSButton(title: "恢复默认", target: self, action: #selector(resetPopoverLayout))
+        resetLayoutBtn.bezelStyle = .rounded; resetLayoutBtn.controlSize = .small
+        let layoutCard = PanelSection(rows: [
+            densityRow,
+            navColRow,
+            makeHairlineDivider(),
+            Theme.row([editLayoutBtn, resetLayoutBtn, Theme.spacer()], spacing: 6),
+        ], spacing: 7)
 
-        updateSourcePopup.controlSize = .regular
-        updateSourcePopup.target = self
-        updateSourcePopup.action = #selector(updateSourcePopupChanged(_:))
-        for src in UpdateSource.allCases {
-            updateSourcePopup.addItem(withTitle: src.title)
-            updateSourcePopup.lastItem?.representedObject = src.rawValue
-        }
-        let srcIcon = Theme.icon("arrow.down.circle", size: 13)
-        srcIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
-        let sourceRow = Theme.row([srcIcon, Theme.label("更新下载源", size: 13),
-                                   Theme.spacer(), updateSourcePopup], spacing: 6)
-
-        checkUpdateBtn.target = self; checkUpdateBtn.action = #selector(openSelfUpdate)
-        checkUpdateBtn.bezelStyle = .rounded; checkUpdateBtn.controlSize = .regular
-        let sysSettingsBtn = NSButton(title: "系统设置…", target: self, action: #selector(openSettings))
-        sysSettingsBtn.bezelStyle = .rounded; sysSettingsBtn.controlSize = .regular
-        let quitBtn = NSButton(title: "退出状态栏", target: self, action: #selector(quitApp))
-        quitBtn.bezelStyle = .rounded; quitBtn.controlSize = .regular
-        let actionRow = Theme.row([checkUpdateBtn, sysSettingsBtn, Theme.spacer(), quitBtn], spacing: 6)
-
-        let sysCard = PanelSection(rows: [makeGroupHeading("更新与维护"), sourceRow, actionRow], spacing: 10)
-
+        // Permissions & System Behavior
         axGrantBtn.target = self; axGrantBtn.action = #selector(openStatusAccessibilityGuide)
         axGrantBtn.bezelStyle = .rounded; axGrantBtn.controlSize = .small
         daemonGrantBtn.target = self; daemonGrantBtn.action = #selector(openDaemonLoginItemsGuide)
@@ -2427,28 +2685,55 @@ final class StatusPopoverController: NSViewController {
         daemonIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
         let daemonRow = Theme.row([daemonIcon, Theme.label("后台电源服务", size: 12.5),
                                    Theme.spacer(), daemonStatusLabel, daemonGrantBtn], spacing: 6)
-        let permCard = PanelSection(rows: [makeGroupHeading("权限与后台服务"), axRow, daemonRow], spacing: 8)
-
-        // Customizable Popover Layout card (user & community layout.json)
-        let densityRow = controlRow("弹窗密度", symbol: "rectangle.compress.vertical", control: layoutDensitySeg,
-                                    action: #selector(layoutDensityChanged(_:)))
-        let navColRow = controlRow("底部导航", symbol: "square.grid.2x2", control: navColumnsSeg,
-                                   action: #selector(navColumnsChanged(_:)))
-        let editLayoutBtn = NSButton(title: "自定义布局 JSON…", target: self, action: #selector(openLayoutJSONFile))
-        editLayoutBtn.bezelStyle = .rounded; editLayoutBtn.controlSize = .small
-        let resetLayoutBtn = NSButton(title: "恢复默认布局", target: self, action: #selector(resetPopoverLayout))
-        resetLayoutBtn.bezelStyle = .rounded; resetLayoutBtn.controlSize = .small
-        let layoutTip = Theme.label("支持社区自定义面板宽度、板块排序、圆角与显隐。", size: 11, color: .secondaryLabelColor)
-        layoutTip.maximumNumberOfLines = 2
-        let layoutCard = PanelSection(rows: [
-            makeGroupHeading("弹窗布局（支持社区自定义）"),
-            densityRow,
-            navColRow,
-            Theme.row([editLayoutBtn, resetLayoutBtn, Theme.spacer()], spacing: 6),
-            layoutTip,
+        let quickWakeBlock = makeCompactSwitchRow(
+            "锁屏后快速回亮", symbol: "moon.zzz.fill",
+            toggle: quickWakeSwitch,
+            subtitle: "锁屏后短暂延迟深睡，方便立刻点亮",
+            tooltip: "锁定后短暂延迟进入深度睡眠，方便误锁时立刻按电源键秒亮。",
+            action: #selector(quickWakeChanged(_:))
+        )
+        let permCard = PanelSection(rows: [
+            axRow,
+            makeHairlineDivider(),
+            daemonRow,
+            makeHairlineDivider(),
+            quickWakeBlock
         ], spacing: 7)
 
-        return makePageStack([makeSubpageHeader("外观与系统更新"), barCard, layoutCard, wakeCard, permCard, sysCard], spacing: 8)
+        // Updates & Maintenance
+        updateSourcePopup.controlSize = .regular
+        updateSourcePopup.target = self
+        updateSourcePopup.action = #selector(updateSourcePopupChanged(_:))
+        for src in UpdateSource.allCases {
+            updateSourcePopup.addItem(withTitle: src.title)
+            updateSourcePopup.lastItem?.representedObject = src.rawValue
+        }
+        let srcIcon = Theme.icon("arrow.down.circle", size: 13)
+        srcIcon.widthAnchor.constraint(equalToConstant: 20).isActive = true
+        let sourceRow = Theme.row([srcIcon, Theme.label("更新下载源", size: 12.5),
+                                   Theme.spacer(), updateSourcePopup], spacing: 6)
+
+        checkUpdateBtn.target = self; checkUpdateBtn.action = #selector(openSelfUpdate)
+        checkUpdateBtn.bezelStyle = .rounded; checkUpdateBtn.controlSize = .regular
+        let sysSettingsBtn = NSButton(title: "系统设置…", target: self, action: #selector(openSettings))
+        sysSettingsBtn.bezelStyle = .rounded; sysSettingsBtn.controlSize = .regular
+        let quitBtn = NSButton(title: "退出状态栏", target: self, action: #selector(quitApp))
+        quitBtn.bezelStyle = .rounded; quitBtn.controlSize = .regular
+        let actionRow = Theme.row([checkUpdateBtn, sysSettingsBtn, Theme.spacer(), quitBtn], spacing: 6)
+
+        let sysCard = PanelSection(rows: [sourceRow, makeHairlineDivider(), actionRow], spacing: 8)
+
+        return makePageStack([
+            makeSubpageHeader("外观与系统更新"),
+            makeSectionSubheader("顶部菜单栏显示", trailing: resetBtn),
+            barCard,
+            makeSectionSubheader("弹窗布局", trailing: Theme.label("支持社区自定义", size: 11, color: .tertiaryLabelColor)),
+            layoutCard,
+            makeSectionSubheader("权限与系统行为", trailing: Theme.label("单权限微内核", size: 11, color: .tertiaryLabelColor)),
+            permCard,
+            makeSectionSubheader("更新与维护"),
+            sysCard
+        ], spacing: 6)
     }
 
     @objc private func layoutDensityChanged(_ sender: NSSegmentedControl) {
@@ -2491,8 +2776,12 @@ final class StatusPopoverController: NSViewController {
         manageBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
         pagePluginCardsStack.orientation = .vertical
         pagePluginCardsStack.alignment = .leading
-        pagePluginCardsStack.spacing = 8
-        return makePageStack([makeSubpageHeader("扩展插件", trailing: manageBtn), pagePluginCardsStack], spacing: 8)
+        pagePluginCardsStack.spacing = 6
+        return makePageStack([
+            makeSubpageHeader("扩展插件", trailing: manageBtn),
+            makeSectionSubheader("已加载插件卡片", trailing: Theme.label("沙箱隔离运行", size: 11, color: .tertiaryLabelColor)),
+            pagePluginCardsStack
+        ], spacing: 6)
     }
 
     @objc private func openToolboxPlugins() {
@@ -2928,11 +3217,22 @@ final class StatusPopoverController: NSViewController {
         let prefs = SleepPreferences.shared
         let report = prefs.report
         keepTile.isToggled = prefs.settings.keepRunning && report != nil && report?.saving != true
+        keepTile.setCaption(
+            (prefs.settings.keepAliveMode == .pluggedOnly && report?.saving != true) ? "插电保活" : "息屏保活"
+        )
         if report == nil {
             keepTile.toolTip = "后台电源服务未运行，点击查看开启引导"
             sleepMenuTile.toolTip = "后台电源服务未运行，点击查看开启引导"
         } else {
-            keepTile.toolTip = report?.saving == true ? "低电量，息屏保活已暂停" : "锁屏、熄屏后继续运行后台任务不断网"
+            if report?.saving == true {
+                keepTile.toolTip = "电量 ≤10%，息屏保活已暂停"
+            } else {
+                switch prefs.settings.keepAliveMode {
+                case .pluggedOnly: keepTile.toolTip = "仅插电时息屏保活（拔电允许深睡），点击关闭"
+                case .always: keepTile.toolTip = "始终息屏保活（插电与电池均不深睡），点击关闭"
+                case .off: keepTile.toolTip = "点击开启息屏保活（锁屏息屏后保持运行不断网）"
+                }
+            }
             sleepMenuTile.toolTip = prefs.timerLabel.map { "已预约 \($0) 休眠，点击调整或熄屏" } ?? "立即熄屏或设置定时休眠"
         }
         sleepMenuTile.isToggled = prefs.timerLabel != nil
@@ -3345,6 +3645,7 @@ final class StatusPopoverController: NSViewController {
                 : "检测到固件充电保护"
         }
         torchRow.isHidden = hiddenCtrls.contains("torch") || !s.torchAvailable
+        controlsCard.isHidden = pointerRow.isHidden && refreshBlock.isHidden && chargeRow.isHidden && fwUnlockRow.isHidden && torchRow.isHidden
         if s.torchAvailable {
             let tIdx: Int = (!s.torchLit || s.torchMa <= 0) ? 0 : (s.torchMa <= 140 ? 1 : (s.torchMa <= 320 ? 2 : 3))
             torchSeg.selectedSegment = tIdx
@@ -4623,6 +4924,7 @@ private final class SleepPreferences: NSObject {
     private(set) var settings = SleepSettings()
     private var window: NSWindow?
     private let state = Theme.label("", size: 12, color: .secondaryLabelColor)
+    private let keepAliveSeg = NSSegmentedControl(labels: ["关闭", "仅插电", "始终开启"], trackingMode: .selectOne, target: nil, action: nil)
     private let desktop = NSSegmentedControl(labels: ["双屏", "仅外屏", "黑屏触控板"],
         trackingMode: .selectOne, target: nil, action: nil)
     private let desktopState = Theme.label("", size: 12, color: .secondaryLabelColor)
@@ -4633,6 +4935,7 @@ private final class SleepPreferences: NSObject {
     ], spacing: 9)
     private var options = [(button: NSPopUpButton, path: WritableKeyPath<SleepSettings, SleepProfile>, row: Int)]()
     private var switches = [(button: NSSwitch, path: WritableKeyPath<SleepSettings, Bool>)]()
+    private var optSwitches = [(button: NSSwitch, path: WritableKeyPath<SleepSettings, Bool?>, live: (SleepReport?) -> Bool?)]()
     private var loadError: Error?
 
     override init() {
@@ -4672,6 +4975,9 @@ private final class SleepPreferences: NSObject {
         if report.transfer && report.hold { return "正在传输，保持运行中" }
         if report.audio && report.hold { return "正在播放，保持运行中" }
         if report.peripheral && report.hold { return "键鼠已连接，保持运行中" }
+        if settings.keepRunning && settings.keepRunningPluggedOnly {
+            return report.hold ? "仅插电保持运行中" : "仅插电保活（电池允许深睡）"
+        }
         if settings.keepRunning && report.hold { return "保持运行中" }
         return report.keyMode == nil ? "电源键自定义需要更新系统驱动" : "电源策略已启用"
     }
@@ -4705,24 +5011,37 @@ private final class SleepPreferences: NSObject {
     func refresh() {
         guard window != nil else { return }
         let current = report
+        let saving = current?.saving == true
+        let mode = settings.keepAliveMode
+        keepAliveSeg.selectedSegment = saving ? 0 : mode.rawValue
+        keepAliveSeg.isEnabled = current != nil && !saving
+        let battHeld = !saving && mode == .always
+        let plugHeld = !saving && (mode == .pluggedOnly || mode == .always)
         for (button, path, row) in options {
             let profile = settings[keyPath: path]
-            let tags = [Int(profile.key.rawValue), profile.idleSeconds, profile.sleepSeconds]
-            button.selectItem(withTag: tags[row])
-            button.isEnabled = row == 0 ? current?.keyMode != nil : current != nil
-            if row == 0 {
-                button.toolTip = current?.keyMode == nil ? "电源键自定义需要更新系统驱动" :
-                    "保持运行或连接扩展坞时，「锁屏并休眠」会改为锁屏并息屏"
+            let sleepTag = profile.sleepSeconds == 0 ? -1 : profile.sleepSeconds
+            let tags = [Int(profile.key.rawValue), profile.idleSeconds, sleepTag]
+            if !button.selectItem(withTag: tags[row]) { button.selectItem(at: 0) }
+            let colHeld = (path == \SleepSettings.battery) ? battHeld : plugHeld
+            let overridden = colHeld && (row == 0 || row == 2)
+            let baseEnabled = (row == 0) ? (current?.keyMode != nil) : (current != nil)
+            button.isEnabled = baseEnabled && !overridden
+            if overridden {
+                button.toolTip = "当前由上方「息屏保活」接管（短按仅息屏、不自动休眠）"
+            } else if row == 0 {
+                button.toolTip = current?.keyMode == nil ? "电源键自定义需要更新系统驱动" : nil
+            } else {
+                button.toolTip = nil
             }
         }
         for (button, path) in switches {
             button.state = settings[keyPath: path] ? .on : .off
-            if path == \SleepSettings.keepRunning && current?.saving == true {
-                button.state = .off
-                button.isEnabled = false
-            } else {
-                button.isEnabled = current != nil
-            }
+            button.isEnabled = current != nil
+        }
+        for (button, path, live) in optSwitches {
+            let effective = settings[keyPath: path] ?? live(current) ?? false
+            button.state = effective ? .on : .off
+            button.isEnabled = current != nil
         }
         state.stringValue = status
         state.toolTip = state.stringValue
@@ -4756,12 +5075,21 @@ private final class SleepPreferences: NSObject {
         }
         add(Theme.row([Theme.icon("power", size: 15), Theme.label("电源策略", size: 16, weight: .semibold),
                        Theme.spacer(), state]))
+        keepAliveSeg.target = self
+        keepAliveSeg.action = #selector(selectKeepAlive(_:))
+        keepAliveSeg.controlSize = .large
+        keepAliveSeg.segmentDistribution = .fillEqually
+        keepAliveSeg.setAccessibilityLabel("息屏保活模式")
+        add(PanelSection(rows: [
+            Theme.row([Theme.icon("bolt.horizontal"), Theme.label("息屏保活"), Theme.spacer()]),
+            keepAliveSeg
+        ]))
         let times = [(30, "30 秒"), (60, "1 分钟"), (120, "2 分钟"), (300, "5 分钟"),
                      (600, "10 分钟"), (900, "15 分钟"), (1800, "30 分钟")]
         let fields = [
             ("短按电源键", [(0, "锁屏并休眠"), (1, "锁屏并息屏"), (2, "仅锁屏")]),
             ("自动息屏", [(0, "跟随系统")] + times),
-            ("息屏后休眠", [(-1, "跟随系统"), (0, "永不")] + times)
+            ("息屏后休眠", [(-1, "跟随系统")] + times)
         ]
         var rows = [Theme.row([Theme.spacer(), column("使用电池"), column("接入电源")])]
         let sources = [\SleepSettings.battery, \SleepSettings.plugged]
@@ -4795,11 +5123,28 @@ private final class SleepPreferences: NSObject {
             row.toolTip = tip
             return row
         }
+        func optToggle(_ name: String, _ symbol: String, _ key: WritableKeyPath<SleepSettings, Bool?>,
+                       live: @escaping (SleepReport?) -> Bool?, _ tip: String) -> NSStackView {
+            let button = NSSwitch()
+            button.target = self
+            button.action = #selector(toggleOptOption(_:))
+            button.setAccessibilityLabel(name)
+            optSwitches.append((button, key, live))
+            let row = Theme.row([Theme.icon(symbol), Theme.label(name), Theme.spacer(), button], spacing: 9)
+            row.toolTip = tip
+            return row
+        }
         add(PanelSection(rows: [
-            toggle("保持运行", "bolt.horizontal", \.keepRunning, "锁屏或息屏后继续运行，定时休眠优先"),
-            toggle("传输时保持运行", "arrow.up.arrow.down", \.protectTransfers, "按网络和磁盘读写速度判断，传输结束 30 秒后恢复"),
+            toggle("传输文件时自动防休眠", "arrow.up.arrow.down", \.protectTransfers, "按网络和磁盘读写速度判断，传输结束 30 秒后恢复"),
             toggle("播放音频时允许息屏", "speaker.wave.2", \.protectAudio, "音频输出活跃时阻止休眠，屏幕仍可按时关闭"),
-            toggle("低电量自动省电", "battery.25percent", \.saveAtLowCharge, "电池不超过 10% 时暂停保持运行，最长 2 分钟息屏，息屏 1 分钟后休眠")
+            toggle("电量 ≤10% 强制允许深睡", "battery.25percent", \.saveAtLowCharge, "电池不超过 10% 时暂停保持运行，最长 2 分钟息屏，息屏 1 分钟后休眠")
+        ]))
+        add(PanelSection(rows: [
+            toggle("息屏保活自动开启低电量模式", "leaf", \.darkLowPowerMode, "息屏保活期间自动打开 macOS 低电量模式压制后台同步与索引，亮屏立即恢复"),
+            optToggle("关闭 Power Nap 后台唤醒", "moon.zzz", \.disablePowerNap, live: { $0?.powerNapDisabled },
+                      "关闭系统息屏后的 Power Nap 定期后台同步与唤醒"),
+            optToggle("暂停 Spotlight 后台索引", "magnifyingglass", \.disableSpotlightIndexing, live: { $0?.spotlightDisabled },
+                      "暂停磁盘后台索引减少息屏读写耗电，随时可重新开启")
         ]))
         desktop.target = self
         desktop.action = #selector(selectDesktop(_:))
@@ -4834,6 +5179,15 @@ private final class SleepPreferences: NSObject {
         }
     }
 
+    @objc private func selectKeepAlive(_ sender: NSSegmentedControl) {
+        guard let mode = SleepSettings.KeepAliveMode(rawValue: sender.selectedSegment) else { return }
+        change { settings in
+            settings.keepAliveMode = mode
+            if settings.battery.sleepSeconds == 0 { settings.battery.sleepSeconds = -1 }
+            if settings.plugged.sleepSeconds == 0 { settings.plugged.sleepSeconds = -1 }
+        }
+    }
+
     @objc private func selectDesktop(_ sender: NSSegmentedControl) {
         guard let mode = DesktopController.Mode(rawValue: sender.selectedSegment) else { return }
         DesktopController.shared.choose(mode)
@@ -4854,6 +5208,11 @@ private final class SleepPreferences: NSObject {
 
     @objc private func toggleOption(_ sender: NSSwitch) {
         guard let entry = switches.first(where: { $0.button === sender }) else { return }
+        change { $0[keyPath: entry.path] = sender.state == .on }
+    }
+
+    @objc private func toggleOptOption(_ sender: NSSwitch) {
+        guard let entry = optSwitches.first(where: { $0.button === sender }) else { return }
         change { $0[keyPath: entry.path] = sender.state == .on }
     }
 }

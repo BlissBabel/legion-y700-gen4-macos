@@ -40,6 +40,14 @@ final class ToolboxViewModel: ObservableObject {
     @Published var aligning = false
     @Published var checkedSystem: SystemRelease?
     @Published var plugins: [PluginDisplayItem] = []
+    @Published var cleaningLegacy = false
+    @Published var manualTccGuideContext: ManualTccGuideContext? = nil
+
+    struct ManualTccGuideContext: Identifiable, Sendable {
+        let id = UUID()
+        let bundleNames: [String]
+        let reason: String
+    }
 
     var pendingOrFaultedPluginCount: Int {
         plugins.filter { $0.trust == .pending || $0.runtimeState == .faulted }.count
@@ -65,7 +73,7 @@ final class ToolboxViewModel: ObservableObject {
     }
 
     var busy: Bool {
-        scanning || changing != nil || aligning || checkingComponents || checkingSystem || repairingIdentity
+        scanning || changing != nil || aligning || checkingComponents || checkingSystem || repairingIdentity || cleaningLegacy
     }
 
     func checkSystem() {
@@ -354,8 +362,41 @@ final class ToolboxViewModel: ObservableObject {
                 ToolboxScanner.resetTccPermission(service: service, bundleId: bundleId)
             }.value
             showBanner(msg, isError: !ok)
+            if !ok && (msg.contains("-10814") || msg.contains("No such bundle") || msg.contains("Could not find")) {
+                let shortName = bundleId.split(separator: ".").last.map(String.init) ?? bundleId
+                manualTccGuideContext = ManualTccGuideContext(
+                    bundleNames: [shortName],
+                    reason: "旧应用文件已不在磁盘上，macOS 系统限制程序自动移除该条目，请按下方 3 步手动点「-」清理。"
+                )
+            }
             refresh()
         }
+    }
+
+    func cleanupLegacyApps() {
+        guard !cleaningLegacy else { return }
+        cleaningLegacy = true
+        Task {
+            defer { cleaningLegacy = false }
+            let result = await Task.detached {
+                ToolboxScanner.cleanupLegacyStandaloneApps()
+            }.value
+            showBanner(result.message, isError: !result.ok)
+            if !result.manualTccRemovals.isEmpty {
+                manualTccGuideContext = ManualTccGuideContext(
+                    bundleNames: result.manualTccRemovals,
+                    reason: "旧组件文件已卸载完成，但以下旧权限记录因历史包缺失无法由系统自动抹除，请按下方 3 步在系统设置中点「-」彻底清理。"
+                )
+            }
+            refresh()
+        }
+    }
+
+    func openManualTccCleanupGuide() {
+        manualTccGuideContext = ManualTccGuideContext(
+            bundleNames: ["EldenKeyboard", "EldenPad"],
+            reason: "新版已将悬浮键盘与触控板整合进单权限宿主 EldenStatus，系统设置里只需保留 EldenStatus 一条授权，其余旧项均可手动移除。"
+        )
     }
 
     func runAdminCommand(_ command: String, successFallback: String) {
@@ -735,6 +776,10 @@ private struct PermissionsPage: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    if snap.legacyResidue.hasLegacyResidue {
+                        LegacyResidueBanner(residue: snap.legacyResidue, vm: vm)
+                    }
+
                     if displayedItems.isEmpty {
                         VStack(spacing: 10) {
                             Image(systemName: "checkmark.shield.fill")
@@ -790,13 +835,152 @@ private struct PermissionsPage: View {
                                     .controlSize(.small)
                             }
                         }
-                        Text("授权完成后切回本窗口自动刷新；更新后若旧开关失效，点行尾「⋯ → 重置旧记录」再重新开启。")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Text("授权完成后切回本窗口自动刷新；仅需保留 EldenStatus 唯一授权。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("清理旧权限残留指引…") {
+                                vm.openManualTccCleanupGuide()
+                            }
+                            .buttonStyle(.link)
+                            .controlSize(.small)
+                        }
                     }
                     .padding(.horizontal, 4)
                 }
                 .padding(20)
+            }
+        }
+        .sheet(item: $vm.manualTccGuideContext) { ctx in
+            LegacyTccManualGuideSheet(context: ctx) {
+                vm.manualTccGuideContext = nil
+                vm.refresh()
+            }
+        }
+    }
+}
+
+private struct LegacyResidueBanner: View {
+    let residue: LegacyResidueInfo
+    @ObservedObject var vm: ToolboxViewModel
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "sparkles.rectangle.stack")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 34)
+                .background(Color.orange.gradient, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("检测到旧版独立组件残留（可能导致键盘不自动弹出或重复授权）")
+                    .font(.subheadline.weight(.semibold))
+                Text("发现：\(residue.residueItems.joined(separator: "、"))。新版已整合进单权限宿主 EldenStatus，建议一键清理（会自动保留你的键盘布局与快捷键配置）。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 10)
+
+            Button {
+                vm.cleanupLegacyApps()
+            } label: {
+                if vm.cleaningLegacy {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text("一键清理旧组件与权限")
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .disabled(vm.cleaningLegacy)
+        }
+        .padding(14)
+        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+        )
+    }
+}
+
+private struct LegacyTccManualGuideSheet: View {
+    let context: ToolboxViewModel.ManualTccGuideContext
+    let onDone: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Image(systemName: "hand.raised.slash.fill")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 38, height: 38)
+                    .background(Color.orange.gradient, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("手动移除系统设置里的旧权限残留")
+                        .font(.headline)
+                    Text(context.reason)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                guideStep(
+                    number: "1",
+                    title: "打开「系统与App保护覆盖」设置页",
+                    detail: "点击下方蓝色主按钮直达系统设置对应列表（如系统弹窗要求解锁，请先输入密码）。"
+                )
+                Divider()
+                guideStep(
+                    number: "2",
+                    title: "仅保留 EldenStatus，选中旧条目",
+                    detail: "确保列表中只保留并开启 EldenStatus；如果看到旧版 \(context.bundleNames.joined(separator: "、")) 或灰白失效图标，单击选中该行。"
+                )
+                Divider()
+                guideStep(
+                    number: "3",
+                    title: "点击列表左下角「-」号彻底删除",
+                    detail: "移除后旧僵尸项会立刻消失（不会影响键盘和触控板，它们已由 EldenStatus 托管）。"
+                )
+            }
+            .padding(14)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            HStack(spacing: 10) {
+                Button("① 打开「系统与App保护覆盖」") {
+                    ToolboxScanner.openTarget(.accessibility)
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button("顺手检查「输入监控」") {
+                    ToolboxScanner.openTarget(.inputMonitoring)
+                }
+                .buttonStyle(.bordered)
+
+                Spacer()
+
+                Button("我已清理完毕") {
+                    onDone()
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(22)
+        .frame(width: 540)
+    }
+
+    private func guideStep(number: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text(number)
+                .font(.caption.bold())
+                .foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(Color.accentColor, in: Circle())
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.subheadline.weight(.semibold))
+                Text(detail).font(.caption).foregroundStyle(.secondary)
             }
         }
     }

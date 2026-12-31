@@ -397,12 +397,21 @@ enum ToolboxScanner {
             ensureIdentityOtaPath: ensureOtaPath
         )
 
+        let legacyResidue = LegacyResidueInfo(
+            hostedByStatus: keyboardHostedByStatus || padHostedByStatus,
+            legacyKeyboardApp: fileExists("/Applications/EldenKeyboard.app"),
+            legacyKeyboardAgent: keyboardAgentOn,
+            legacyKeyboardRunning: isProcessRunning(exactName: "EldenKeyboard"),
+            legacyPadApp: fileExists("/Applications/EldenPad.app") || fileExists(padPath)
+        )
+
         return ToolboxSnapshot(
             scannedAt: Date(),
             tools: tools,
             permissions: permissions,
             unlockStatus: unlockSnap,
-            system: sys
+            system: sys,
+            legacyResidue: legacyResidue
         )
     }
 
@@ -650,6 +659,87 @@ enum ToolboxScanner {
         let (rc, _) = runCapture("/usr/bin/defaults", ["write", "org.erhai.sm8750-rotated", "Locked", "-bool", locked ? "true" : "false"], timeoutSec: 2.0)
         _ = runCapture("/usr/bin/notifyutil", ["-p", "org.erhai.sm8750-rotated.prefs"], timeoutSec: 2.0)
         return rc == 0 ? (true, locked ? "已锁定当前屏幕方向。" : "已恢复自动旋转。") : (false, "写入旋转锁定配置失败。")
+    }
+
+    /// Cleans up redundant standalone legacy apps & LaunchAgents once EldenStatus hosts workers.
+    /// Crucial macOS order: reset legacy TCC entries BEFORE deleting .app bundles to avoid OSStatus -10814 orphans.
+    static func cleanupLegacyStandaloneApps() -> LegacyCleanupResult {
+        let home = NSHomeDirectory()
+        let uid = getuid()
+        let fm = FileManager.default
+        var cleaned: [String] = []
+        var manualTcc: [String] = []
+
+        let legacyKbApp = "/Applications/EldenKeyboard.app"
+        let legacyPadApp = "/Applications/EldenPad.app"
+        let legacyNestedPad = "/Applications/EldenStatus.app/Contents/PlugIns/EldenPad.app"
+        let userKbPlist = "\(home)/Library/LaunchAgents/org.elden.EldenKeyboard.plist"
+        let sysKbPlist = "/Library/LaunchAgents/org.elden.EldenKeyboard.plist"
+
+        func tryResetAll(bundleId: String, label: String) {
+            let (rc, _) = runCapture("/usr/bin/tccutil", ["reset", "All", bundleId], timeoutSec: 5.0)
+            if rc == 0 {
+                cleaned.append("\(label) 旧权限")
+            } else {
+                manualTcc.append(label)
+            }
+        }
+
+        // 1. Reset TCC BEFORE removing bundles so LaunchServices can still resolve their bundle IDs.
+        if fileExists(legacyKbApp) || fileExists(userKbPlist) || fileExists(sysKbPlist) || isProcessRunning(exactName: "EldenKeyboard") {
+            tryResetAll(bundleId: "org.elden.EldenKeyboard", label: "EldenKeyboard")
+        }
+        if fileExists(legacyPadApp) || fileExists(legacyNestedPad) {
+            tryResetAll(bundleId: "org.elden.EldenPad", label: "EldenPad")
+        }
+
+        // 2. Disable legacy LaunchAgent cleanly (Pitfall #59 BTM-safe: bootout + disable without unlinking plist)
+        //    and stop standalone legacy processes while preserving user keyboard preferences.
+        _ = runCapture("/bin/launchctl", ["bootout", "gui/\(uid)/org.elden.EldenKeyboard"], timeoutSec: 5.0)
+        let (disRc, _) = runCapture("/bin/launchctl", ["disable", "gui/\(uid)/org.elden.EldenKeyboard"], timeoutSec: 5.0)
+        if disRc == 0 && (fileExists(userKbPlist) || fileExists(sysKbPlist)) {
+            cleaned.append("旧键盘登录自启项（已禁用）")
+        }
+        _ = runCapture("/usr/bin/pkill", ["-x", "EldenKeyboard"], timeoutSec: 3.0)
+        _ = runCapture("/usr/bin/pkill", ["-x", "EldenPad"], timeoutSec: 3.0)
+
+        // 3. Remove redundant .app bundles (preserve ~/Library/Preferences/org.elden.EldenKeyboard.plist).
+        var rootRemovals: [String] = []
+        for path in [legacyKbApp, legacyPadApp, legacyNestedPad] where fileExists(path) {
+            if (try? fm.removeItem(atPath: path)) != nil {
+                cleaned.append(URL(fileURLWithPath: path).lastPathComponent)
+            } else {
+                rootRemovals.append(path)
+            }
+        }
+        if !rootRemovals.isEmpty {
+            let quoted = rootRemovals.map { "'\($0)'" }.joined(separator: " ")
+            let (admOk, admOut) = runAdminScript(shellCommand: "rm -rf \(quoted)")
+            if admOk {
+                for p in rootRemovals { cleaned.append(URL(fileURLWithPath: p).lastPathComponent) }
+            } else {
+                return LegacyCleanupResult(
+                    ok: false,
+                    cleanedItems: cleaned,
+                    manualTccRemovals: manualTcc,
+                    message: "移除旧组件需要管理员权限：\(admOut)"
+                )
+            }
+        }
+
+        // 4. Kickstart single-permission host so elden-kbd-worker takes over immediately.
+        _ = runCapture("/bin/launchctl", ["kickstart", "-k", "gui/\(uid)/org.elden.EldenStatus"], timeoutSec: 5.0)
+
+        let summary = cleaned.isEmpty ? "未发现需要移除的旧组件文件。" : "已清理：\(cleaned.joined(separator: "、"))（已保留个人键盘设置）。"
+        if !manualTcc.isEmpty {
+            return LegacyCleanupResult(
+                ok: true,
+                cleanedItems: cleaned,
+                manualTccRemovals: manualTcc,
+                message: "\(summary) 以下旧权限记录需按引导手动点「-」移除：\(manualTcc.joined(separator: "、"))。"
+            )
+        }
+        return LegacyCleanupResult(ok: true, cleanedItems: cleaned, manualTccRemovals: [], message: summary)
     }
 
     static func resetTccPermission(service: String, bundleId: String) -> (Bool, String) {

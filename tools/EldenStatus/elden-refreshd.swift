@@ -612,6 +612,9 @@ enum PowerPreset: String {
     // Admit the kernel's 200 ms CPU and 300 ms GPU touch floors before the first
     // event. DVFS still idles freely; no userspace timer or per-gesture writes.
     static let ecoDisplayLimits = ClockLimits(2400000,2649600,734)
+    // Screen-off keep-alive ceiling: clamp to verified low OPPs (0.96 / 1.21 GHz, GPU 160 MHz)
+    // and disable interactive touch/UI boost floor while display is off. Restored immediately on wake.
+    static let darkScreenLimits = ClockLimits(960000,1209600,160,interactiveFloorMode:0)
     // Stock ZUXOS Savage (case 300 + gpu_2) chassis-skin steps on quiet-therm (0x14b):
     // 48 C -> GPU cap 900 MHz (keep Savage v2 active floors & damping);
     // >= 50 C -> GPU cap 660 MHz (release active floors so chassis can cool, keep smooth damping & DCVS).
@@ -648,9 +651,11 @@ struct ClockLimits: Equatable {
     static let min0Key = "kern.erhai_cpu.min0_khz"
     static let min1Key = "kern.erhai_cpu.min1_khz"
     static let downRateLimitKey = "kern.erhai_cpu.down_rate_limit_us"
+    static let interactiveFloorKey = "kern.erhai_cpu.interactive_floor_mode"
     static let gpuMinKey = "machdep.sm8750_gpu_min_mhz"
     static let gpuBusyTargetKey = "machdep.sm8750_gpu_busy_target"
     static let defaultDownRateLimitUs: Int32 = 1000
+    static let defaultInteractiveFloorMode: Int32 = 1
     static let defaultGpuBusyTarget: Int32 = 750
     let cpu0, cpu1, gpu: Int32
     let thermalProfile: Int32
@@ -658,13 +663,16 @@ struct ClockLimits: Equatable {
     let min0Khz: Int32
     let min1Khz: Int32
     let downRateLimitUs: Int32
+    let interactiveFloorMode: Int32
     let gpuMinMhz: Int32
     let gpuBusyTarget: Int32
     init(_ a:Int32, _ b:Int32, _ g:Int32, thermalProfile: Int32 = 0, allClusters: Int32 = 0,
          min0Khz: Int32 = 0, min1Khz: Int32 = 0, downRateLimitUs: Int32 = ClockLimits.defaultDownRateLimitUs,
+         interactiveFloorMode: Int32 = ClockLimits.defaultInteractiveFloorMode,
          gpuMinMhz: Int32 = 0, gpuBusyTarget: Int32 = ClockLimits.defaultGpuBusyTarget) {
         cpu0 = a; cpu1 = b; gpu = g; self.thermalProfile = thermalProfile; self.allClusters = allClusters
         self.min0Khz = min0Khz; self.min1Khz = min1Khz; self.downRateLimitUs = downRateLimitUs
+        self.interactiveFloorMode = interactiveFloorMode
         self.gpuMinMhz = gpuMinMhz; self.gpuBusyTarget = gpuBusyTarget
     }
     var summary: String {
@@ -696,6 +704,7 @@ struct ClockLimits: Equatable {
             (Self.min0Key, min0Khz),
             (Self.min1Key, min1Khz),
             (Self.downRateLimitKey, downRateLimitUs),
+            (Self.interactiveFloorKey, interactiveFloorMode),
             (Self.gpuMinKey, gpuMinMhz),
             (Self.gpuBusyTargetKey, gpuBusyTarget),
         ]
@@ -717,6 +726,7 @@ struct ClockLimits: Equatable {
             (min0Key, 0),
             (min1Key, 0),
             (downRateLimitKey, defaultDownRateLimitUs),
+            (interactiveFloorKey, defaultInteractiveFloorMode),
             (gpuMinKey, 0),
             (gpuBusyTargetKey, defaultGpuBusyTarget),
         ]
@@ -1060,11 +1070,11 @@ struct PowerCurve {
         }
         previous = preset
         if r.thermalState >= 2 { return (PowerPreset.eco.limits(2),"过热保护") }
-        // While display is off (screen-off keep-alive), clamp CPU/GPU to the lowest verified eco ceiling
-        // (1.56 / 1.96 GHz, GPU 443 MHz, zero active floors) across ALL presets so background daemon
-        // wakeups cannot spike voltage/power; display wake restores the chosen preset on the next tick.
+        // While display is off (screen-off keep-alive), clamp CPU/GPU to verified low dark-screen OPPs
+        // (0.96 / 1.21 GHz, GPU 160 MHz, zero active/interactive floors) across ALL presets so background
+        // daemon wakeups cannot spike voltage/power; display wake restores the chosen preset on the next tick.
         if !displayOn {
-            return (PowerPreset.eco.limits(2), "息屏节能")
+            return (PowerPreset.darkScreenLimits, "息屏节能")
         }
         let label = low && request != .eco ? "低电量" : ["常温","温热","高温"][stage]
         if preset == .performance {
@@ -1631,16 +1641,18 @@ while gTerminateRequested == 0 {
     }
 
     // Apply the panel decision before slower audio, transfer and dock probes.
-    if sleepDue {
+    if sleepDue || wasOn != cachedDisplayOn {
         lastSleepCheck = uptime
         let pending = policyService.property("sm8750-policy-power-sleep-pending" as CFString, optional: true) as? NSNumber
         let sample = SleepSample(time: now, uptime: uptime, displayOn: cachedDisplayOn,
             plugged: cachedBattery.externalConnected, percent: cachedBattery.percent,
             idle: idleTimes.sleep, docked: dockActive(),
             keyPending: pending?.uint32Value ?? 0 != 0)
+        var lpmChanged = false
         autoreleasepool {
-            sleepService.tick(sample, configVersion: fileMtime(SleepSettings.url.path))
+            lpmChanged = sleepService.tick(sample, configVersion: fileMtime(SleepSettings.url.path))
         }
+        if lpmChanged { lastPowerCheck = 0 }
     }
 
     usleep(sleepUs)
