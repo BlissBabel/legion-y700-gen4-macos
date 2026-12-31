@@ -382,6 +382,26 @@ def read_release_index(opener, url: str) -> Any:
         return None
 
 
+def public_channel_release(opener, mirrored: tuple[str, bool] | None) -> tuple[str, bool] | None:
+    """Use the mirror alone only when the upstream list is unavailable."""
+    api = f"https://api.github.com/repos/{network.GITHUB_REPO}/releases"
+    rows = read_release_index(opener, f"{api}?per_page=10")
+    if not isinstance(rows, list):
+        return mirrored
+
+    current = newest_channel_release(rows)
+    if mirrored and (not current or channel_version(mirrored[0]) >= channel_version(current[0])):
+        # A missing tag may be on a later page or withdrawn. Only GitHub can confirm its channel.
+        tag = mirrored[0]
+        if not any(isinstance(row, dict) and row.get("tag_name") == tag for row in rows):
+            release = read_release_index(opener, f"{api}/tags/{tag}")
+            if isinstance(release, dict) and release.get("tag_name") == tag:
+                current = newest_channel_release([release, *rows])
+    if not current:
+        raise RuntimeError("GitHub 当前没有可用的公开发布版本。")
+    return current
+
+
 def resolve_latest_prerelease_tag(state: WizardState) -> tuple[str, bool]:
     """Prefer structured channel metadata over the legacy HTML fallback."""
     opener = network._build_url_opener(state)
@@ -391,15 +411,7 @@ def resolve_latest_prerelease_tag(state: WizardState) -> tuple[str, bool]:
     if official or (auto and state.mirror_mode not in ("proxy", "custom", "offline")):
         index = read_release_index(opener, network.OFFICIAL_INDEX)
     mirrored = newest_channel_release(index.get("releases"), official=True) if isinstance(index, dict) else None
-    api_url = f"https://api.github.com/repos/{network.GITHUB_REPO}/releases?per_page=10"
-    upstream = newest_channel_release(read_release_index(opener, api_url))
-
-    # The same tag can be promoted while the mirror still marks it as a preview.
-    choices = [release for release in (mirrored, upstream) if release]
-    if choices:
-        tag, preview = max(choices, key=lambda release: (channel_version(release[0]), not release[1]))
-    else:
-        tag, preview = latest_tag_from_html(state, opener), True
+    tag, preview = public_channel_release(opener, mirrored) or (latest_tag_from_html(state, opener), True)
 
     if official and not auto:
         try:

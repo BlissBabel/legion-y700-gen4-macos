@@ -234,7 +234,10 @@ class UpdatePaths(unittest.TestCase):
             state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
             api = json.dumps([dict(tag_name=candidate, prerelease=True)]).encode()
             opener = mock.Mock()
-            opener.open.side_effect = [io.BytesIO(index), io.BytesIO(api) if candidate else http.client.IncompleteRead(b"")]
+            opener.open.side_effect = [
+                io.BytesIO(index), io.BytesIO(api) if candidate else http.client.IncompleteRead(b""),
+                io.BytesIO(json.dumps(dict(tag_name=stable, prerelease=False)).encode()),
+            ]
             with (self.subTest(candidate=candidate), mock.patch.dict(os.environ, ELDEN_OTA_AUTO_MIRROR="0"),
                   mock.patch.object(su.network, "_build_url_opener", return_value=opener)):
                 result = su.resolve_latest_prerelease_tag(state)
@@ -244,6 +247,30 @@ class UpdatePaths(unittest.TestCase):
                 else:
                     self.assertEqual(result, (stable, False))
                     self.assertEqual(state.mirror_mode, "official")
+
+    def test_mirror_only_preview_requires_a_public_release_when_github_answers(self):
+        su = self.su
+        stable, preview = "v1.0.6-elden", "v1.1.0-elden"
+        listed = [dict(tag_name=stable, prerelease=False)]
+        public = dict(tag_name=preview, draft=False, prerelease=True)
+        for detail, expected in (
+            (None, (stable, False)),
+            (dict(public, draft=True), (stable, False)),
+            (dict(public, tag_name="v1.2.0-elden"), (stable, False)),
+            (public, (preview, True)),
+            (dict(public, prerelease=False), (preview, False)),
+        ):
+            with (self.subTest(detail=detail),
+                  mock.patch.object(su, "read_release_index", side_effect=[listed, detail]) as read):
+                self.assertEqual(su.public_channel_release(None, (preview, True)), expected)
+                self.assertTrue(read.call_args.args[1].endswith("/releases/tags/" + preview))
+
+        # A failed request allows mirror fallback. A successful empty list does not.
+        with mock.patch.object(su, "read_release_index", return_value=None):
+            self.assertEqual(su.public_channel_release(None, (preview, True)), (preview, True))
+        with mock.patch.object(su, "read_release_index", side_effect=[[], None]):
+            with self.assertRaisesRegex(RuntimeError, "公开发布"):
+                su.public_channel_release(None, (preview, True))
 
     def test_partial_mirror_and_promoted_releases(self):
         su = self.su
@@ -284,32 +311,43 @@ class UpdatePaths(unittest.TestCase):
         files = self.prebuilt_files()
         index = {"releases": [self.official_row(tag, False, files)]}
         sums = files["PREBUILT-SHA256SUMS"]
-        for changed in (False, True):
+        for failure, changed in (
+            ("manifest", False), ("manifest", True),
+            ("timeout", False), ("timeout", True),
+            ("corrupt", False), ("corrupt", True),
+        ):
             state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
             opener = mock.Mock()
+            first = {
+                "manifest": [io.BytesIO(sums), TimeoutError("manifest")],
+                "timeout": [TimeoutError("sums")],
+                "corrupt": [io.BytesIO(self.sums.encode())],
+            }[failure]
             opener.open.side_effect = [
-                io.BytesIO(json.dumps(index).encode()), io.BytesIO(sums), TimeoutError("manifest"),
+                io.BytesIO(json.dumps(index).encode()), *first,
                 io.BytesIO(self.sums.encode() if changed else sums), io.BytesIO(self.manifest),
             ]
-            with (self.subTest(changed=changed), mock.patch.dict(os.environ, ELDEN_OTA_AUTO_MIRROR="1"),
+            with (self.subTest(failure=failure, changed=changed), mock.patch.dict(os.environ, ELDEN_OTA_AUTO_MIRROR="1"),
                   mock.patch.object(su.network, "_build_url_opener", return_value=opener),
                   mock.patch.object(dl, "probe_fastest_mirror"),
                   mock.patch.object(su, "probe_live_tablet_root_disk", return_value=None)):
                 if changed:
-                    with self.assertRaisesRegex(dl.DownloadFailure, "重新检查") as failure:
+                    with self.assertRaisesRegex(dl.DownloadFailure, "重新检查") as conflict:
                         su.check_remote_release(state)
-                    self.assertFalse(failure.exception.retryable)
-                    self.assertEqual(opener.open.call_count, 4)
+                    self.assertFalse(conflict.exception.retryable)
+                    self.assertEqual(opener.open.call_count, len(first) + 2)
                 else:
                     info = su.check_remote_release(state)
                     self.assertEqual(info["release_tag"], tag)
                     self.assertEqual(info["sums_sha256"], hashlib.sha256(sums).hexdigest())
-                self.assertIn(f"/download/{tag}/", opener.open.call_args_list[3].args[0].full_url)
+                retry = opener.open.call_args_list[len(first) + 1].args[0]
+                self.assertIn(f"/download/{tag}/PREBUILT-SHA256SUMS", retry.full_url)
 
     def test_preview_check_keeps_one_json_document_after_failover(self):
         su = self.su
         tag = "v1.1.0-elden"
-        row = self.official_row(tag, True, self.prebuilt_files())
+        files = self.prebuilt_files()
+        row = self.official_row(tag, True, files)
 
         for legacy in (True, False):
             with self.subTest(legacy=legacy):
@@ -322,7 +360,7 @@ class UpdatePaths(unittest.TestCase):
                     if req.full_url.startswith(su.network.OFFICIAL_SITE):
                         raise TimeoutError("mirror file timeout")
                     self.assertIn(f"/download/{tag}/", req.full_url)
-                    return self.remote(req)
+                    return io.BytesIO(files[req.full_url.rsplit("/", 1)[1]])
 
                 opener = mock.Mock()
                 opener.open.side_effect = fetch

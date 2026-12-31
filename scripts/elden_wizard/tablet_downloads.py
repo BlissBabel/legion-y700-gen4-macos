@@ -291,9 +291,18 @@ class TabletDownloads:
         url, sha, _ = network.official_asset(self.tag, self.assets, name, expected)
         return url, sha
 
+    def _pin_sums(self, mode: str, digest: str) -> None:
+        if self.sums_sha256 is None:
+            self.sums_sha256 = digest
+        elif digest != self.sums_sha256:
+            raise DownloadFailure(mode, ValueError("换源后版本校验清单发生变化，请重新检查更新。"), retryable=False)
+
     def metadata(self, state: WizardState) -> tuple[str, str, dict, dict]:
         opener = network._build_url_opener(state)
         url, sha = self.resolve(state, "PREBUILT-SHA256SUMS")
+        # The index already identifies the build, even if the first transfer fails.
+        if sha:
+            self._pin_sums(state.mirror_mode, sha)
         if state.mirror_mode == "official" and self.assets is not None:
             require_prebuilt_assets(self.tag, self.assets)
         with opener.open(urllib.request.Request(url, headers={"User-Agent": "elden-self-update/1.0"}),
@@ -303,10 +312,7 @@ class TabletDownloads:
         if sha and digest != sha:
             raise ValueError("官网镜像校验清单摘要不符。")
         expected = releases.parse_prebuilt_sums(body.decode("utf-8"))
-        # Pin before the next request: retrying the manifest must not change builds.
-        if self.sums_sha256 is not None and digest != self.sums_sha256:
-            raise DownloadFailure(state.mirror_mode, ValueError("换源后版本校验清单发生变化，请重新检查更新。"), retryable=False)
-        self.sums_sha256 = digest
+        self._pin_sums(state.mirror_mode, digest)
         manifest = "prebuilt-manifest.json"
         target, sha = self.resolve(state, manifest, expected[manifest])
         req = urllib.request.Request(target, headers={"User-Agent": "elden-self-update/1.0"})
