@@ -121,7 +121,53 @@ struct TestEldenToolbox {
         ) == nil)
     }
 
+    static func testReleasePagination() async throws {
+        typealias Info = ComponentPackage.ReleaseInfo
+        let tag = "v1.1.0-elden"
+        let mirror = try JSONDecoder().decode(OfficialRelease.Index.self, from: Data("""
+        {"releases":[{"tag":"v1.0.10-elden","prerelease":false},{"tag":"\(tag)","prerelease":true}]}
+        """.utf8))
+        let patches = (1...10).reversed().map { ["tag_name": "v1.0.\($0)-elden", "assets": []] as [String: Any] }
+        let preview: [String: Any] = ["tag_name": tag, "prerelease": true, "assets": []]
+        func choose(_ count: Int, detail: [String: Any]?) async throws -> Info? {
+            var queries = 0
+            let result = try await Info.publicRelease(mirror: mirror) { url in
+                if url.path.hasSuffix("/releases") {
+                    let page = count == 10 ? patches : Array(patches.suffix(count)) + [preview]
+                    return try JSONSerialization.data(withJSONObject: page)
+                }
+                precondition(url.host == "api.github.com" && url.path.hasSuffix("/releases/tags/" + tag))
+                queries += 1
+                guard let detail else { throw URLError(.timedOut) }
+                return try JSONSerialization.data(withJSONObject: detail)
+            }
+            precondition(queries == (count == 10 ? 1 : 0))
+            return result
+        }
+        for count in [9, 10] {
+            let selected = try await choose(count, detail: preview)
+            precondition(selected?.tag_name == tag && selected?.prerelease == true)
+        }
+        for invalid in [nil, preview.merging(["draft": true]) { $1 }, patches.first] {
+            let selected = try await choose(10, detail: invalid)
+            precondition(selected?.tag_name == "v1.0.10-elden")
+        }
+        print("PASS: preview on and beyond page one, withdrawn, draft and mismatched tag")
+    }
+
     static func testComponentUpdates() async throws {
+        typealias Info = ComponentPackage.ReleaseInfo
+        func release(_ tag: String, _ pre: Bool, draft: Bool = false) -> Info {
+            Info(tag_name: tag, draft: draft, prerelease: pre, published_at: nil, assets: [])
+        }
+        let hotfix = release("v1.9.1-elden", false)
+        let preview = release("v1.10.0-elden", true)
+        let draft = release("v2.0.0-elden", true, draft: true)
+        let old = release("v1.8.0-elden", true)
+        precondition(Info.includingPreviews([draft, hotfix, preview, old])?.tag_name == preview.tag_name)
+        precondition(Info.includingPreviews([old, hotfix])?.tag_name == hotfix.tag_name)
+        precondition(Info.includingPreviews([preview, release("v1.10-elden", false)])?.prerelease == false)
+        precondition(Info.includingPreviews([draft, release("nightly", true)]) == nil)
         let revision = String(repeating: "a", count: 64)
         let digest = String(repeating: "b", count: 64)
         let revisions = Dictionary(uniqueKeysWithValues: ToolCode.allCases.map { ($0.rawValue, revision) })
@@ -138,24 +184,42 @@ struct TestEldenToolbox {
         let releaseJSON = try JSONSerialization.data(withJSONObject: [
             "tag_name": package.catalog.tag, "assets": [["name": "SHA256SUMS.txt", "digest": "sha256:" + hash]]
         ])
-        let asset = OfficialRelease.Asset(name: "SHA256SUMS.txt",
-            path: "/downloads/\(package.catalog.tag)/\(hash)/SHA256SUMS.txt", sha256: hash, size: body.count)
-        let index = OfficialRelease(tag: package.catalog.tag, assets: [asset])
-        let official = try await ComponentPackage.mirroredRelease(index: index) { url in
+        let index = try JSONSerialization.data(withJSONObject: ["releases": [[
+            "tag": package.catalog.tag, "prerelease": true, "assets": [[
+                "name": "SHA256SUMS.txt", "sha256": hash, "size": body.count,
+                "path": "/downloads/\(package.catalog.tag)/\(hash)/SHA256SUMS.txt"
+            ]]
+        ]]])
+        let official = try await ComponentPackage.resolveLatestMultiSource(selection: .official, includePrerelease: false) { url in
+            if url == OfficialRelease.indexURL { return index }
             if url.host == "api.github.com" { return releaseJSON }
             precondition(url.host == "elden.0v0.live")
             return body
         }
         precondition(official.source == .official && official.catalog == package.catalog)
+        // A mirror may suggest a tag beyond page one, never the digest for that tag.
         do {
-            _ = try await ComponentPackage.mirroredRelease(index: index) { url in
-                url.host == "api.github.com" ? releaseJSON : Data((sums + line + "# stale\n").utf8)
+            _ = try await ComponentPackage.resolveLatestMultiSource(selection: .configured, includePrerelease: true) { url in
+                if url == OfficialRelease.indexURL { return index }
+                if url.path.hasSuffix("/releases") { return Data("[]".utf8) }
+                if url.host == "api.github.com" {
+                    precondition(url.path.hasSuffix("/tags/" + package.catalog.tag))
+                    return Data(String(decoding: releaseJSON, as: UTF8.self).replacingOccurrences(of: hash, with: digest).utf8)
+                }
+                return body
+            }
+            fatalError("Accepted a mirror digest conflicting with the GitHub tag detail")
+        } catch is UpdateError {}
+        do {
+            _ = try await ComponentPackage.resolveLatestMultiSource(selection: .official, includePrerelease: false) { url in
+                if url == OfficialRelease.indexURL { return index }
+                return url.host == "api.github.com" ? releaseJSON : Data((sums + line + "# stale\n").utf8)
             }
             fatalError("Accepted stale official mirror metadata")
         } catch is UpdateError {}
-        let recovered = try await ComponentPackage.mirroredRelease { url in
+        let recovered = try await ComponentPackage.resolveLatestMultiSource(selection: .direct, includePrerelease: false) { url in
             switch url.host {
-            case "github.com": throw URLError(.timedOut)
+            case "github.com", "elden.0v0.live": throw URLError(.timedOut)
             case "api.github.com": return releaseJSON
             case "hk.gh-proxy.org": return Data((sums + line + "# stale\n").utf8)
             case "gh-proxy.org": return Data((sums + line + "# stale\n").utf8)
@@ -165,7 +229,7 @@ struct TestEldenToolbox {
         }
         precondition(recovered.catalog == package.catalog)
         do {
-            _ = try await ComponentPackage.mirroredRelease { url in
+            _ = try await ComponentPackage.resolveLatestMultiSource(selection: .direct, includePrerelease: false) { url in
                 if url.host == "github.com" { throw URLError(.timedOut) }
                 return url.host == "api.github.com" ? releaseJSON : Data((sums + line + "# stale\n").utf8)
             }
@@ -232,6 +296,32 @@ struct TestEldenToolbox {
         """
         let release = try SystemRelease.decode(Data(info.utf8))
         precondition(release.pendingRestart && !release.updateAvailable)
+        // An old updater can emit a large retry log before the success JSON.
+        let previewJSON = info.dropLast() + #","is_prerelease":true,"mirror_mode":"direct"}"#
+        let result = try await SystemUpdate.runQuickCommand("/bin/sh", [
+            "-c", #"/usr/bin/head -c 262144 /dev/zero >&2; echo 'retry' >&2; printf '%s' "$1""#,
+            "--check-only", String(previewJSON)
+        ])
+        let fallback = try SystemRelease.decode(result)
+        precondition(fallback.initialSource(for: .configured) == .configured)
+        precondition(release.initialSource(for: .official) == .official)
+        var selected = fallback.initialSource(for: .official)
+        for expected in [UpdateSource.direct, .official, .direct] {
+            precondition(selected.arguments == ["--mirror", expected.rawValue])
+            let failure = OtaErrorDiagnosis.diagnose(
+                exitCode: 69, rawMessage: "timeout", currentSource: selected, stagedReady: false
+            )
+            guard case let .switchMirror(next) = failure.primaryAction else { fatalError("Missing retry source") }
+            selected = next
+        }
+        do {
+            _ = try await SystemUpdate.runQuickCommand("/bin/sh", [
+                "-c", "echo progress; echo retry >&2; echo 'official: timeout' >&2; exit 69", "--check-only"
+            ])
+            fatalError("failed check accepted")
+        } catch let failure as UpdateSource.Failure {
+            precondition(failure.source == .official && failure.localizedDescription.contains("timeout"))
+        }
         let current = try SystemRelease.decode(Data(info.replacingOccurrences(of: "true", with: "false").utf8))
         precondition(current.blocker(expectedUpdater: revision) != nil)
         let matched = try SystemRelease.decode(Data("""
@@ -428,6 +518,7 @@ struct TestEldenToolbox {
     static func main() async throws {
         try await testDeviceConnect()
         try await testDownloads()
+        try await testReleasePagination()
         try await testComponentUpdates()
         try testAlignment()
         try testAutostart()

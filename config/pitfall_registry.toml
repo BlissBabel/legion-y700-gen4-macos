@@ -2167,3 +2167,20 @@ guards = [
   "test_on_device_installer.py::test_pitfall158_on_device_identity_generation_preservation_and_builder_staging",
   "test_elden_ota.py::test_pitfall158_verify_identity_interop_with_python_drid_v2",
 ]
+
+[[pitfalls]]
+id = 159
+workspace_ids = []
+severity = "P1"
+subsystem = "ota_legacy_userland_and_companion_alignment"
+summary = "A newer publication audit rejected an immutable stable userland containing ErhaiTouchKeyboard.app. Filter only retired utilities during installation. Bind the companion tag and catalog digest to the verified system before staging so a refreshed latest cache cannot redirect the installation."
+enforcement = "script_and_live"
+guards = [
+  "scripts/builder/elden-pack-prebuilt.py::_retired_utility",
+  "scripts/elden_wizard/releases.py::prebuilt_release_tag",
+  "tools/EldenOta/elden-self-update.py::verify_toolkit_catalog",
+  "test_prebuilt_and_macos_assembly.py::test_install_drops_retired_userland_without_relaxing_release_audit",
+  "test_prebuilt_and_macos_assembly.py::test_retired_utility_filter_preserves_other_redlines",
+  "test_update_paths.py::test_companion_uses_the_verified_system_version_across_staging",
+  "test_update_paths.py::test_renamed_toolkit_must_match_staged_catalog_before_installer_runs",
+]

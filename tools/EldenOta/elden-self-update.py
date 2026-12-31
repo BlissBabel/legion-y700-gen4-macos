@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -26,7 +27,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from typing import Any
+from typing import Any, NamedTuple
 import urllib.request
 
 # Auto-add built-in / Homebrew bin paths and transparently re-exec with built-in Python 3.14
@@ -338,33 +339,90 @@ def migration_blocker(remote: dict, live_disk: dict | None) -> str | None:
     return None
 
 
-def resolve_latest_prerelease_tag(state: WizardState) -> tuple[str, bool]:
-    """Discover the newest non-draft elden release tag (including Pre-releases).
+def channel_version(tag: str) -> tuple[int, ...]:
+    parts = [int(x) for x in tag[1:-6].split(".")]
+    while parts and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
 
-    Tries the GitHub Releases API first, then falls back to scraping the mirrored
-    /releases HTML page so mainland China users without a proxy can still opt in.
-    """
-    tag_re = re.compile(r"^v[0-9]+(?:\.[0-9]+)*-elden$")
-    opener = network._build_url_opener(state)
-    api_url = f"https://api.github.com/repos/{network.GITHUB_REPO}/releases?per_page=10"
+
+def newest_channel_release(rows: list, *, official: bool = False) -> tuple[str, bool] | None:
+    """Keep a newer preview eligible during a stable hotfix. Never revive an older preview."""
+    if not isinstance(rows, list):
+        return None
+    candidates = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("draft"):
+            continue
+        tag = row.get("tag" if official else "tag_name")
+        if not isinstance(tag, str) or not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*-elden", tag):
+            continue
+        preview = row.get("prerelease", None if official else False)
+        if type(preview) is bool:
+            candidates.append((str(row.get("published" if official else "published_at") or ""), tag, preview))
+    candidates.sort(key=lambda r: r[0], reverse=True)
+    stable = next((tag for _, tag, pre in candidates if not pre), None)
+
+    for _, tag, pre in candidates:
+        if pre and (not stable or channel_version(tag) > channel_version(stable)):
+            return tag, True
+    return (stable, False) if stable else None
+
+
+def read_release_index(opener, url: str) -> Any:
+    """Discovery is best effort. Download and verification failures propagate separately."""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "elden-self-update/1.0",
+        "Accept": "application/json" if url == network.OFFICIAL_INDEX else "application/vnd.github+json",
+    })
     try:
-        req = urllib.request.Request(
-            api_url,
-            headers={"User-Agent": "elden-self-update/1.0", "Accept": "application/vnd.github+json"},
-        )
         with opener.open(req, timeout=8) as resp:
-            items = json.loads(resp.read(1 << 20).decode("utf-8"))
-        if isinstance(items, list):
-            for rel in items:
-                if not isinstance(rel, dict) or rel.get("draft"):
-                    continue
-                t = str(rel.get("tag_name") or "")
-                if tag_re.fullmatch(t):
-                    return t, bool(rel.get("prerelease", False))
-    except Exception:
-        pass
+            return json.loads(resp.read(4 << 20))
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
 
-    # Fallback: mirrored GitHub releases page HTML (rotates across all mirrors so China users work reliably)
+
+def public_channel_release(opener, mirrored: tuple[str, bool] | None) -> tuple[str, bool] | None:
+    """Use the mirror alone only when the upstream list is unavailable."""
+    api = f"https://api.github.com/repos/{network.GITHUB_REPO}/releases"
+    rows = read_release_index(opener, f"{api}?per_page=10")
+    if not isinstance(rows, list):
+        return mirrored
+
+    current = newest_channel_release(rows)
+    if mirrored and (not current or channel_version(mirrored[0]) >= channel_version(current[0])):
+        # A missing tag may be on a later page or withdrawn. Only GitHub can confirm its channel.
+        tag = mirrored[0]
+        if not any(isinstance(row, dict) and row.get("tag_name") == tag for row in rows):
+            release = read_release_index(opener, f"{api}/tags/{tag}")
+            if isinstance(release, dict) and release.get("tag_name") == tag:
+                current = newest_channel_release([release, *rows])
+    if not current:
+        raise RuntimeError("GitHub 当前没有可用的公开发布版本。")
+    return current
+
+
+def resolve_latest_prerelease_tag(state: WizardState) -> tuple[str, bool]:
+    """Prefer structured channel metadata over the legacy HTML fallback."""
+    opener = network._build_url_opener(state)
+    auto = tablet_downloads.auto_mirror_enabled()
+    official = state.mirror_mode == "official"
+    index = None
+    if official or (auto and state.mirror_mode not in ("proxy", "custom", "offline")):
+        index = read_release_index(opener, network.OFFICIAL_INDEX)
+    mirrored = newest_channel_release(index.get("releases"), official=True) if isinstance(index, dict) else None
+    tag, preview = public_channel_release(opener, mirrored) or (latest_tag_from_html(state, opener), True)
+
+    if official and not auto:
+        try:
+            tablet_downloads.require_prebuilt_assets(*network.official_release(index, tag))
+        except ValueError:
+            state.mirror_mode = "direct"
+    return tag, preview
+
+
+def latest_tag_from_html(state: WizardState, opener) -> str:
+    """Legacy GitHub pages expose the tag without structured channel metadata."""
     html_modes = (
         tablet_downloads.auto_mirror_candidates(state.mirror_mode, dependency=True)
         if tablet_downloads.auto_mirror_enabled()
@@ -382,8 +440,8 @@ def resolve_latest_prerelease_tag(state: WizardState) -> tuple[str, bool]:
                 html = resp.read(2 << 20).decode("utf-8", errors="ignore")
             match = re.search(r"/releases/tag/(v[0-9]+(?:\.[0-9]+)*-elden)", html)
             if match:
-                return match.group(1), True
-        except Exception:
+                return match.group(1)
+        except (OSError, http.client.HTTPException, ValueError):
             continue
     raise RuntimeError("未能从 GitHub 及加速镜像发现可用的测试版 Release，请检查网络或稍后重试。")
 
@@ -402,36 +460,29 @@ def check_remote_release(
     is_prerelease = False
     if tag is None and include_prerelease:
         rel_tag, is_prerelease = resolve_latest_prerelease_tag(state)
-        if is_prerelease and state.mirror_mode == "official":
-            # Official mirror indexes stable releases only; route prerelease checks to direct/mirrors.
-            state.mirror_mode = "ghproxy_org" if tablet_downloads.auto_mirror_enabled() else "direct"
     elif tag is None and state.mirror_mode in ("direct", "proxy"):
-        try:
-            opener = network._build_url_opener(state)
-            req = urllib.request.Request(
-                network.GITHUB_API_LATEST,
-                headers={"User-Agent": "elden-self-update/1.0", "Accept": "application/vnd.github+json"},
-            )
-            with opener.open(req, timeout=10) as resp:
-                rel = json.loads(resp.read().decode("utf-8"))
-            if rel.get("tag_name"):
-                rel_tag = rel["tag_name"]
-        except Exception:
-            pass
+        rel = read_release_index(network._build_url_opener(state), network.GITHUB_API_LATEST)
+        if isinstance(rel, dict) and rel.get("tag_name"):
+            rel_tag = rel["tag_name"]
 
     if tablet_downloads.auto_mirror_enabled():
+        # Legacy GUI clients merge stdout and stderr. The check result already
+        # reports the winning source, so keep intermediate progress out of both.
         tablet_downloads.probe_fastest_mirror(
             state,
             tag=rel_tag,
-            allow_official=not is_prerelease,
             timeout_s=5.0,
+            report=False,
         )
 
+    client = tablet_downloads.TabletDownloads(rel_tag)
+
     def fetch():
-        return tablet_downloads.TabletDownloads(rel_tag).metadata(state)
+        return client.metadata(state)
 
     used_url, sums_sha, expected, remote = (
-        tablet_downloads.with_consent(state, fetch, allow_official=not is_prerelease) if (ask or tablet_downloads.auto_mirror_enabled()) else fetch()
+        tablet_downloads.with_consent(state, fetch, report=False)
+        if (ask or tablet_downloads.auto_mirror_enabled()) else fetch()
     )
     # Project is mounted from the running BOOT.BIN, even after automatic rollback.
     local_sums_sha = sha256_file(RUNNING_SUMS) if RUNNING_SUMS.is_file() else None
@@ -440,7 +491,7 @@ def check_remote_release(
     awaiting_restart = bool(session and pending.is_file() and pending.read_text() == session)
     available = not awaiting_restart and local_sums_sha != sums_sha and not same_system_payload(expected, remote)
     blocker = migration_blocker(remote, probe_live_tablet_root_disk()) if available else None
-    release_tag = remote.get("release_tag", rel_tag)
+    release_tag = remote.get("release_tag", client.tag)
     return {
         "release_tag": release_tag,
         "is_prerelease": is_prerelease,
@@ -520,7 +571,22 @@ def init_self_update_state(
     return state
 
 
-def verified_prebuilt(state: WizardState, args: argparse.Namespace, live_disk: dict | None, *, writing: bool) -> Path:
+class VerifiedPrebuilt(NamedTuple):
+    directory: Path
+    tag: str | None
+    catalog_sha256: str | None
+
+    @classmethod
+    def from_manifest(cls, directory: Path, manifest: dict, requested: str | None = None) -> VerifiedPrebuilt:
+        digest = manifest.get("toolbox_components_sha256")
+        if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise ValueError("系统清单中的组件摘要格式异常。")
+        return cls(directory, releases.prebuilt_release_tag(manifest, requested), digest)
+
+
+def verified_prebuilt(
+    state: WizardState, args: argparse.Namespace, live_disk: dict | None, *, writing: bool
+) -> VerifiedPrebuilt:
     prebuilt_dir = releases.ensure_prebuilt_archives(
         state,
         tag=args.release_tag,
@@ -529,14 +595,18 @@ def verified_prebuilt(state: WizardState, args: argparse.Namespace, live_disk: d
         expected_sums_sha256=args.expected_sums_sha256,
         dry_run=args.dry_run,
     )
-    if not args.dry_run and args.expected_sums_sha256:
+    if args.dry_run:
+        return VerifiedPrebuilt.from_manifest(prebuilt_dir, {}, args.release_tag)
+    if args.expected_sums_sha256:
         if sha256_file(prebuilt_dir / "PREBUILT-SHA256SUMS") != args.expected_sums_sha256:
             raise RuntimeError("发布包在检查后发生变化，请重新检查系统更新。")
+    manifest = json.loads((prebuilt_dir / "prebuilt-manifest.json").read_bytes())
+    verified = VerifiedPrebuilt.from_manifest(prebuilt_dir, manifest, args.release_tag)
     if writing and (args.repair_menu or args.expected_sums_sha256 or not (args.prebuilt_dir or args.release_tag)):
-        blocker = migration_blocker(json.loads((prebuilt_dir / "prebuilt-manifest.json").read_bytes()), live_disk)
+        blocker = migration_blocker(manifest, live_disk)
         if blocker:
             raise RuntimeError(blocker)
-    return prebuilt_dir
+    return verified
 
 
 STAGED_APPLY_NAME = "staged-apply.json"
@@ -601,6 +671,12 @@ def run_apply_staged(state: WizardState, args: argparse.Namespace) -> int:
         emit_gui_event("done", mode="repair_menu", title="启动菜单已修复", detail="下次重启时生效。", percent=100)
         return 0
 
+    # Only the stage that generated this BOOT.BIN can identify its release.
+    # The wizard state and prebuilt/latest may have changed since then.
+    prebuilt_dir = Path(str(staged["prebuilt_dir"])) if staged.get("prebuilt_dir") else work_root / "prebuilt"
+    verified = VerifiedPrebuilt.from_manifest(prebuilt_dir, staged)
+    if args.release_tag not in (None, "latest", verified.tag):
+        raise ValueError("暂存系统与指定版本不符，请重新准备更新。")
     boot_bin = Path(str(staged["boot_bin"]))
     expected_boot_sha = str(staged["boot_sha256"])
     if not args.dry_run:
@@ -646,8 +722,6 @@ def run_apply_staged(state: WizardState, args: argparse.Namespace) -> int:
         apply_cmd.append("--force-battery")
     console.run_cmd(apply_cmd, dry_run=args.dry_run)
 
-    resolved_tag = str(staged.get("release_tag") or "") or (args.release_tag or state.prebuilt_tag or None)
-    prebuilt_dir = Path(str(staged["prebuilt_dir"])) if staged.get("prebuilt_dir") else work_root / "prebuilt"
     if not skip_toolkit:
         emit_gui_event("step", step=5, total=5, stage="toolkit", title="同步配套软件", detail="正在检查并同步匹配版本的 EldenCenter 配套软件…", percent=95)
         try:
@@ -658,8 +732,9 @@ def run_apply_staged(state: WizardState, args: argparse.Namespace) -> int:
             sync_release_toolkit(
                 state,
                 sync_args,
-                prebuilt_dir=prebuilt_dir,
-                resolved_tag=resolved_tag,
+                prebuilt_dir=verified.directory,
+                resolved_tag=verified.tag,
+                expected_catalog_sha256=verified.catalog_sha256,
                 dry_run=args.dry_run,
             )
         except Exception as exc:
@@ -682,7 +757,7 @@ def run_apply_staged(state: WizardState, args: argparse.Namespace) -> int:
     emit_gui_event(
         "done",
         mode="system",
-        release_tag=resolved_tag or "",
+        release_tag=verified.tag or "",
         title="系统更新已写入",
         detail="已保留上一版 BOOT.PREV.BIN 自动回滚槽位，重启平板后生效。",
         percent=100,
@@ -696,7 +771,7 @@ def repair_menu(state: WizardState, args: argparse.Namespace, *, writing: bool) 
     from multiboot.boot_hook_elden import load_prebuilt_boot_archive
     from verify_release import check_unixnu_efi
 
-    dist = verified_prebuilt(state, args, probe_live_tablet_root_disk(), writing=writing)
+    dist = verified_prebuilt(state, args, probe_live_tablet_root_disk(), writing=writing).directory
     if args.dry_run:
         print("预演：核对当前系统版本后，只修复启动菜单程序。")
         return 0
@@ -767,10 +842,9 @@ def parse_toolkit_sha256sums(body: str) -> dict[str, str]:
 
 def select_toolkit_archive_entry(entries: dict[str, str], tag: str | None = None) -> tuple[str, str] | None:
     """Select the companion toolkit .tar.gz archive entry from parsed SHA256SUMS.txt."""
-    if tag:
+    if tag and tag != "latest":
         exact = f"legion-y700-gen4-macos-toolkit-{tag}-macos-arm64.tar.gz"
-        if exact in entries:
-            return exact, entries[exact]
+        return (exact, entries[exact]) if exact in entries else None
     for name in sorted(entries):
         if name.startswith("legion-y700-gen4-macos-toolkit-") and name.endswith("-macos-arm64.tar.gz"):
             return name, entries[name]
@@ -843,17 +917,36 @@ def build_toolkit_sync_command(
     return cmd
 
 
+def verify_toolkit_catalog(toolkit_root: Path, tag: str, expected_sha256: str | None) -> None:
+    """Verify the installer's own catalog, including renamed offline archives."""
+    catalog = toolkit_root / "tools/components.json"
+    if not catalog.is_file():
+        if expected_sha256:
+            raise ValueError("配套工具包缺少系统清单指定的组件清单。")
+        return  # Older releases predate component catalogs.
+    data = catalog.read_bytes()
+    if expected_sha256 and hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise ValueError("配套工具包的组件清单摘要与系统不符。")
+    if json.loads(data).get("tag") != tag:
+        raise ValueError("系统与配套工具版本不符。")
+
+
 def sync_release_toolkit(
     state: WizardState,
     args: argparse.Namespace,
     *,
     prebuilt_dir: Path,
     resolved_tag: str | None,
+    expected_catalog_sha256: str | None = None,
     dry_run: bool = False,
 ) -> bool:
     """Download, verify, and apply the matching Release EldenCenter companion toolkit (non-fatal on miss)."""
     if getattr(args, "skip_toolkit", False):
         print(console.c_cyan("  [5b/5] 已按 --skip-toolkit 跳过配套软件联动更新。"))
+        return False
+
+    if not resolved_tag or resolved_tag == "latest":
+        print(console.c_yellow("  [5b/5] 系统清单未锁定具体版本，已跳过软件联动更新。"))
         return False
 
     archive_path: Path | None = None
@@ -877,7 +970,7 @@ def sync_release_toolkit(
             if sha256_file(cand) != picked[1]:
                 raise RuntimeError(f"本地配套工具包 SHA-256 校验失败：{cand.name}")
             archive_path = cand
-    elif resolved_tag and state.mirror_mode != "offline":
+    if archive_path is None and state.mirror_mode != "offline":
         if dry_run:
             print(console.c_cyan(f"  [DRY-RUN] [5b/5] 将同步拉取并安装 {resolved_tag} 对应 EldenCenter 配套套件（本机封签保权限）"))
             return True
@@ -915,6 +1008,7 @@ def sync_release_toolkit(
 
     with tempfile.TemporaryDirectory(prefix="elden-tk-sync-") as td:
         tk_root = safe_extract_tar_gz(archive_path, Path(td))
+        verify_toolkit_catalog(tk_root, resolved_tag, expected_catalog_sha256)
         cmd = build_toolkit_sync_command(tk_root, dry_run=False)
         proc = subprocess.run(cmd, check=False)
         if proc.returncode != 0:
@@ -1008,7 +1102,7 @@ def run_self_update(args: argparse.Namespace) -> int:
             timeout_s=5.0,
         )
     emit_gui_event("step", step=3, total=5, stage="download", title="下载系统预编译包", detail=f"正在通过 {tablet_downloads.mirror_label(state.mirror_mode)} 拉取内核、驱动与图形预编译包（支持自动轮转兜底）…", percent=22)
-    prebuilt_dir = verified_prebuilt(state, args, live_disk, writing=writing)
+    verified = verified_prebuilt(state, args, live_disk, writing=writing)
     emit_gui_event("step", step=3, total=5, stage="download", title="准备驱动补丁集", detail="正在校验并准备上游驱动补丁…", percent=52)
     if args.upstream_dir:
         state.upstream_dir = str(args.upstream_dir.expanduser().resolve())
@@ -1033,7 +1127,7 @@ def run_self_update(args: argparse.Namespace) -> int:
         dc_arg = None
 
     asm_cmd = build_diskless_assemble_cmd(
-        prebuilt_dir=prebuilt_dir,
+        prebuilt_dir=verified.directory,
         upstream_dir=upstream_dir,
         fw_dir=fw_stage,
         work_dir=asm_work,
@@ -1065,7 +1159,6 @@ def run_self_update(args: argparse.Namespace) -> int:
     print(console.c_green(f"  [4/5] 无盘组装并通过 verify_release + store-seed 硬门禁：{boot_bin}"))
 
     if args.stage_only:
-        resolved_tag = args.release_tag or (state.prebuilt_tag or None)
         touch_bin = fw_files.get("novatek_ts_csot_3k_fw.bin")
         boot_sha = "dryrun" if args.dry_run else sha256_file(boot_bin)
         write_staged_apply_manifest(
@@ -1076,14 +1169,15 @@ def run_self_update(args: argparse.Namespace) -> int:
                 "boot_sha256": boot_sha,
                 "unixnu_efi": str(unixnu_efi) if unixnu_efi.is_file() else "",
                 "touch_bin": str(touch_bin) if (touch_bin and touch_bin.is_file()) else "",
-                "prebuilt_dir": str(prebuilt_dir),
-                "release_tag": resolved_tag or "",
+                "prebuilt_dir": str(verified.directory),
+                "release_tag": verified.tag or "",
+                "toolbox_components_sha256": verified.catalog_sha256,
                 "update_uefi": bool(args.update_uefi),
                 "skip_toolkit": bool(args.skip_toolkit),
                 "force_battery": bool(args.force_battery),
                 "mirror_mode": state.mirror_mode,
                 "expected_sums_sha256": args.expected_sums_sha256 or "",
-                "toolkit_archive": str(args.toolkit_archive) if args.toolkit_archive else "",
+                "toolkit_archive": str(args.toolkit_archive.expanduser().resolve()) if args.toolkit_archive else "",
             },
         )
         print(console.c_green(f"PASS ✅ --stage-only 完成（未写入 ESP）：{boot_bin}"))
@@ -1092,7 +1186,7 @@ def run_self_update(args: argparse.Namespace) -> int:
             mode="system",
             boot_bin=str(boot_bin),
             boot_sha256=boot_sha,
-            release_tag=resolved_tag or "",
+            release_tag=verified.tag or "",
             percent=78,
             detail="系统组装与校验全部通过，等待管理员授权写入启动区…",
         )
@@ -1126,13 +1220,13 @@ def run_self_update(args: argparse.Namespace) -> int:
         console.run_cmd(uefi_cmd, dry_run=args.dry_run)
 
     console.run_cmd(apply_cmd, dry_run=args.dry_run)
-    resolved_tag = args.release_tag or (state.prebuilt_tag or None)
     try:
         sync_release_toolkit(
             state,
             args,
-            prebuilt_dir=prebuilt_dir,
-            resolved_tag=resolved_tag,
+            prebuilt_dir=verified.directory,
+            resolved_tag=verified.tag,
+            expected_catalog_sha256=verified.catalog_sha256,
             dry_run=args.dry_run,
         )
     except Exception as exc:
@@ -1247,9 +1341,11 @@ def main(argv: list[str] | None = None) -> int:
                     raise RuntimeError("已有系统更新正在进行，请等待完成。") from None
                 return run_self_update(args)
     except tablet_downloads.DownloadFailure as exc:
-        emit_gui_event("error", code=69, mode=exc.mode, message=str(exc))
+        # Exit 69 offers another mirror in the GUI. A changed release needs a fresh check.
+        code = 69 if exc.retryable else 1
+        emit_gui_event("error", code=code, mode=exc.mode, message=str(exc))
         print(f"{exc.mode}: {exc}", file=sys.stderr)
-        return 69  # SystemUpdate.swift offers a switch only for transfer failures.
+        return code
     except Exception as exc:
         emit_gui_event("error", code=1, message=str(exc))
         print(f"FAIL: {exc}", file=sys.stderr)

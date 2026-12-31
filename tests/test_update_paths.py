@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
@@ -99,20 +100,29 @@ class UpdatePaths(unittest.TestCase):
             with self.assertRaises(ValueError):
                 su.releases.parse_prebuilt_sums(bad)
 
+    def prebuilt_files(self):
+        files = {"prebuilt-manifest.json": self.manifest}
+        files.update({name: name.encode() for name in self.su.releases.PREBUILT_REQUIRED_FILES[2:]})
+        files["PREBUILT-SHA256SUMS"] = "".join(
+            f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()
+        ).encode()
+        return files
+
+    @staticmethod
+    def official_row(tag, preview, files):
+        assets = []
+        for name, data in files.items():
+            sha = hashlib.sha256(data).hexdigest()
+            assets.append(dict(name=name, size=len(data), sha256=sha, path=f"/downloads/{tag}/{sha}/{name}"))
+        return dict(tag=tag, prerelease=preview, assets=assets)
+
     def test_official_index_is_pinned_and_uses_per_asset_paths(self):
         su = self.su
         dl = su.tablet_downloads
         tag = "v1.2.3-elden"
         state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
-        files = {"prebuilt-manifest.json": self.manifest}
-        files.update({name: name.encode() for name in su.releases.PREBUILT_REQUIRED_FILES[2:]})
-        files["PREBUILT-SHA256SUMS"] = "".join(
-            f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()
-        ).encode()
-        assets = []
-        for name, data in files.items():
-            sha = hashlib.sha256(data).hexdigest()
-            assets.append(dict(name=name, sha256=sha, path=f"/downloads/{tag}/{sha}/{name}"))
+        files = self.prebuilt_files()
+        assets = self.official_row(tag, False, files)["assets"]
         def remote(req, **kwargs):
             url = getattr(req, "full_url", req)
             if hasattr(req, "get_header"):
@@ -140,6 +150,370 @@ class UpdatePaths(unittest.TestCase):
                 assets[0]["path"] = path
                 with self.assertRaises(ValueError):
                     su.check_remote_release(state)
+
+    def test_cross_channel_release_mirror_and_companion_files(self):
+        su = self.su
+        net, dl = su.network, su.tablet_downloads
+        stable, preview = "v1.0.6-elden", "v1.1.0-elden"
+        state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
+        archive = f"legion-y700-gen4-macos-toolkit-{preview}-macos-arm64.tar.gz"
+        digest = hashlib.sha256(b"toolkit").hexdigest()
+        files = {
+            **self.prebuilt_files(),
+            "SHA256SUMS.txt": f"{digest}  {archive}\n".encode(),
+            archive: b"toolkit",
+            "future-component.pkg": b"new",
+        }
+        releases = [self.official_row(stable, False, files), self.official_row(preview, True, files)]
+        index = {"releases": releases}
+        def remote(req, **kwargs):
+            if req.full_url == net.OFFICIAL_INDEX:
+                return io.BytesIO(json.dumps(index).encode())
+            if req.full_url.startswith(net.OFFICIAL_SITE + "/downloads/" + preview + "/"):
+                body = files[req.full_url.rsplit("/", 1)[1]]
+                response = io.BytesIO(body)
+                response.headers = {"Content-Length": str(len(body))}
+                return response
+            raise OSError("direct and other mirrors unavailable")
+
+        opener = mock.Mock()
+        opener.open.side_effect = remote
+        with (mock.patch.object(net, "_build_url_opener", return_value=opener),
+              mock.patch.object(net, "_OFFICIAL_MANIFEST_CACHE", None),
+              mock.patch.dict(os.environ, ELDEN_OTA_AUTO_MIRROR="1")):
+            info = su.check_remote_release(state, include_prerelease=True)
+            self.assertTrue(info["is_prerelease"])
+            self.assertEqual(info["release_tag"], preview)
+            self.assertEqual(info["mirror_mode"], "official")
+            client = dl.TabletDownloads(preview)
+            for name in ("SHA256SUMS.txt", archive, "future-component.pkg"):
+                dst = self.root / name
+                client.download(net._release_download_url(preview, name), dst, state=state,
+                                expected_sha256=digest if name == archive else None)
+                self.assertEqual(dst.read_bytes(), files[name])
+            with self.assertRaises(ValueError):
+                client.download(net._release_download_url(stable, archive), self.root / archive, state=state)
+            with self.assertRaises(ValueError):
+                client.download("https://example.org/" + archive, self.root / archive, state=state)
+            releases.reverse()
+            for requested, selected in (("latest", stable), (preview, preview), ("latest", stable)):
+                url, _, _ = net._resolve_official_release_asset(
+                    net._release_download_url(requested, "SHA256SUMS.txt"), state=state)
+                self.assertIn("/downloads/" + selected + "/", url)
+            # Incomplete mirrors must not win the race on index latency alone.
+            releases[0]["assets"][0]["path"] = None
+            state.mirror_mode = "direct"
+            self.assertEqual(dl.probe_fastest_mirror(state, tag=preview), ("direct", None))
+            with self.assertRaises(ValueError):
+                net.official_release({"releases": [releases[0]]}, "latest")
+            self.assertIsNone(su.select_toolkit_archive_entry({archive: digest}, tag=stable))
+
+    def test_release_selection_during_hotfix_promotion_and_old_mirror_fallback(self):
+        su = self.su
+        hotfix = dict(tag_name="v1.0.7-elden", prerelease=False)
+        beta = dict(tag_name="v1.1.0-elden", prerelease=True)
+        old = dict(tag_name="v1.0.3-elden", prerelease=True)
+        draft = dict(tag_name="v3.0.0-elden", prerelease=True, draft=True)
+        self.assertEqual(su.newest_channel_release([draft, hotfix, beta]), (beta["tag_name"], True))
+        promoted = {**beta, "prerelease": False}
+        self.assertEqual(su.newest_channel_release([old, promoted, hotfix]), (beta["tag_name"], False))
+        state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
+        opener = mock.Mock()
+        opener.open.side_effect = [
+            io.BytesIO(json.dumps({"releases": [{"tag": hotfix["tag_name"]}]}).encode()),
+            io.BytesIO(json.dumps([hotfix, beta]).encode()),
+        ]
+        with mock.patch.object(su.network, "_build_url_opener", return_value=opener):
+            self.assertEqual(su.resolve_latest_prerelease_tag(state), (beta["tag_name"], True))
+
+    def test_stable_only_index_preserves_stable_if_no_newer_preview_is_available(self):
+        su = self.su
+        stable = "v1.0.6-elden"
+        index = json.dumps({"releases": [self.official_row(stable, False, self.prebuilt_files())]}).encode()
+        for candidate in (None, "v1.0.5-elden", "v1.0.6.0-elden", "v1.1.0-elden"):
+            state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
+            api = json.dumps([dict(tag_name=candidate, prerelease=True)]).encode()
+            opener = mock.Mock()
+            opener.open.side_effect = [
+                io.BytesIO(index), io.BytesIO(api) if candidate else http.client.IncompleteRead(b""),
+                io.BytesIO(json.dumps(dict(tag_name=stable, prerelease=False)).encode()),
+            ]
+            with (self.subTest(candidate=candidate), mock.patch.dict(os.environ, ELDEN_OTA_AUTO_MIRROR="0"),
+                  mock.patch.object(su.network, "_build_url_opener", return_value=opener)):
+                result = su.resolve_latest_prerelease_tag(state)
+                if candidate == "v1.1.0-elden":
+                    self.assertEqual(result, (candidate, True))
+                    self.assertEqual(state.mirror_mode, "direct")
+                else:
+                    self.assertEqual(result, (stable, False))
+                    self.assertEqual(state.mirror_mode, "official")
+
+    def test_mirror_only_preview_requires_a_public_release_when_github_answers(self):
+        su = self.su
+        stable, preview = "v1.0.6-elden", "v1.1.0-elden"
+        listed = [dict(tag_name=stable, prerelease=False)]
+        public = dict(tag_name=preview, draft=False, prerelease=True)
+        for detail, expected in (
+            (None, (stable, False)),
+            (dict(public, draft=True), (stable, False)),
+            (dict(public, tag_name="v1.2.0-elden"), (stable, False)),
+            (public, (preview, True)),
+            (dict(public, prerelease=False), (preview, False)),
+        ):
+            with (self.subTest(detail=detail),
+                  mock.patch.object(su, "read_release_index", side_effect=[listed, detail]) as read):
+                self.assertEqual(su.public_channel_release(None, (preview, True)), expected)
+                self.assertTrue(read.call_args.args[1].endswith("/releases/tags/" + preview))
+
+        # A failed request allows mirror fallback. A successful empty list does not.
+        with mock.patch.object(su, "read_release_index", return_value=None):
+            self.assertEqual(su.public_channel_release(None, (preview, True)), (preview, True))
+        with mock.patch.object(su, "read_release_index", side_effect=[[], None]):
+            with self.assertRaisesRegex(RuntimeError, "公开发布"):
+                su.public_channel_release(None, (preview, True))
+
+    def test_partial_mirror_and_promoted_releases(self):
+        su = self.su
+        tag = "v1.1.0-elden"
+        files = self.prebuilt_files()
+        for mirrored, missing, preview, source in (
+            (tag, "prebuilt-manifest.json", True, "direct"),
+            (tag, "elden-prebuilt-kernel.tar.zst", True, "direct"),
+            ("v1.0.6-elden", None, False, "direct"),
+            (tag, None, False, "official"),  # GitHub already promoted the indexed preview.
+        ):
+            row = self.official_row(mirrored, mirrored == tag, files)
+            for asset in row["assets"]:
+                if asset["name"] == missing:
+                    asset["path"] = None
+
+            def fetch(req, **kwargs):
+                if req.full_url == su.network.OFFICIAL_INDEX:
+                    return io.BytesIO(json.dumps({"releases": [row]}).encode())
+                if req.full_url.startswith("https://api.github.com/"):
+                    return io.BytesIO(json.dumps([dict(tag_name=tag, prerelease=preview)]).encode())
+                self.assertIn(f"/{tag}/", req.full_url)
+                return io.BytesIO(files[req.full_url.rsplit("/", 1)[1]])
+
+            state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
+            opener = mock.Mock()
+            opener.open.side_effect = fetch
+            with (self.subTest(mirrored=mirrored, missing=missing), mock.patch.dict(os.environ, ELDEN_OTA_AUTO_MIRROR="0"),
+                  mock.patch.object(su.network, "_build_url_opener", return_value=opener),
+                  mock.patch.object(su, "probe_live_tablet_root_disk", return_value=None)):
+                info = su.check_remote_release(state, include_prerelease=True)
+                self.assertEqual((info["release_tag"], info["is_prerelease"], info["mirror_mode"]), (tag, preview, source))
+
+    def test_failover_pins_latest_tag_and_first_verified_sums(self):
+        su = self.su
+        dl = su.tablet_downloads
+        tag = "v1.0.6-elden"
+        files = self.prebuilt_files()
+        index = {"releases": [self.official_row(tag, False, files)]}
+        sums = files["PREBUILT-SHA256SUMS"]
+        for failure, changed in (
+            ("manifest", False), ("manifest", True),
+            ("timeout", False), ("timeout", True),
+            ("corrupt", False), ("corrupt", True),
+        ):
+            state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
+            opener = mock.Mock()
+            first = {
+                "manifest": [io.BytesIO(sums), TimeoutError("manifest")],
+                "timeout": [TimeoutError("sums")],
+                "corrupt": [io.BytesIO(self.sums.encode())],
+            }[failure]
+            opener.open.side_effect = [
+                io.BytesIO(json.dumps(index).encode()), *first,
+                io.BytesIO(self.sums.encode() if changed else sums), io.BytesIO(self.manifest),
+            ]
+            with (self.subTest(failure=failure, changed=changed), mock.patch.dict(os.environ, ELDEN_OTA_AUTO_MIRROR="1"),
+                  mock.patch.object(su.network, "_build_url_opener", return_value=opener),
+                  mock.patch.object(dl, "probe_fastest_mirror"),
+                  mock.patch.object(su, "probe_live_tablet_root_disk", return_value=None)):
+                if changed:
+                    with self.assertRaisesRegex(dl.DownloadFailure, "重新检查") as conflict:
+                        su.check_remote_release(state)
+                    self.assertFalse(conflict.exception.retryable)
+                    self.assertEqual(opener.open.call_count, len(first) + 2)
+                else:
+                    info = su.check_remote_release(state)
+                    self.assertEqual(info["release_tag"], tag)
+                    self.assertEqual(info["sums_sha256"], hashlib.sha256(sums).hexdigest())
+                retry = opener.open.call_args_list[len(first) + 1].args[0]
+                self.assertIn(f"/download/{tag}/PREBUILT-SHA256SUMS", retry.full_url)
+
+    def test_preview_check_keeps_one_json_document_after_failover(self):
+        su = self.su
+        tag = "v1.1.0-elden"
+        files = self.prebuilt_files()
+        row = self.official_row(tag, True, files)
+
+        for legacy in (True, False):
+            with self.subTest(legacy=legacy):
+                index = [{"tag": "v1.0.6-elden"}] if legacy else [row]
+                def fetch(req, **kwargs):
+                    if req.full_url == su.network.OFFICIAL_INDEX:
+                        return io.BytesIO(json.dumps({"releases": index}).encode())
+                    if req.full_url.startswith("https://api.github.com/"):
+                        return io.BytesIO(json.dumps([dict(tag_name=tag, prerelease=True)]).encode())
+                    if req.full_url.startswith(su.network.OFFICIAL_SITE):
+                        raise TimeoutError("mirror file timeout")
+                    self.assertIn(f"/download/{tag}/", req.full_url)
+                    return io.BytesIO(files[req.full_url.rsplit("/", 1)[1]])
+
+                opener = mock.Mock()
+                opener.open.side_effect = fetch
+                pipe = io.StringIO()
+                args = ["--work-dir", str(self.work), "--check-only", "--mirror", "official", "--include-prerelease"]
+                if not legacy:
+                    args.append("--auto-mirror")
+                with (mock.patch.dict(os.environ, ELDEN_OTA_AUTO_MIRROR="0", ELDEN_OTA_GUI_PROGRESS="1"),
+                      mock.patch.object(su.network, "_build_url_opener", return_value=opener),
+                      mock.patch.object(su.tablet_downloads, "probe_fastest_mirror", return_value=("official", 1)),
+                      mock.patch.object(su, "probe_live_tablet_root_disk", return_value=None),
+                      mock.patch("sys.stdin", io.StringIO()), contextlib.redirect_stdout(pipe),
+                      contextlib.redirect_stderr(pipe)):
+                    self.assertEqual(su.main(args), 0, pipe.getvalue())
+                result = json.loads(pipe.getvalue())
+                self.assertEqual(result["release_tag"], tag)
+                self.assertTrue(result["is_prerelease"])
+                self.assertEqual(result["mirror_mode"], "direct" if legacy else "ghproxy_org")
+                self.assertFalse(self.work.exists())
+
+    def test_preview_discovery_recovers_from_interrupted_response(self):
+        su = self.su
+        state = su.WizardState(work_dir=str(self.work), mirror_mode="direct")
+        partial = mock.MagicMock()
+        partial.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b'{"')
+        opener = mock.Mock()
+        opener.open.side_effect = [partial, io.BytesIO(b'<a href="/releases/tag/v1.1.0-elden">')]
+        with (mock.patch.dict(os.environ, ELDEN_OTA_AUTO_MIRROR="0"),
+              mock.patch.object(su.network, "_build_url_opener", return_value=opener)):
+            self.assertEqual(su.resolve_latest_prerelease_tag(state), ("v1.1.0-elden", True))
+        self.assertEqual(opener.open.call_count, 2)
+
+    def test_local_prebuilt_replaces_cached_tag_but_respects_explicit_pin(self):
+        su = self.su
+        stable, preview = "v1.0.6-elden", "v1.1.0-elden"
+        state = su.WizardState(work_dir=str(self.work), mirror_mode="offline", prebuilt_tag=stable)
+        local = self.root / "local"
+        local.mkdir()
+        for name in su.releases.PREBUILT_REQUIRED_FILES:
+            (local / name).touch()
+        manifest = local / "prebuilt-manifest.json"
+        manifest.write_text(json.dumps({"release_tag": preview}))
+        archive = f"legion-y700-gen4-macos-toolkit-{preview}-macos-arm64.tar.gz"
+        (local / archive).write_bytes(b"toolkit")
+        (local / "SHA256SUMS.txt").write_text(f"{hashlib.sha256(b'toolkit').hexdigest()}  {archive}\n")
+        args = mock.Mock(skip_toolkit=False, toolkit_archive=None)
+        with (mock.patch.object(su.releases, "run_cmd"), contextlib.redirect_stdout(io.StringIO()),
+              mock.patch.object(su.tablet_downloads, "TabletDownloads") as transfers):
+            with self.assertRaisesRegex(RuntimeError, "检查后发生变化"):
+                su.releases.ensure_prebuilt_archives(state, local_dir=local, expected_sums_sha256="0" * 64)
+            with self.assertRaisesRegex(ValueError, "版本不符"):
+                su.releases.ensure_prebuilt_archives(state, local_dir=local, tag=stable)
+            self.assertEqual(state.prebuilt_tag, stable)
+            self.assertFalse(self.work.exists())
+            directory = su.releases.ensure_prebuilt_archives(state, local_dir=local)
+            self.assertEqual(su.WizardState.load(self.work).prebuilt_tag, preview)
+            self.assertTrue(su.sync_release_toolkit(state, args, prebuilt_dir=directory,
+                                                   resolved_tag=state.prebuilt_tag, dry_run=True))
+            manifest.write_text("{}")
+            su.releases.ensure_prebuilt_archives(state)
+            self.assertEqual(su.WizardState.load(self.work).prebuilt_tag, "")
+            self.assertFalse(su.sync_release_toolkit(state, args, prebuilt_dir=directory,
+                                                    resolved_tag=state.prebuilt_tag, dry_run=True))
+            transfers.assert_not_called()
+
+    def test_companion_uses_the_verified_system_version_across_staging(self):
+        su = self.su
+        stable, preview = "v1.0.6-elden", "v1.1.0-elden"
+        cache = self.work / "prebuilt/latest"
+        cache.mkdir(parents=True)
+        manifest = cache / "prebuilt-manifest.json"
+        manifest.write_text(json.dumps({"release_tag": stable, "toolbox_components_sha256": "c" * 64}))
+        boot = self.work / "assemble/release/BOOT.BIN"
+        boot.parent.mkdir(parents=True)
+        boot.write_bytes(b"boot-1.0.6")
+        args = ["--work-dir", str(self.work), "--mirror", "official", "--upstream-dir", str(self.root)]
+        with (mock.patch.object(su, "collect_local_tablet_firmware", return_value={}),
+              mock.patch.object(su, "resolve_scan_anchor_dir", return_value=self.root),
+              mock.patch.object(su, "probe_live_tablet_root_disk", return_value=None),
+              mock.patch.object(su, "ota_supports_ensure_identity", return_value=False),
+              mock.patch.object(su.releases, "ensure_prebuilt_archives", return_value=cache),
+              mock.patch.object(su.console, "run_cmd") as run,
+              mock.patch.object(su.tablet_downloads, "TabletDownloads") as transfers,
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(su.main(args + ["--stage-only", "--release-tag", preview]), 1)
+            run.assert_not_called()
+            self.assertEqual(su.main(args + ["--stage-only"]), 0)
+            staged = json.loads((self.work / su.STAGED_APPLY_NAME).read_text())
+            self.assertEqual(staged["release_tag"], stable)
+            self.assertEqual(staged["toolbox_components_sha256"], "c" * 64)
+            self.assertEqual(staged["boot_sha256"], su.sha256_file(boot))
+            manifest.write_text(json.dumps({"release_tag": preview}))
+            (cache / "SHA256SUMS.txt").write_text("0" * 64 + f"  legion-y700-gen4-macos-toolkit-{preview}-macos-arm64.tar.gz\n")
+            state = su.WizardState.load(self.work)
+            state.prebuilt_tag = preview
+            state.save()
+            run.reset_mock()
+            transfers.reset_mock()
+            transfers.return_value.download.side_effect = TimeoutError("stop before installation")
+            self.assertEqual(su.main(args + ["--apply-staged", "--release-tag", preview]), 1)
+            run.assert_not_called()
+            self.assertEqual(su.main(args + ["--apply-staged"]), 0)
+            run.assert_called_once()
+            self.assertIn("apply", run.call_args.args[0])
+            transfers.assert_called_once_with(stable)
+            transfers.return_value.download.assert_called_once()
+            self.assertIn(f"/download/{stable}/SHA256SUMS.txt", transfers.return_value.download.call_args.args[0])
+
+    def test_renamed_toolkit_must_match_staged_catalog_before_installer_runs(self):
+        su = self.su
+        tag = "v1.0.6-elden"
+        package = self.root / "package"
+        (package / "tools").mkdir(parents=True)
+        (package / "tools/install_elden_toolkit.sh").touch()
+        archive = self.root / "offline.tar.gz"
+        state = su.WizardState(work_dir=str(self.work), mirror_mode="offline")
+        args = mock.Mock(skip_toolkit=False, toolkit_archive=archive)
+        def sync():
+            with tarfile.open(archive, "w:gz") as tar:
+                tar.add(package, arcname="renamed")
+            return su.sync_release_toolkit(state, args, prebuilt_dir=self.root, resolved_tag=tag,
+                                           expected_catalog_sha256=digest)
+
+        catalog = package / "tools/components.json"
+        good = json.dumps({"tag": tag}).encode()
+        digest = hashlib.sha256(good).hexdigest()
+        with (mock.patch.object(su.subprocess, "run", return_value=mock.Mock(returncode=0)) as installer,
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(ValueError, "缺少"):
+                sync()
+            catalog.write_bytes(good + b" ")
+            with self.assertRaisesRegex(ValueError, "摘要"):
+                sync()
+            catalog.write_bytes(json.dumps({"tag": "v1.1.0-elden"}).encode())
+            digest = su.sha256_file(catalog)
+            with self.assertRaisesRegex(ValueError, "版本不符"):
+                sync()
+            installer.assert_not_called()
+            catalog.write_bytes(good)
+            digest = su.sha256_file(catalog)
+            self.assertTrue(sync())
+            installer.assert_called_once()
+
+    def test_official_mirror_rejects_invalid_assets(self):
+        net = self.su.network
+        tag, name, sha = "v1.2.3-elden", "future.pkg", "1" * 64
+        good = dict(size=10, sha256=sha, name=name, path=f"/downloads/{tag}/{sha}/{name}")
+        for invalid in (dict(path=None), dict(size=True), dict(size=0), dict(size=2**31+1),
+                        dict(sha256="bogus"), dict(path="https://example.org/payload")):
+            with self.assertRaises(ValueError):
+                net.official_asset(tag, {name: {**good, **invalid}}, name)
+        with self.assertRaises(ValueError):
+            net.official_release({"releases": [dict(tag=tag, assets=[good, good])]}, tag)
 
     def test_tablet_download_only_switches_with_consent_and_preserves_digest(self):
         su = self.su
@@ -196,7 +570,7 @@ class UpdatePaths(unittest.TestCase):
         dest = self.root / "PREBUILT-SHA256SUMS"
         tag = "v1.2.3-elden"
         sha = hashlib.sha256(self.sums.encode()).hexdigest()
-        asset = dict(name=dest.name, sha256=sha, path=f"/downloads/{tag}/{sha}/{dest.name}")
+        asset = dict(name=dest.name, size=len(self.sums.encode()), sha256=sha, path=f"/downloads/{tag}/{sha}/{dest.name}")
         index = json.dumps({"releases": [{"tag": tag, "assets": [asset]}]}).encode()
         opener = mock.Mock()
         opener.open.side_effect = lambda *a, **kw: io.BytesIO(index)
@@ -228,6 +602,7 @@ class UpdatePaths(unittest.TestCase):
         dist.mkdir()
         for name in su.releases.PREBUILT_REQUIRED_FILES:
             (dist / name).touch()
+        (dist / "prebuilt-manifest.json").write_bytes(self.manifest)
         args = ["--work-dir", str(self.work), "--mirror", "official", "--no-save-mirror", "--repair-menu"]
         for previous in (None, "wget_la"):
             if previous:

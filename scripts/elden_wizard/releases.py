@@ -53,6 +53,20 @@ def _parse_prebuilt_sha256sums(sums_path: Path) -> dict[str, str]:
     return parse_prebuilt_sums(sums_path.read_text(encoding="utf-8"))
 
 
+def prebuilt_release_tag(manifest: dict, requested: str | None = None) -> str | None:
+    """Bind the current verified payload, never a previous cache or a moving alias."""
+    tag = manifest.get("release_tag")
+    if tag in (None, "", "latest"):
+        tag = requested
+    if tag in (None, "", "latest"):
+        return None
+    if not isinstance(tag, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", tag):
+        raise ValueError("系统清单版本格式异常。")
+    if requested not in (None, "latest", tag):
+        raise ValueError("系统清单与指定版本不符。")
+    return tag
+
+
 def select_prebuilt_release_assets(release_json: dict[str, Any]) -> dict[str, str]:
     """Pick the 5 required Plan A prebuilt archive URLs from a GitHub Release API payload."""
     assets = {a["name"]: a["browser_download_url"] for a in release_json.get("assets", []) if "name" in a and "browser_download_url" in a}
@@ -60,6 +74,24 @@ def select_prebuilt_release_assets(release_json: dict[str, Any]) -> dict[str, st
     if missing:
         raise RuntimeError(f"Release {release_json.get('tag_name')} 缺少预编译包文件：{missing}")
     return {name: assets[name] for name in PREBUILT_REQUIRED_FILES}
+
+
+def _verify_install_cache(state: WizardState, directory: Path, requested: str | None,
+                          expected_sums_sha256: str | None, *, dry_run: bool = False) -> None:
+    """Validate online and local packages identically before updating the saved cache."""
+    if not dry_run and expected_sums_sha256 and _sha256_file(directory / "PREBUILT-SHA256SUMS") != expected_sums_sha256:
+        raise RuntimeError("发布包在检查后发生变化，请重新检查系统更新。")
+    run_cmd(
+        [sys.executable, str(SCRIPTS_DIR / "builder/elden-pack-prebuilt.py"),
+         "verify", "--for-install", "--dist", str(directory)],
+        dry_run=dry_run,
+    )
+    if dry_run:
+        return
+    manifest = json.loads((directory / "prebuilt-manifest.json").read_bytes())
+    state.prebuilt_tag = prebuilt_release_tag(manifest, requested) or ""
+    state.prebuilt_dir = str(directory)
+    state.save()
 
 
 def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, local_dir: Path | None = None,
@@ -74,13 +106,7 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
         if missing:
             raise FileNotFoundError(f"本地预编译包 {target_dir} 缺少：{', '.join(missing)}")
         print(c_green(f"  使用本地预编译包目录：{target_dir}"))
-        run_cmd(
-            [sys.executable, str(SCRIPTS_DIR / "builder/elden-pack-prebuilt.py"), "verify", "--dist", str(target_dir)],
-            dry_run=dry_run,
-        )
-        if not dry_run:
-            state.prebuilt_dir = str(target_dir)
-            state.save()
+        _verify_install_cache(state, target_dir, tag, expected_sums_sha256, dry_run=dry_run)
         return target_dir
     if state.mirror_mode == "offline":
         raise RuntimeError("当前处于纯离线模式，请先在 [6] 网络与镜像源设置中指定本地预编译包目录或切换在线源。")
@@ -143,13 +169,7 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
             expected_sha256=expected[name],
         )
 
-    run_cmd(
-        [sys.executable, str(SCRIPTS_DIR / "builder/elden-pack-prebuilt.py"), "verify", "--dist", str(dest_dir)],
-        dry_run=False,
-    )
-    state.prebuilt_dir = str(dest_dir)
-    state.prebuilt_tag = rel_tag
-    state.save()
+    _verify_install_cache(state, dest_dir, rel_tag, expected_sums_sha256)
     print(c_green(f"  PASS 预编译包 {rel_tag} 已校验就绪（零苹果/零专有固件合规）"))
     return dest_dir
 

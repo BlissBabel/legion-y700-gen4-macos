@@ -2131,7 +2131,7 @@ def main() -> int:
     # 1. Verify prebuilt archives compliance + SHA-256 & 10 local TB322FC firmware files
     prebuilt_mod = load_module("elden_pack_prebuilt", SCRIPT_DIR / "builder/elden-pack-prebuilt.py")
     print("==> [1/7] Auditing prebuilt archives & 10 local TB322FC stock firmware files...")
-    violations = prebuilt_mod.verify_prebuilt_dist(args.prebuilt, cfg)
+    violations = prebuilt_mod.verify_prebuilt_dist(args.prebuilt, cfg, for_install=True)
     if violations:
         print("FAIL ❌ Prebuilt compliance gate failed:", file=sys.stderr)
         for v in violations:

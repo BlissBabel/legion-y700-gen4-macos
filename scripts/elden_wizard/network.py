@@ -218,13 +218,59 @@ def _parse_official_release_asset(url: str) -> tuple[str, str] | None:
     return (m.group("tag") or "latest"), m.group("name")
 
 
+def official_release(payload: dict, requested: str) -> tuple[str, dict[str, dict]]:
+    """Select a pinned tag across channels, or the first stable release on legacy and new sites."""
+    rows = payload.get("releases") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("官网镜像清单格式异常。")
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        tag = row.get("tag")
+        if requested == "latest":
+            if row.get("prerelease", False) is not False:
+                continue
+        elif requested != tag:
+            continue
+        if not isinstance(tag, str) or not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*-elden", tag):
+            raise ValueError("官网镜像版本标签异常。")
+        assets: dict[str, dict] = {}
+        for asset in row.get("assets") or []:
+            name = asset.get("name") if isinstance(asset, dict) else None
+            if not isinstance(name, str) or name in assets:
+                raise ValueError("官网镜像附件名缺失或重复。")
+            assets[name] = asset
+        return tag, assets
+    raise ValueError(f"官网镜像尚未同步指定版本 {requested}。")
+
+
+def official_asset(tag: str, assets: dict[str, dict], name: str, expected: str | None = None) -> tuple[str, str, int]:
+    """Accept any published project asset with a canonical path, size and matching digest."""
+    asset = assets.get(name, {})
+    sha = asset.get("sha256")
+    size = asset.get("size")
+    path = f"/downloads/{tag}/{sha}/{name}"
+    if (
+        not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,200}", name)
+        or not isinstance(sha, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", sha)
+        or asset.get("path") != path
+        or type(size) is not int
+        or not (0 < size <= 2 << 30)
+    ):
+        raise ValueError(f"官网镜像缺少 {name} 或校验元数据异常。")
+    if expected is not None and sha != expected.lower().strip():
+        raise ValueError(f"官网镜像 {name} 摘要不匹配。")
+    return OFFICIAL_SITE + path, sha, size
+
+
 def _resolve_official_release_asset(
     raw_url: str,
     *,
     state: WizardState | None,
     expected_sha256: str | None = None,
 ) -> tuple[str, str, int]:
-    """Resolve a repository Release asset URL against elden.0v0.live's signed manifest index."""
+    """Cache the index, not the selection: one wizard session may request multiple tags."""
     global _OFFICIAL_MANIFEST_CACHE
     parsed = _parse_official_release_asset(raw_url)
     if parsed is None:
@@ -234,40 +280,9 @@ def _resolve_official_release_asset(
         opener = _build_url_opener(state)
         req = urllib.request.Request(OFFICIAL_INDEX, headers={"User-Agent": "elden-wizard/1.0"})
         with opener.open(req, timeout=FAILOVER_SOCKET_TIMEOUT_S) as resp:
-            payload = json.loads(resp.read(4 << 20).decode("utf-8"))
-        releases = payload.get("releases") or []
-        if not releases or not isinstance(releases[0], dict):
-            raise ValueError("官网镜像清单格式异常（缺少 releases 条目）。")
-        latest = releases[0]
-        tag = str(latest.get("tag") or "")
-        if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*-elden", tag):
-            raise ValueError(f"官网镜像版本标签异常：{tag!r}")
-        assets = {
-            str(a["name"]): a
-            for a in (latest.get("assets") or [])
-            if isinstance(a, dict) and a.get("name")
-        }
-        _OFFICIAL_MANIFEST_CACHE = {"tag": tag, "assets": assets}
-
-    tag = _OFFICIAL_MANIFEST_CACHE["tag"]
-    if want_tag not in ("latest", tag):
-        raise ValueError(f"官网镜像尚未同步 {want_tag}（当前仅覆盖 {tag}）。")
-    asset = _OFFICIAL_MANIFEST_CACHE["assets"].get(filename)
-    if not isinstance(asset, dict):
-        raise ValueError(f"官网镜像缺少 {filename}。")
-    sha = str(asset.get("sha256") or "").lower()
-    path = f"/downloads/{tag}/{sha}/{filename}"
-    size = asset.get("size")
-    if (
-        not re.fullmatch(r"[0-9a-f]{64}", sha)
-        or asset.get("path") != path
-        or not isinstance(size, int)
-        or not (0 < size <= (2 << 30))
-    ):
-        raise ValueError(f"官网镜像条目 {filename} 校验元数据异常。")
-    if expected_sha256 and sha != expected_sha256.lower().strip():
-        raise ValueError(f"官网镜像 {filename} 摘要不匹配（{sha[:12]} != {expected_sha256[:12]}）。")
-    return f"{OFFICIAL_SITE}{path}", sha, size
+            _OFFICIAL_MANIFEST_CACHE = json.loads(resp.read(4 << 20))
+    tag, assets = official_release(_OFFICIAL_MANIFEST_CACHE, want_tag)
+    return official_asset(tag, assets, filename, expected_sha256)
 
 
 def candidate_mirror_modes(state: WizardState, raw_url: str = "") -> list[str]:
@@ -368,6 +383,8 @@ def download_verified(url: str, dst: Path, *, state: WizardState,
             _download_ranges(url, staged, state, mirrored_size, progress_cb)
         else:
             _download_with_progress(url, staged, state=state, progress_cb=progress_cb)
+        if mirrored_size is not None and staged.stat().st_size != mirrored_size:
+            raise RuntimeError(f"下载文件 {dst.name} 大小与官网清单不符。")
         if expected_sha256 is not None and _sha256_file(staged) != expected_sha256:
             raise RuntimeError(f"下载文件 {dst.name} SHA-256 校验失败，请切换镜像源后重试。")
         if validator is not None and not validator(staged):

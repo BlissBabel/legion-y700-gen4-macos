@@ -120,24 +120,28 @@ def _resolve_official_mirror_asset(
         req = urllib.request.Request(OFFICIAL_MIRROR_INDEX, headers={"User-Agent": user_agent})
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             payload = json.loads(resp.read(4 << 20).decode("utf-8"))
-        releases = payload.get("releases") or []
-        if not releases or not isinstance(releases[0], dict):
-            raise ValueError("官网镜像清单格式异常（缺少 releases 条目）")
-        latest = releases[0]
-        tag = str(latest.get("tag") or "")
-        if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*-elden", tag):
-            raise ValueError(f"官网镜像版本标签异常：{tag!r}")
-        assets = {
-            str(a["name"]): a
-            for a in (latest.get("assets") or [])
-            if isinstance(a, dict) and a.get("name")
-        }
-        _OFFICIAL_MANIFEST_CACHE = {"tag": tag, "assets": assets}
+        releases = payload.get("releases")
+        if not isinstance(releases, list):
+            raise ValueError("官网镜像清单格式异常")
+        _OFFICIAL_MANIFEST_CACHE = payload
 
-    tag = _OFFICIAL_MANIFEST_CACHE["tag"]
-    if want_tag not in ("latest", tag):
-        raise ValueError(f"官网镜像尚未同步 {want_tag}（当前仅覆盖 {tag}）")
-    asset = _OFFICIAL_MANIFEST_CACHE["assets"].get(filename)
+    # The standalone touch installer does not ship the desktop wizard package.
+    # Pin explicit tags across channels and never choose a preview for "latest".
+    selected = next((
+        row for row in _OFFICIAL_MANIFEST_CACHE["releases"]
+        if isinstance(row, dict) and (
+            row.get("prerelease", False) is False if want_tag == "latest" else row.get("tag") == want_tag
+        )
+    ), None)
+    if selected is None:
+        raise ValueError(f"官网镜像尚未同步指定版本 {want_tag}")
+    tag = str(selected.get("tag") or "")
+    if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*-elden", tag):
+        raise ValueError("官网镜像版本标签异常")
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.+-]{0,200}", filename):
+        raise ValueError("官网镜像文件名异常")
+    matches = [a for a in selected.get("assets") or [] if isinstance(a, dict) and a.get("name") == filename]
+    asset = matches[0] if len(matches) == 1 else None
     if not isinstance(asset, dict):
         raise ValueError(f"官网镜像缺少 {filename}")
     sha = str(asset.get("sha256") or "").lower()
@@ -146,7 +150,7 @@ def _resolve_official_mirror_asset(
     if (
         not re.fullmatch(r"[0-9a-f]{64}", sha)
         or asset.get("path") != path
-        or not isinstance(size, int)
+        or type(size) is not int
         or not (0 < size <= (2 << 30))
     ):
         raise ValueError(f"官网镜像条目 {filename} 校验元数据异常")
@@ -843,7 +847,7 @@ def download_and_verify_prebuilt(
         shutil.copyfile(active_sums_path, final_sums)
     (dest_dir / "PREBUILT-SHA256SUMS.remote").unlink(missing_ok=True)
     pack_mod = _load_module("elden_pack_prebuilt", REPO_ROOT / "scripts/builder/elden-pack-prebuilt.py")
-    violations = pack_mod.verify_prebuilt_dist(dest_dir, cfg)
+    violations = pack_mod.verify_prebuilt_dist(dest_dir, cfg, for_install=True)
     if violations:
         raise ValueError("Prebuilt archive compliance audit FAILED: " + "; ".join(violations[:5]))
     return out_files

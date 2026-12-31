@@ -7,10 +7,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import sys
 import time
-import urllib.parse
 import urllib.request
 from typing import Callable, TypeVar
 
@@ -81,12 +79,19 @@ def auto_mirror_candidates(current: str, *, dependency: bool = False, allow_offi
     return ordered
 
 
+def require_prebuilt_assets(tag: str, assets: dict[str, dict]) -> None:
+    """An indexed release may still be syncing individual files."""
+    for name in releases.PREBUILT_REQUIRED_FILES:
+        network.official_asset(tag, assets, name)
+
+
 def probe_fastest_mirror(
     state: WizardState,
     *,
     tag: str = "latest",
     allow_official: bool = True,
     timeout_s: float = 5.0,
+    report: bool = True,
 ) -> tuple[str, int | None]:
     """Concurrently probe mirrors (+ official public site when eligible) and return fastest reachable mode."""
     if state.mirror_mode in ("offline", "proxy", "custom"):
@@ -107,13 +112,8 @@ def probe_fastest_mirror(
                     headers={"User-Agent": "elden-self-update/1.0"},
                 )
                 with opener.open(req, timeout=timeout_s) as resp:
-                    data = json.loads(resp.read(1 << 20))
-                rels = data.get("releases") or []
-                if not rels:
-                    return mode, False, 99999
-                top_tag = str(rels[0].get("tag") or "")
-                if tag not in ("", "latest", top_tag):
-                    return mode, False, 99999
+                    chosen, assets = network.official_release(json.loads(resp.read(4 << 20)), tag)
+                require_prebuilt_assets(chosen, assets)
                 return mode, True, int((time.monotonic() - t0) * 1000)
             url = network.rewrite_github_url(base_url, mode, state.custom_mirror_prefix)
             req = urllib.request.Request(url, headers={"User-Agent": "elden-self-update/1.0"})
@@ -134,7 +134,8 @@ def probe_fastest_mirror(
     if ok_results:
         best_mode, _, latency_ms = ok_results[0]
         state.mirror_mode = best_mode
-        emit_mirror_event(best_mode, f"已自动测速优选：{mirror_label(best_mode)}（{latency_ms} ms）")
+        if report:
+            emit_mirror_event(best_mode, f"已自动测速优选：{mirror_label(best_mode)}（{latency_ms} ms）")
         return best_mode, latency_ms
     return state.mirror_mode, None
 
@@ -184,8 +185,9 @@ def make_gui_download_progress_cb(filename: str) -> Callable[[int, int], None] |
 
 
 class DownloadFailure(RuntimeError):
-    def __init__(self, mode: str, cause: Exception):
+    def __init__(self, mode: str, cause: Exception, *, retryable: bool = True):
         self.mode = mode
+        self.retryable = retryable
         super().__init__(str(cause))
 
 
@@ -204,6 +206,7 @@ def with_consent(
     *,
     dependency: bool = False,
     allow_official: bool = True,
+    report: bool = True,
 ) -> T:
     """Retry failed transfer: full multi-mirror auto-rotation when --auto-mirror is active, else single consent."""
     mode = state.mirror_mode
@@ -216,7 +219,7 @@ def with_consent(
             is_last = idx == len(candidates) - 1
             state.mirror_mode = cand
             last_mode = cand
-            if idx == 0:
+            if report and idx == 0:
                 emit_mirror_event(cand)
             tok = network._TRANSFER_OPTIONS.set(
                 (network.FAILOVER_SOCKET_TIMEOUT_S if not is_last else 30.0, not is_last)
@@ -226,13 +229,13 @@ def with_consent(
                 if dependency:
                     state.mirror_mode = orig_mode
                 return result
-            except (PermissionError, FileNotFoundError, IsADirectoryError):
+            except (DownloadFailure, PermissionError, FileNotFoundError, IsADirectoryError):
                 if dependency:
                     state.mirror_mode = orig_mode
                 raise
             except Exception as exc:
                 last_exc = exc
-                if not is_last:
+                if report and not is_last:
                     nxt = candidates[idx + 1]
                     msg = f"{mirror_label(cand)} 不可用（{exc}），已自动切换至 {mirror_label(nxt)}"
                     print(f"  [自动换源] {msg}", file=sys.stderr, flush=True)
@@ -249,7 +252,7 @@ def with_consent(
         other = "direct" if mode == "official" else "official"
     try:
         return operation()
-    except (PermissionError, FileNotFoundError, IsADirectoryError):
+    except (DownloadFailure, PermissionError, FileNotFoundError, IsADirectoryError):
         raise
     except Exception as exc:
         if mode == "offline" or not confirm_switch(mode, other, exc):
@@ -257,6 +260,9 @@ def with_consent(
     state.mirror_mode = other
     try:
         return operation()
+    except DownloadFailure:
+        state.mirror_mode = mode
+        raise
     except Exception as exc:
         state.mirror_mode = mode
         raise DownloadFailure(other, exc) from exc
@@ -269,6 +275,7 @@ class TabletDownloads:
     def __init__(self, tag: str | None):
         self.tag = tag or "latest"
         self.assets: dict[str, dict] | None = None
+        self.sums_sha256: str | None = None
 
     def resolve(self, state: WizardState, name: str, expected: str | None = None) -> tuple[str, str | None]:
         if state.mirror_mode != "official":
@@ -280,23 +287,24 @@ class TabletDownloads:
                 headers={"User-Agent": "elden-self-update/1.0"},
             )
             with network._build_url_opener(state).open(req, timeout=15) as response:
-                latest = json.loads(response.read(4 << 20))["releases"][0]
-            tag = latest["tag"]
-            if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*-elden", tag) or self.tag not in ("latest", tag):
-                raise ValueError("官网镜像尚未同步指定版本。")
-            self.tag = tag
-            self.assets = {a["name"]: a for a in latest["assets"]}
-        asset = self.assets.get(name, {})
-        sha = asset.get("sha256") or ""
-        path = f"/downloads/{self.tag}/{sha}/{name}"
-        if (name not in releases.PREBUILT_REQUIRED_FILES or not re.fullmatch("[0-9a-f]{64}", sha)
-                or asset.get("path") != path or expected and sha != expected):
-            raise ValueError(f"官网镜像缺少 {name} 或校验值与发布清单不符。")
-        return network.OFFICIAL_SITE + path, sha
+                self.tag, self.assets = network.official_release(json.loads(response.read(4 << 20)), self.tag)
+        url, sha, _ = network.official_asset(self.tag, self.assets, name, expected)
+        return url, sha
+
+    def _pin_sums(self, mode: str, digest: str) -> None:
+        if self.sums_sha256 is None:
+            self.sums_sha256 = digest
+        elif digest != self.sums_sha256:
+            raise DownloadFailure(mode, ValueError("换源后版本校验清单发生变化，请重新检查更新。"), retryable=False)
 
     def metadata(self, state: WizardState) -> tuple[str, str, dict, dict]:
         opener = network._build_url_opener(state)
         url, sha = self.resolve(state, "PREBUILT-SHA256SUMS")
+        # The index already identifies the build, even if the first transfer fails.
+        if sha:
+            self._pin_sums(state.mirror_mode, sha)
+        if state.mirror_mode == "official" and self.assets is not None:
+            require_prebuilt_assets(self.tag, self.assets)
         with opener.open(urllib.request.Request(url, headers={"User-Agent": "elden-self-update/1.0"}),
                          timeout=15) as response:
             body = response.read(32768)
@@ -304,6 +312,7 @@ class TabletDownloads:
         if sha and digest != sha:
             raise ValueError("官网镜像校验清单摘要不符。")
         expected = releases.parse_prebuilt_sums(body.decode("utf-8"))
+        self._pin_sums(state.mirror_mode, digest)
         manifest = "prebuilt-manifest.json"
         target, sha = self.resolve(state, manifest, expected[manifest])
         req = urllib.request.Request(target, headers={"User-Agent": "elden-self-update/1.0"})
@@ -319,9 +328,14 @@ class TabletDownloads:
     def download(self, raw_url: str, dst: Path, *, state: WizardState,
                  expected_sha256: str | None = None, validator: Callable[[Path], bool] | None = None) -> Path:
         # The GitHub API may have pinned a release after this client was created.
-        match = re.search(r"/releases/download/([^/]+)/", urllib.parse.urlsplit(raw_url).path)
-        if self.tag == "latest" and match:
-            self.tag = match[1]
+        parsed = network._parse_official_release_asset(raw_url)
+        if parsed is None or parsed[1] != dst.name:
+            raise ValueError("更新附件必须来自本项目 Release，且文件名须匹配。")
+        requested, name = parsed
+        if self.tag == "latest":
+            self.tag = requested
+        elif requested not in ("latest", self.tag):
+            raise ValueError("更新附件版本与已选版本不符。")
 
         sha = expected_sha256
 
@@ -332,11 +346,11 @@ class TabletDownloads:
                 url, resolved = self.resolve(state, dst.name, expected_sha256)
                 if sha is None:
                     sha = resolved  # Keep the index digest if the user retries via GitHub.
-                size = self.assets[dst.name].get("size") if self.assets else None
-                if size is not None and (not isinstance(size, int) or not 0 < size <= 2 << 30):
-                    raise ValueError("官网镜像文件大小异常。")
+                size = self.assets[name]["size"] if self.assets else None
             else:
-                url = network.rewrite_github_url(raw_url, state.mirror_mode, state.custom_mirror_prefix)
+                # Keep the selected version on failover even if GitHub latest has moved.
+                pinned = network._release_download_url(self.tag, name)
+                url = network.rewrite_github_url(pinned, state.mirror_mode, state.custom_mirror_prefix)
             return network.download_verified(url, dst, state=state, expected_sha256=sha,
                                              validator=validator, mirrored_size=size,
                                              progress_cb=make_gui_download_progress_cb(dst.name))
