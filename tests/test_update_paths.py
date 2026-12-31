@@ -228,6 +228,25 @@ class UpdatePaths(unittest.TestCase):
         with mock.patch.object(su.network, "_build_url_opener", return_value=opener):
             self.assertEqual(su.resolve_latest_prerelease_tag(state), (beta["tag_name"], True))
 
+    def test_stable_only_index_preserves_stable_if_no_newer_preview_is_available(self):
+        su = self.su
+        stable = "v1.0.6-elden"
+        index = json.dumps({"releases": [{"tag": stable, "prerelease": False}]}).encode()
+        for candidate in (None, "v1.0.5-elden", "v1.0.6.0-elden", "v1.1.0-elden"):
+            state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
+            api = json.dumps([dict(tag_name=candidate, prerelease=True)]).encode()
+            opener = mock.Mock()
+            opener.open.side_effect = [io.BytesIO(index), io.BytesIO(api) if candidate else http.client.IncompleteRead(b"")]
+            with (self.subTest(candidate=candidate), mock.patch.dict(os.environ, ELDEN_OTA_AUTO_MIRROR="0"),
+                  mock.patch.object(su.network, "_build_url_opener", return_value=opener)):
+                result = su.resolve_latest_prerelease_tag(state)
+                if candidate == "v1.1.0-elden":
+                    self.assertEqual(result, (candidate, True))
+                    self.assertEqual(state.mirror_mode, "direct")
+                else:
+                    self.assertEqual(result, (stable, False))
+                    self.assertEqual(state.mirror_mode, "official")
+
     def test_preview_check_keeps_one_json_document_after_failover(self):
         su = self.su
         tag = "v1.1.0-elden"

@@ -339,6 +339,13 @@ def migration_blocker(remote: dict, live_disk: dict | None) -> str | None:
     return None
 
 
+def channel_version(tag: str) -> tuple[int, ...]:
+    parts = [int(x) for x in tag[1:-6].split(".")]
+    while parts and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
 def newest_channel_release(rows: list, *, official: bool = False) -> tuple[str, bool] | None:
     """Keep a newer preview eligible during a stable hotfix. Never revive an older preview."""
     if not isinstance(rows, list):
@@ -356,14 +363,8 @@ def newest_channel_release(rows: list, *, official: bool = False) -> tuple[str, 
     candidates.sort(key=lambda r: r[0], reverse=True)
     stable = next((tag for _, tag, pre in candidates if not pre), None)
 
-    def version(tag):
-        parts = [int(x) for x in tag[1:-6].split(".")]
-        while parts and parts[-1] == 0:
-            parts.pop()
-        return parts
-
     for _, tag, pre in candidates:
-        if pre and (not stable or version(tag) > version(stable)):
+        if pre and (not stable or channel_version(tag) > channel_version(stable)):
             return tag, True
     return (stable, False) if stable else None
 
@@ -384,6 +385,7 @@ def resolve_latest_prerelease_tag(state: WizardState) -> tuple[str, bool]:
         sources.insert(0, network.OFFICIAL_INDEX)
     elif tablet_downloads.auto_mirror_enabled() and state.mirror_mode not in ("proxy", "custom", "offline"):
         sources.append(network.OFFICIAL_INDEX)
+    mirrored_stable = None
     for url in sources:
         try:
             official = url == network.OFFICIAL_INDEX
@@ -395,9 +397,18 @@ def resolve_latest_prerelease_tag(state: WizardState) -> tuple[str, bool]:
                 payload = json.loads(resp.read(4 << 20))
             choice = newest_channel_release(payload.get("releases") if official else payload, official=official)
             if choice:
+                # A site may already mark its stable release explicitly while
+                # the first preview is still syncing. Keep stable as fallback.
+                if official and not choice[1]:
+                    mirrored_stable = choice
+                    continue
+                if mirrored_stable and (not choice[1] or channel_version(choice[0]) <= channel_version(mirrored_stable[0])):
+                    return mirrored_stable
                 return choice if official else upstream_choice(*choice)
         except (OSError, http.client.HTTPException, ValueError, AttributeError):
             continue
+    if mirrored_stable:
+        return mirrored_stable
 
     # Fallback: mirrored GitHub releases page HTML (rotates across all mirrors so China users work reliably)
     html_modes = (
