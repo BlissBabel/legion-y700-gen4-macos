@@ -1266,6 +1266,7 @@ private struct ToolsPage: View {
     let snap: ToolboxSnapshot
     @ObservedObject var vm: ToolboxViewModel
     @AppStorage(UpdateSource.key, store: UpdateSource.preferences) private var source = UpdateSource.configured
+    @AppStorage(UpdateSource.prereleaseKey, store: UpdateSource.preferences) private var includePrerelease = false
 
     var body: some View {
         ScrollView {
@@ -1294,6 +1295,10 @@ private struct ToolsPage: View {
                     Text(source == .configured ? "组件与系统均自动在官网公益站、多路加速源与直连间择优轮转。" : "组件与系统均优先使用「\(source.title)」，失败时自动回退备用线路。")
                         .font(.callout).foregroundStyle(.secondary)
                 }
+                Toggle("接收测试版（Pre-release）更新", isOn: $includePrerelease)
+                    .toggleStyle(.checkbox)
+                    .disabled(vm.busy)
+                    .onChange(of: includePrerelease) { vm.checkComponents() }
                 if !vm.componentMessage.isEmpty {
                     Text(vm.componentMessage).font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

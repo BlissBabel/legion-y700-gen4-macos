@@ -159,6 +159,7 @@ struct OtaProgressEvent: Decodable, Sendable, Equatable {
 
 enum OtaErrorAction: Equatable, Sendable {
     case switchMirror(UpdateSource)
+    case enablePrerelease
     case retryApplyOnly
     case retryFull
 }
@@ -512,12 +513,22 @@ private final class OtaUpdateViewModel: ObservableObject {
             }.value
             let decoded = try SystemRelease.decode(data)
             if let reason = decoded.blocker(expectedUpdater: expectedUpdater) {
+                let needsPrerelease = !includePrerelease && (
+                    reason.contains("测试版")
+                    || reason.contains("Pre-release")
+                    || (decoded.isPrerelease != true && reason.contains("尚未同步"))
+                    || (decoded.isPrerelease != true && reason.contains("对齐机内 OTA"))
+                )
                 let diag = OtaErrorDiagnosis(
-                    title: "暂无法开始系统更新",
-                    explanation: reason,
-                    suggestion: "请先完成前置条件后重新检查。",
+                    title: needsPrerelease ? "本机组件高于当前正式版" : "暂无法开始系统更新",
+                    explanation: needsPrerelease
+                        ? "当前检测的是正式版通道（\(decoded.releaseTag)），但本机已安装更新的测试版组件。开启「接收测试版（Pre-release）」即可检测对应的测试版系统更新。"
+                        : reason,
+                    suggestion: needsPrerelease
+                        ? "点击下方「开启测试版通道并检查」或勾选「接收测试版（Pre-release）」即可继续。"
+                        : "请先完成前置条件后重新检查。",
                     rawDetail: reason,
-                    primaryAction: .retryFull
+                    primaryAction: needsPrerelease ? .enablePrerelease : .retryFull
                 )
                 withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
                     phase = .failed(diag)
@@ -1661,6 +1672,11 @@ private struct OtaUpdateSheetView: View {
                 .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
             }
 
+            prereleaseToggleRow
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
+
             HStack(spacing: 8) {
                 Button(vm.copiedToast ? "已复制 ✓" : "复制报错与日志") {
                     vm.copyLogsToClipboard()
@@ -1670,6 +1686,9 @@ private struct OtaUpdateSheetView: View {
                 switch diag.primaryAction {
                 case let .switchMirror(alt):
                     Button("切换到\(alt.title)重试") { vm.retryWithSource(alt) }
+                        .buttonStyle(.borderedProminent)
+                case .enablePrerelease:
+                    Button("开启测试版通道并检查") { vm.setIncludePrerelease(true) }
                         .buttonStyle(.borderedProminent)
                 case .retryApplyOnly:
                     Button("重新授权写入（免重下）") { vm.retryApplyStagedOnly() }

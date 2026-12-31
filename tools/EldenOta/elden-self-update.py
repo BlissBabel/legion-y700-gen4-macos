@@ -302,11 +302,20 @@ def release_order(info: dict) -> tuple:
 def migration_blocker(remote: dict, live_disk: dict | None) -> str | None:
     if not remote.get("ota_revision") or not remote.get("macos_build"):
         return "该发布包缺少机内升级所需的版本信息，请检查工具箱和系统发布版本。"
+    installed_tag = ""
     try:
-        installed_revision = json.loads(OTA_RECEIPT.read_bytes())["revisions"]["ota"]
+        receipt = json.loads(OTA_RECEIPT.read_bytes())
+        installed_revision = receipt["revisions"]["ota"]
+        installed_tag = str(receipt.get("tag") or "")
     except (OSError, KeyError, TypeError, ValueError):
         installed_revision = None
     if installed_revision != remote["ota_revision"]:
+        remote_tag = str(remote.get("release_tag") or "")
+        if installed_tag and remote_tag and release_order({"release_tag": installed_tag}) > release_order(remote):
+            return (
+                f"本机已安装较新的测试版 OTA 更新工具（{installed_tag}），高于当前正式版（{remote_tag}）；"
+                "请勾选「接收测试版（Pre-release）」以检测匹配的系统更新。"
+            )
         return "请先在工具箱对齐机内 OTA 更新工具，再检查系统更新。"
     installed = RUNNING_SUMS.with_name("prebuilt-manifest.json")
     if installed.is_file():
