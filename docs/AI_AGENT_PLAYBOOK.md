@@ -233,6 +233,12 @@ bash tools/install_elden_toolkit.sh --install all --autostart
 
 遇到任何异常时，**先采集精确可观测信号，再按表对号入座，严禁在不明根因时盲目重刷**。
 
+> **本地零依赖知识库一键检索 / 自动诊断**（同时覆盖 `docs/TROUBLESHOOTING.md`、全部 `config/pitfall_registry.toml` 与本手册，毫秒级返回精准行号、锚点与 Pitfall）：
+> ```bash
+> python3 scripts/elden_kb.py search "<报错码/驱动名/中文症状>" --top 5 --json
+> python3 scripts/elden_kb.py diagnose ~/Desktop/elden-blackbox-*.txt --json
+> ```
+
 ### 6.1 9008、刷写与重启循环类
 
 出现 Sahara 0x1 时，提示拔线、长按电源键和音量减键关机，重新进入 9008，向导显示已连接后立即重试刚才的操作。只有退出码 1 时先看本次任务的原始错误。出现 Sahara 0x25 时，先查看选中的文件类型和校验结果，排查误选 ABL 或 LinuxLoader。单凭文件大小无法确认文件身份。
