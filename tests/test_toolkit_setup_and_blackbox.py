@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import plistlib
 import re
 import subprocess
 import sys
@@ -539,6 +540,178 @@ class TestToolkitInstallerAndBlackboxScripts(unittest.TestCase):
         self.assertIn("<LAN_IP>", san.stdout)
         self.assertIn("<MAC_ADDR>", san.stdout)
         self.assertIn("<SERIAL>", san.stdout)
+
+    def test_blackbox_collector_flags_third_party_loginwindow_agents(self) -> None:
+        collector = SCRIPTS_DIR / "collect_blackbox_logs.sh"
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # UTF-8 XML plist declaring LoginWindow
+            (d / "com.example.remote.agent.plist").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<plist version="1.0"><dict>'
+                "<key>LimitLoadToSessionType</key><array>"
+                "<string>Aqua</string><string>LoginWindow</string>"
+                "</array></dict></plist>\n",
+                encoding="utf-8",
+            )
+            # UTF-16LE (with BOM) XML plist declaring LoginWindow
+            utf16_xml = (
+                '<?xml version="1.0" encoding="UTF-16"?>\n'
+                '<plist version="1.0"><dict><key>LimitLoadToSessionType</key><array>'
+                "<string>Aqua</string><string>LoginWindow</string></array></dict></plist>\n"
+            )
+            (d / "com.example.utf16le.agent.plist").write_bytes(utf16_xml.encode("utf-16"))
+            # UTF-16BE (with BOM) XML plist declaring LoginWindow
+            (d / "com.example.utf16be.agent.plist").write_bytes(b"\xfe\xff" + utf16_xml.encode("utf-16-be"))
+            # Binary plist declaring LoginWindow
+            (d / "com.example.bplist.agent.plist").write_bytes(
+                plistlib.dumps({"LimitLoadToSessionType": ["Aqua", "LoginWindow"]}, fmt=plistlib.FMT_BINARY)
+            )
+            # UTF-16LE Aqua-only plist must NOT be flagged
+            utf16_aqua = (
+                '<?xml version="1.0" encoding="UTF-16"?>\n'
+                '<plist version="1.0"><dict><key>LimitLoadToSessionType</key>'
+                "<string>Aqua</string></dict></plist>\n"
+            )
+            (d / "com.example.utf16aqua.plist").write_bytes(utf16_aqua.encode("utf-16"))
+            # UTF-8 Aqua-only plist whose Label contains "LoginWindow" must NOT be flagged
+            (d / "com.example.aquaonly.plist").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<plist version="1.0"><dict>'
+                "<key>Label</key><string>com.example.LoginWindow.helper</string>"
+                "<key>LimitLoadToSessionType</key><string>Aqua</string>"
+                "</dict></plist>\n",
+                encoding="utf-8",
+            )
+            # Large LoginWindow plist (>128 KiB payload after session key) must still be caught under pipefail
+            big_arg = "A" * 200000
+            (d / "com.example.large.loginwindow.plist").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<plist version="1.0"><dict>'
+                "<key>LimitLoadToSessionType</key><string>LoginWindow</string>"
+                f"<key>ProgramArguments</key><array><string>{big_arg}</string></array>"
+                "</dict></plist>\n",
+                encoding="utf-8",
+            )
+            # First-party org.elden.* agent must NOT be flagged
+            (d / "org.elden.boot-healthy.plist").write_text(
+                "<plist><dict><key>LimitLoadToSessionType</key><string>LoginWindow</string></dict></plist>\n",
+                encoding="utf-8",
+            )
+            audit_cmd = (
+                f'set -euo pipefail; '
+                f'eval "$(sed -n "/^audit_loginwindow_agents()/,/^}}/p" "{collector.as_posix()}")"; '
+                f'audit_loginwindow_agents "{d.as_posix()}"'
+            )
+            res = subprocess.run(["bash", "-c", audit_cmd], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            for fname in (
+                "com.example.remote.agent.plist",
+                "com.example.utf16le.agent.plist",
+                "com.example.utf16be.agent.plist",
+                "com.example.bplist.agent.plist",
+                "com.example.large.loginwindow.plist",
+            ):
+                self.assertIn(
+                    f"[WARN] Third-party LoginWindow LaunchAgent (Pitfall #157): {fname}",
+                    res.stdout,
+                )
+            self.assertNotIn("[SKIP]", res.stdout)
+            self.assertNotIn("com.example.utf16aqua.plist", res.stdout)
+            self.assertNotIn("com.example.aquaonly.plist", res.stdout)
+            self.assertNotIn("org.elden.boot-healthy.plist", res.stdout)
+
+        # Unparseable/corrupt plist must emit [SKIP] and suppress [OK]
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "com.example.corrupt.utf16.plist").write_bytes(b"\xff\xfe<\x00p\x00l\x00i\x00s\x00t\x00")
+            audit_cmd = (
+                f'set -euo pipefail; '
+                f'eval "$(sed -n "/^audit_loginwindow_agents()/,/^}}/p" "{collector.as_posix()}")"; '
+                f'audit_loginwindow_agents "{d.as_posix()}"'
+            )
+            res = subprocess.run(["bash", "-c", audit_cmd], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("[SKIP]", res.stdout)
+            self.assertIn("com.example.corrupt.utf16.plist", res.stdout)
+            self.assertNotIn("[OK]", res.stdout)
+
+        # When plutil is available (macOS primary path), python3 MUST NOT be invoked at all,
+        # preventing /usr/bin/python3 CLT stub prompts on tablets without Xcode CLT.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d = root / "agents"
+            fake_bin = root / "bin"
+            py_log = root / "py_called.log"
+            d.mkdir()
+            fake_bin.mkdir()
+            (d / "com.example.plutilfirst.loginwindow.plist").write_bytes(
+                plistlib.dumps({"LimitLoadToSessionType": ["Aqua", "LoginWindow"]}, fmt=plistlib.FMT_BINARY)
+            )
+            (d / "com.example.plutilfirst.aqua.plist").write_bytes(
+                plistlib.dumps({"LimitLoadToSessionType": "Aqua"}, fmt=plistlib.FMT_XML)
+            )
+            (d / "com.example.plutilfirst.nosession.plist").write_bytes(
+                plistlib.dumps({"Label": "com.example.LoginWindow.helper"}, fmt=plistlib.FMT_XML)
+            )
+            stub_py = fake_bin / "python3"
+            stub_py.write_text(
+                f"#!/bin/sh\necho invoked >> \"{py_log.as_posix()}\"\n"
+                "echo 'xcrun: error: invalid active developer path' >&2\nexit 1\n",
+                encoding="utf-8",
+            )
+            stub_py.chmod(0o755)
+            fake_plutil = fake_bin / "plutil"
+            fake_plutil.write_text(
+                "#!/bin/sh\n"
+                'exec "$REAL_PY" - "$@" <<\'PY\'\n'
+                "import plistlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['-lint', '-s']:\n"
+                "    plistlib.loads(open(args[2], 'rb').read())\n"
+                "    sys.exit(0)\n"
+                "if args[:3] == ['-convert', 'xml1', '-o'] and args[3] == '-':\n"
+                "    sys.stdout.buffer.write(plistlib.dumps(plistlib.loads(open(args[4], 'rb').read()), fmt=plistlib.FMT_XML))\n"
+                "    sys.exit(0)\n"
+                "if args[:1] == ['-extract'] and args[2:4] == ['xml1', '-o'] and args[4] == '-':\n"
+                "    doc = plistlib.loads(open(args[5], 'rb').read())\n"
+                "    key = args[1]\n"
+                "    if key not in doc:\n"
+                "        sys.exit(1)\n"
+                "    sys.stdout.buffer.write(plistlib.dumps(doc[key], fmt=plistlib.FMT_XML))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n"
+                "PY\n",
+                encoding="utf-8",
+            )
+            fake_plutil.chmod(0o755)
+            env = os.environ.copy()
+            env["REAL_PY"] = sys.executable
+            env["PATH"] = f"{fake_bin.as_posix()}:{env.get('PATH', '')}"
+            audit_cmd = (
+                f'set -euo pipefail; '
+                f'eval "$(sed -n "/^audit_loginwindow_agents()/,/^}}/p" "{collector.as_posix()}")"; '
+                f'audit_loginwindow_agents "{d.as_posix()}"'
+            )
+            res = subprocess.run(["bash", "-c", audit_cmd], capture_output=True, text=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(
+                "[WARN] Third-party LoginWindow LaunchAgent (Pitfall #157): com.example.plutilfirst.loginwindow.plist",
+                res.stdout,
+            )
+            self.assertNotIn("com.example.plutilfirst.aqua.plist", res.stdout)
+            self.assertNotIn("com.example.plutilfirst.nosession.plist", res.stdout)
+            self.assertNotIn("[SKIP]", res.stdout)
+            self.assertFalse(py_log.exists(), "python3 must not be invoked when plutil succeeds")
+
+        status_src = (TOOLS_DIR / "EldenStatus/EldenStatus.swift").read_text(encoding="utf-8")
+        daemon_src = (TOOLS_DIR / "EldenStatus/elden-refreshd.swift").read_text(encoding="utf-8")
+        self.assertIn("wifiLowLatencyChanged", status_src)
+        self.assertIn("wifi_low_latency_dispatched", status_src)
+        self.assertIn("已下发", status_src)
+        self.assertIn("wifi_low_latency_dispatched", daemon_src)
+        self.assertIn("WifiLowLatencyController", daemon_src)
+        self.assertIn("machdep.sm8750_wifi_ps", daemon_src)
 
     def test_docs_cover_blackbox_and_chinese_multiboot_guide(self) -> None:
         ts = (REPO_ROOT / "docs/TROUBLESHOOTING.md").read_text(encoding="utf-8")

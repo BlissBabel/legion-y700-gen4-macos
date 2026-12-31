@@ -176,6 +176,9 @@ struct EldenSnapshot {
     var refreshReason: String = ""
     var powerProfile = ""
     var powerNote = ""
+    var wifiLowLatency: Bool? = nil
+    var wifiLowLatencyDispatched: Bool? = nil
+    var wifiLowLatencyOk: Bool? = nil
 
     var activeDisplayPowerW: Double {
         let bestInW = max(systemInW, max(lenovoTotalInW, max(shortPowerW, longPowerW)))
@@ -239,6 +242,9 @@ struct EldenSnapshot {
         var displayOn: Bool = true
         var powerProfile: String = ""
         var powerNote: String = ""
+        var wifiLowLatency: Bool? = nil
+        var wifiLowLatencyDispatched: Bool? = nil
+        var wifiLowLatencyOk: Bool? = nil
     }
 
     @MainActor
@@ -266,6 +272,9 @@ struct EldenSnapshot {
                 if let cm = obj["config_mode"] as? String { fresh.configMode = cm }
                 if let id = obj["idle_dropped"] as? Bool { fresh.idleDropped = id }
                 if let disp = obj["display_on"] as? Bool { fresh.displayOn = disp }
+                if let wll = obj["wifi_low_latency"] as? Bool { fresh.wifiLowLatency = wll }
+                if let wld = obj["wifi_low_latency_dispatched"] as? Bool { fresh.wifiLowLatencyDispatched = wld }
+                if let wlo = obj["wifi_low_latency_ok"] as? Bool { fresh.wifiLowLatencyOk = wlo }
             }
             cachedRefreshState = fresh
         }
@@ -277,6 +286,9 @@ struct EldenSnapshot {
         let st = readRefreshDaemonStateCached()
         s.powerProfile = st.powerProfile
         s.powerNote = st.powerNote
+        s.wifiLowLatency = st.wifiLowLatency
+        s.wifiLowLatencyDispatched = st.wifiLowLatencyDispatched
+        s.wifiLowLatencyOk = st.wifiLowLatencyOk
         if !st.reason.isEmpty { s.refreshReason = st.reason }
         if st.activeHz > 0 { s.refreshHz = st.activeHz }
     }
@@ -1019,7 +1031,11 @@ final class StatusPopoverController: NSViewController {
                                            action: #selector(torchLevelChanged(_:)))
     private let pointerSeg = NSSegmentedControl(labels:["直接触控","触控板"],trackingMode:.selectOne,target:nil,action:nil)
     private lazy var pointerRow = controlRow("指针模式",symbol:"cursorarrow",control:pointerSeg,action:#selector(pointerChanged(_:)))
-    private lazy var controls = PanelSection(rows: [pointerRow, chargeRow, fwUnlockRow, usbMuxRow, torchRow])
+    private let wifiLowLatencySwitch = NSSwitch()
+    private let wifiLowLatencyLabel = Theme.label("Wi-Fi 低延迟")
+    private var savedWifiLowLatency = false
+    private lazy var wifiLowLatencyRow = makeWifiLowLatencyRow()
+    private lazy var controls = PanelSection(rows: [pointerRow, wifiLowLatencyRow, chargeRow, fwUnlockRow, usbMuxRow, torchRow])
     private var padApp: NSRunningApplication? {
         NSRunningApplication.runningApplications(withBundleIdentifier:"org.elden.EldenPad").first
     }
@@ -1206,6 +1222,39 @@ final class StatusPopoverController: NSViewController {
         let row = Theme.row([Theme.icon("bolt.circle", size: 13), fwUnlockLabel, Theme.spacer(), btn], spacing: 7)
         row.isHidden = true
         return row
+    }
+
+    private func makeWifiLowLatencyRow() -> NSStackView {
+        let icon = Theme.icon("wifi")
+        icon.widthAnchor.constraint(equalToConstant: 21).isActive = true
+        wifiLowLatencySwitch.target = self
+        wifiLowLatencySwitch.action = #selector(wifiLowLatencyChanged(_:))
+        wifiLowLatencySwitch.setAccessibilityLabel("Wi-Fi 低延迟")
+        let row = Theme.row([icon, wifiLowLatencyLabel, Theme.spacer(), wifiLowLatencySwitch])
+        row.toolTip = "向内核下发 machdep.sm8750_wifi_ps=0，请求关闭 WCN7851 节电休眠以降低远程桌面与局域网延迟抖动（保留隔空投送）"
+        return row
+    }
+
+    private func updateWifiLowLatencyStatus(with s: EldenSnapshot) {
+        let defaultTip = "向内核下发 machdep.sm8750_wifi_ps=0，请求关闭 WCN7851 节电休眠以降低远程桌面与局域网延迟抖动（保留隔空投送）"
+        if savedWifiLowLatency {
+            if s.wifiLowLatencyOk == false {
+                wifiLowLatencyLabel.stringValue = "Wi-Fi 低延迟（下发失败）"
+                wifiLowLatencyRow.toolTip = "内核 sysctl machdep.sm8750_wifi_ps 下发失败或键不可用，elden-refreshd 正在重试"
+            } else if s.wifiLowLatency != true || s.wifiLowLatencyDispatched != true {
+                wifiLowLatencyLabel.stringValue = "Wi-Fi 低延迟（待下发）"
+                wifiLowLatencyRow.toolTip = "正在等待 elden-refreshd 下发 machdep.sm8750_wifi_ps=0"
+            } else {
+                wifiLowLatencyLabel.stringValue = "Wi-Fi 低延迟（已下发）"
+                wifiLowLatencyRow.toolTip = "已向内核下发 machdep.sm8750_wifi_ps=0，驱动异步关闭 WCN7851 节电休眠（保留隔空投送）"
+            }
+        } else if s.wifiLowLatencyOk == false && s.wifiLowLatencyDispatched == true {
+            wifiLowLatencyLabel.stringValue = "Wi-Fi 低延迟（恢复中）"
+            wifiLowLatencyRow.toolTip = "恢复默认节电设置 machdep.sm8750_wifi_ps 失败，elden-refreshd 正在重试"
+        } else {
+            wifiLowLatencyLabel.stringValue = "Wi-Fi 低延迟"
+            wifiLowLatencyRow.toolTip = defaultTip
+        }
     }
 
     private func controlRow(_ title: String, symbol: String, control: NSSegmentedControl, action: Selector) -> NSStackView {
@@ -1447,6 +1496,7 @@ final class StatusPopoverController: NSViewController {
             "low_power_hz": 60,
             "thermal_cap": true,
             "battery_smart": true,
+            "wifi_low_latency": false,
             "game_apps": [
                 "steam", "moonlight", "dolphin", "ppsspp", "retroarch", "pcsx2",
                 "crossover", "whisky", "minecraft", "genshin", "starrail", "wuthering",
@@ -1495,6 +1545,9 @@ final class StatusPopoverController: NSViewController {
         thermalCap.state = thermOn ? .on : .off
         let battOn = (dict["battery_smart"] as? Bool) ?? true
         batterySmart.state = battOn ? .on : .off
+        let wifiLowLat = (dict["wifi_low_latency"] as? Bool) ?? false
+        savedWifiLowLatency = wifiLowLat
+        wifiLowLatencySwitch.state = wifiLowLat ? .on : .off
         let hideAuto = refreshSelector.selectedSegment != 0
         autoSubRow.isHidden = hideAuto
         autoSmartRow.isHidden = hideAuto
@@ -1537,6 +1590,25 @@ final class StatusPopoverController: NSViewController {
         let mode = (dict["mode"] as? String) ?? "auto"
         DisplayRefreshSync.syncIfNeeded(configMode: mode, dailyHz: daily, userInitiated: true, persist: true)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.update(with: EldenSnapshot.collect())
+        }
+    }
+
+    @objc private func wifiLowLatencyChanged(_ sender: NSSwitch) {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        let desired = (sender.state == .on)
+        var dict = loadRefreshConfigDict()
+        dict["wifi_low_latency"] = desired
+        guard saveRefreshConfigDict(dict) else {
+            syncRefreshControlsFromDisk()
+            return
+        }
+        savedWifiLowLatency = desired
+        updateWifiLowLatencyStatus(with: EldenSnapshot.collect())
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            self?.update(with: EldenSnapshot.collect())
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
             self?.update(with: EldenSnapshot.collect())
         }
     }
@@ -1609,6 +1681,7 @@ final class StatusPopoverController: NSViewController {
 
         profileNote.stringValue = s.powerProfile.isEmpty ? "等待功耗服务" :
             (s.powerProfile == profileCodes[profileSeg.selectedSegment] ? s.powerNote : "正在切换…")
+        updateWifiLowLatencyStatus(with: s)
         let desktop = DesktopController.shared
         pointerSeg.isEnabled = !desktop.ownsPointer
         pointerSeg.selectedSegment = desktop.ownsPointer ? (desktop.mode == .pad ? 1 : -1) : (padApp == nil ? 0 : 1)

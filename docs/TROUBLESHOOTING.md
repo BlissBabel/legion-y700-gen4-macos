@@ -305,6 +305,15 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
 - **锁 BL 预检提示缺少 AOSP `testkey`（Pitfall #149）**：
   - 早期 `v1.0.4-elden` 安装器镜像曾漏打内置公开 `aosp_testkey_rsa4096.pem`，请从 Releases 下载最新版 `elden-installer-gki-v4.img` 并核对 SHA-256。
 
+### 7.9 锁屏/息屏重亮后黑屏无输入界面（第三方 `LoginWindow` `VirtualDisplay` 死锁，Pitfall #157）与远程桌面延迟抖动 {#loginwindow-virtualdisplay-and-wifi-latency}
+- **锁屏重亮无输入界面**：
+  - **症状**：正常进入桌面后，锁屏或息屏再点亮屏幕时停在空白壁纸/黑屏，没有密码框也没有 `EldenUnlock` 触控 PIN 界面；串口或系统日志出现 `WindowServer` `Display reconfiguration sync timeout` 与 `timed out fence`，`sm8750-dpu-flips` 冻结。
+  - **根因**：部分第三方远程桌面软件（如 `UURemote`）在 `/Library/LaunchAgents/` 安装的代理将 `LimitLoadToSessionType` 同时设为 `Aqua` 与 `LoginWindow`。锁屏切换到 `LoginWindow` 会话时，该代理在登录会话中反复创建和销毁 `VirtualDisplay`，引发 `WindowServer` 显示重配超时与合成管线死锁。
+  - **定位与修复**：运行 `scripts/collect_blackbox_logs.sh` 检查 `diagnostic-reports.txt` 中的第三方 `LoginWindow` 代理审计项；将对应 `/Library/LaunchAgents/<agent>.plist` 中的 `LimitLoadToSessionType` 收窄为仅 `Aqua`（先备份原 plist，改完后重启验证）。
+- **局域网与远程桌面出现 100–150 ms 周期性延迟抖动**：
+  - **根因**：WCN7851 默认开启 802.11 节电休眠（DTIM doze，`machdep.sm8750_wifi_ps=1`），在远程桌面串流或低延迟局域网场景下会引入周期性 RTT 尖峰。
+  - **解决**：在菜单栏 `EldenStatus` 中打开「**Wi-Fi 低延迟**」开关（由 `elden-refreshd` 持久化向内核下发 `machdep.sm8750_wifi_ps=0`，驱动异步切换固件节电并保留 `awdl0` 隔空投送）；也可在终端临时测试 `sudo sysctl -w machdep.sm8750_wifi_ps=0`。
+
 ---
 
 ## 8. 双 USB-C 口（长边 / 短边）同时连电脑与充电行为说明 {#dual-usbc-charging}
