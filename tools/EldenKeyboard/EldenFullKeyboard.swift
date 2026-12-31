@@ -915,7 +915,8 @@ private final class ActiveTouchSlot {
     let token: Int
     var key: KeyDef?
     var rect: CGRect = .zero
-    var origin = ""
+    let origin: String
+    let canPageSymbols: Bool
     var path = [CGPoint]()
     var startSize: CGSize = .zero
     var gliding = false, scrubbing = false, symbolPaging = false
@@ -928,6 +929,12 @@ private final class ActiveTouchSlot {
 
     init(token: Int, key: KeyDef?, rect: CGRect) {
         self.token = token
+        origin = key?.id ?? "symbol-area"
+        if let key, case .text = key.action {
+            canPageSymbols = true
+        } else {
+            canPageSymbols = ["symbol-area", "标点页码", "标点滑动"].contains(origin)
+        }
         self.key = key
         self.rect = rect
     }
@@ -1457,14 +1464,12 @@ private final class FullKeyboardCanvasView: NSView {
         guard let (key, rect) = hitKeyAndRect(at: point) else {
             if showingSymbols {
                 let slot = ActiveTouchSlot(token: token, key: nil, rect: .zero)
-                slot.origin = "symbol-area"
                 slot.path = [point]
                 activeSlots[token] = slot
             }
             return
         }
         let slot = ActiveTouchSlot(token: token, key: key, rect: rect)
-        slot.origin = key.id
         slot.startSize = rect.size
         slot.path = [point]
         activeSlots[token] = slot
@@ -1480,7 +1485,9 @@ private final class FullKeyboardCanvasView: NSView {
             let margin: CGFloat = model.showsNumberPad ? 0 : 2
             if slot.rect.insetBy(dx: -margin, dy: -margin).contains(point) { return }
         }
-        let hit = hitKeyAndRect(at: point)
+        var hit = hitKeyAndRect(at: point)
+        // Never arm delete or its repeat timer while crossing it on a symbol swipe.
+        if showingSymbols, slot.origin != "bs", hit?.0.id == "bs" { hit = nil }
         guard hit?.0.id != slot.key?.id else { return }
         if slot.holdReady { callout.hideNow() }
         invalidateKey(slot.key,slot.rect)
@@ -2120,10 +2127,8 @@ private extension FullKeyboardCanvasView {
     func track(_ slot: ActiveTouchSlot, _ point: CGPoint) -> Bool {
         guard let first = slot.path.first, !slot.holdReady, !slot.didAutoRepeat else { return false }
         if slot.symbolPaging { return true }
-        var canPageSymbols = ["symbol-area", "标点页码", "标点滑动"].contains(slot.origin)
-        if let key = slot.key, case .text = key.action { canPageSymbols = true }
         if showingSymbols, activeSlots.count == 1,
-           canPageSymbols, SymbolPager.direction(from: first, to: point) != 0 {
+           slot.canPageSymbols, SymbolPager.direction(from: first, to: point) != 0 {
             invalidateKey(slot.key, slot.rect)
             slot.stopRepeat()
             slot.key = nil  // A page gesture must never commit the key where it began.

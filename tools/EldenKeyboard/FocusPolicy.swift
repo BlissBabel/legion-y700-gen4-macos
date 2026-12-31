@@ -155,9 +155,11 @@ struct RetapTracker<Element: Equatable> {
             pending = nil
             return false
         }
-        guard hitEditor, policy.isDismissed(sampled) else { return false }
-        pending = nil
-        return true
+        guard hitEditor else { return false }
+        // Once an automatic editor was hit, a later frame change cannot turn it into an outside tap.
+        let reopen = policy.isDismissed(sampled)
+        if policy.automatic || reopen { pending = nil }
+        return reopen
     }
 }
 

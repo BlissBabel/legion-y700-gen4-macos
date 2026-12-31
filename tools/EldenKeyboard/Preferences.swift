@@ -102,6 +102,10 @@ struct Preferences: Codable, Equatable {
     }
 
     mutating func selectLayout(_ layout: Board, splitInput: Board? = nil) {
+        if layout == .digits || layout == .symbols {
+            selectPage(layout)
+            return
+        }
         board = layout
         if layout == .split, let splitInput { selectPage(splitInput) }
     }
@@ -330,7 +334,9 @@ struct LayoutMenu: View {
     @ObservedObject var model: KeyboardState
 
     private func option(_ title: String, _ board: Board, input: Board? = nil) -> some View {
-        let selected = model.prefs.board == board && (input == nil || input == model.prefs.activeLetters)
+        let selected = board == .split
+            ? model.prefs.split && input == model.prefs.activeBoard
+            : model.prefs.activeBoard == board && (!model.prefs.split || board == .digits || board == .symbols)
         return Button {
             model.prefs.selectLayout(board, splitInput: input)
         } label: {

@@ -38,6 +38,11 @@ private extension EldenKeyboardAppDelegate {
         applyFocus(sample, pid: getpid())
         check(true)
         precondition(!model.manuallyShown)
+        let hit = retap.recordClick(at: .zero, now: ProcessInfo.processInfo.systemUptime)
+        applyFocus(sample, pid: getpid(), retapCandidate: hit, hitRetap: true)
+        // The editor moved after the first hit. A stale sample must not hide it.
+        applyFocus(sample, pid: getpid(), retapCandidate: hit, outside: true)
+        precondition(panel.isVisible && retap.pending == nil)
         let outside = retap.recordClick(at: .zero, now: ProcessInfo.processInfo.systemUptime)
         applyFocus(sample, pid: getpid(), retapCandidate: outside, outside: true)
         check(false)
@@ -181,6 +186,24 @@ private extension FullKeyboardCanvasView {
             }
         }
         model.prefs.board = .symbols
+        for step in [26, 5] {
+            symbolPage = 1
+            switchPage()
+            model.previewText = "ABC"
+            let last = keyRects.first { $0.0.id == SymbolPager.page(1).last! }!.1
+            let start = CGPoint(x: last.maxX - 4, y: last.midY)
+            let end = CGPoint(x: start.x + 38, y: start.y)
+            pointerDown(token: 1, point: start)
+            for dx in stride(from: step, to: 38, by: step) {
+                pointerMoved(token: 1, point: CGPoint(x: start.x + CGFloat(dx), y: start.y))
+                precondition(activeSlots[1]?.key?.id != "bs")
+            }
+            pointerMoved(token: 1, point: end)
+            pointerUp(token: 1, point: end, cancelled: false)
+            precondition(symbolPage == 0 && model.previewText == "ABC")
+        }
+        press("bs")
+        precondition(model.previewText == "AB")
         press("，", dx: -60)
         precondition(symbolPage == 1)
         model.secure = true
@@ -353,6 +376,16 @@ private extension FullKeyboardCanvasView {
                 tap("返回")
                 switchPage()
                 precondition(model.prefs.board == .split && model.board == layout)
+                for digits in [false, true] {
+                    if digits { model.prefs.selectLayout(.digits) }
+                    model.prefs.selectLayout(.symbols)
+                    switchPage()
+                    tap("返回")
+                    switchPage()
+                    precondition(model.prefs.split && model.board == (digits ? .digits : layout))
+                    if digits { performTool("ABC"); switchPage() }
+                    precondition(model.prefs.split && model.board == layout)
+                }
             }
             print("PASS", f, "split typing, nine-key deletion, punctuation paging and return")
         }
