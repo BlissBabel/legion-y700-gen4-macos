@@ -171,6 +171,9 @@ final class PluginSupervisor {
         var cardSpec: EldenPluginCardSpec?
         var degradedNote: String?
         var lastHeartbeatAt: TimeInterval?
+        var lastResetNonce: TimeInterval?
+        var lastOverlayAt: TimeInterval = -.infinity
+        var lastInputAt: TimeInterval = -.infinity
         var pendingActionTimers: [String: DispatchWorkItem] = [:]
         var intentionallyStopped = false
 
@@ -198,7 +201,9 @@ final class PluginSupervisor {
     private var acceptSource: DispatchSourceRead?
     private var clientSources: [Int32: DispatchSourceRead] = [:]
     private var clientBuffers: [Int32: Data] = [:]
+    private var clientAuthTimers: [Int32: DispatchWorkItem] = [:]
     private var clientPluginByFD: [Int32: String] = [:]
+    private static let maxClientConnections = 32
     private var managed: [String: ManagedPlugin] = [:]
     private var discoveredAll: [EldenDiscoveredPlugin] = []
     private var started = false
@@ -371,10 +376,20 @@ final class PluginSupervisor {
                 continue
             }
 
-            // Approved and enabled: reset fault only if user explicitly reloaded after toggling,
-            // or launch if currently stopped.
+            // Deterministic fault reset via trust-store `resetNonce` (eliminates UI toggle timing races).
+            let storeNonce = store.records[plugin.id]?.resetNonce
+            if let storeNonce, storeNonce != entry.lastResetNonce {
+                entry.lastResetNonce = storeNonce
+                if entry.state == .faulted {
+                    entry.breaker.reset()
+                    entry.faultReason = nil
+                    entry.degradedNote = nil
+                    entry.state = .stopped
+                }
+            }
+
             if entry.state == .faulted {
-                // Keep faulted until explicitly reset via resetFault(pluginId:) or disabled->enabled.
+                // Keep faulted until explicitly reset via resetFault(pluginId:) or resetNonce / disable->enable.
                 continue
             }
             if entry.process?.isRunning != true {
@@ -521,7 +536,16 @@ final class PluginSupervisor {
         }
         if let proc = entry.process {
             entry.process = nil
-            if proc.isRunning { proc.terminate() }
+            if proc.isRunning {
+                let pid = proc.processIdentifier
+                proc.terminate()
+                // Fallback SIGKILL after 1.0s if a hung/stubborn plugin ignores SIGTERM.
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
+                    if proc.isRunning {
+                        _ = Darwin.kill(pid, SIGKILL)
+                    }
+                }
+            }
         }
         if clearUI {
             entry.statusBarSegment = nil
@@ -620,6 +644,11 @@ final class PluginSupervisor {
                     Darwin.close(cfd)
                     continue
                 }
+                // Guard against FD exhaustion from buggy/hostile local scripts.
+                guard self.clientSources.count < Self.maxClientConnections else {
+                    Darwin.close(cfd)
+                    continue
+                }
                 var noSigPipe: Int32 = 1
                 _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
                 _ = fcntl(cfd, F_SETFL, O_NONBLOCK)
@@ -646,10 +675,18 @@ final class PluginSupervisor {
         }
         clientSources[cfd] = src
         src.resume()
+        // Drop unauthenticated slow-loris connections that fail to complete `hello` within 5s.
+        let authTimeout = DispatchWorkItem { [weak self] in
+            guard let self, self.clientPluginByFD[cfd] == nil else { return }
+            self.closeClientFD(cfd)
+        }
+        clientAuthTimers[cfd] = authTimeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: authTimeout)
     }
 
     private func closeClientFD(_ fd: Int32) {
         guard fd >= 0 else { return }
+        clientAuthTimers.removeValue(forKey: fd)?.cancel()
         clientBuffers.removeValue(forKey: fd)
         if let pid = clientPluginByFD.removeValue(forKey: fd), let entry = managed[pid], entry.clientFD == fd {
             entry.clientFD = -1
@@ -737,6 +774,7 @@ final class PluginSupervisor {
             if entry.clientFD >= 0 && entry.clientFD != fd {
                 closeClientFD(entry.clientFD)
             }
+            clientAuthTimers.removeValue(forKey: fd)?.cancel()
             entry.clientFD = fd
             entry.lastHeartbeatAt = Date().timeIntervalSince1970
             clientPluginByFD[fd] = pluginId
@@ -792,8 +830,8 @@ final class PluginSupervisor {
             if params.isEmpty {
                 newSpec = nil
             } else if let pData = try? JSONSerialization.data(withJSONObject: params),
-                      let spec = try? JSONDecoder().decode(EldenPluginCardSpec.self, from: pData) {
-                newSpec = spec
+                      let decoded = try? JSONDecoder().decode(EldenPluginCardSpec.self, from: pData) {
+                newSpec = Self.sanitizeCardSpec(decoded)
             } else {
                 reply(id: reqId, ok: false, error: "invalid_card_schema", to: fd)
                 return
@@ -812,8 +850,14 @@ final class PluginSupervisor {
                 reply(id: reqId, ok: false, error: "capability_denied:ui.overlay", to: fd)
                 return
             }
+            let nowMono = ProcessInfo.processInfo.systemUptime
+            guard nowMono - entry.lastOverlayAt >= 0.5 else {
+                reply(id: reqId, ok: false, error: "rate_limited", to: fd)
+                return
+            }
             if let pData = try? JSONSerialization.data(withJSONObject: params),
                let spec = try? JSONDecoder().decode(EldenPluginOverlaySpec.self, from: pData) {
+                entry.lastOverlayAt = nowMono
                 PluginOverlayHUD.shared.show(spec)
                 reply(id: reqId, ok: true, to: fd)
             } else {
@@ -825,17 +869,25 @@ final class PluginSupervisor {
                 reply(id: reqId, ok: false, error: "capability_denied:input.insert_text", to: fd)
                 return
             }
+            let nowMono = ProcessInfo.processInfo.systemUptime
+            guard nowMono - entry.lastInputAt >= 0.2 else {
+                reply(id: reqId, ok: false, error: "rate_limited", to: fd)
+                return
+            }
             guard let rawText = params["text"] as? String else {
                 reply(id: reqId, ok: false, error: "missing_text", to: fd)
                 return
             }
             let sessionLocked = PluginOverlayHUD.isSessionLockedOrOffConsole()
             let secureInput = IsSecureEventInputEnabled()
+            let modsHeld = !CGEventSource.flagsState(.combinedSessionState)
+                .intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
             switch EldenPluginInputGate.sanitizeAndValidate(
                 text: rawText,
                 sessionOnConsole: !sessionLocked,
                 screenLocked: sessionLocked,
-                secureEventInputEnabled: secureInput
+                secureEventInputEnabled: secureInput,
+                modifierKeysHeld: modsHeld
             ) {
             case .failure(let err):
                 reply(id: reqId, ok: false, error: err.code, to: fd)
@@ -844,6 +896,7 @@ final class PluginSupervisor {
                     reply(id: reqId, ok: false, error: "host_missing_accessibility", to: fd)
                     return
                 }
+                entry.lastInputAt = nowMono
                 Self.postPlainUnicodeText(cleaned)
                 reply(id: reqId, ok: true, result: ["inserted_chars": cleaned.count], to: fd)
             }
@@ -851,6 +904,36 @@ final class PluginSupervisor {
         default:
             reply(id: reqId, ok: false, error: "unknown_method", to: fd)
         }
+    }
+
+    /// Clamps card item counts and field string lengths at the broker boundary to prevent UI DoS.
+    private static func sanitizeCardSpec(_ spec: EldenPluginCardSpec) -> EldenPluginCardSpec {
+        func clip(_ s: String?, _ limit: Int) -> String? {
+            guard let s else { return nil }
+            let clean = s.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
+            return clean.count <= limit ? clean : String(clean.prefix(limit))
+        }
+        let items = spec.items.prefix(12).map { item in
+            EldenPluginUIItem(
+                kind: item.kind,
+                id: clip(item.id, 64),
+                title: clip(item.title, 64),
+                subtitle: clip(item.subtitle, 120),
+                symbol: clip(item.symbol, 48),
+                value: clip(item.value, 64),
+                boolValue: item.boolValue,
+                intValue: item.intValue,
+                options: item.options.map { Array($0.prefix(5).compactMap { clip($0, 24) }) },
+                buttonTitle: clip(item.buttonTitle, 24),
+                tone: clip(item.tone, 16)
+            )
+        }
+        return EldenPluginCardSpec(
+            title: clip(spec.title, 48) ?? "插件卡片",
+            symbol: clip(spec.symbol, 48),
+            placement: spec.placement,
+            items: items
+        )
     }
 
     private static func constantTimeEquals(_ a: String, _ b: String) -> Bool {

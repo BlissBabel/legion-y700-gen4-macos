@@ -1457,6 +1457,7 @@ final class StatusPopoverController: NSViewController {
     private var shortcutButtons: [ShortcutButton] = []
     private var segmentedControls: [NSSegmentedControl] = []
     private lazy var shortcutsSection = makeShortcuts()
+    private lazy var refreshBlock = makeRefreshBlock()
     private lazy var controlsCard = makeControlsCard()
     private lazy var headerRow = makeHeader()
 
@@ -1668,6 +1669,8 @@ final class StatusPopoverController: NSViewController {
 
         let hidden = layout.resolvedHiddenControls
         pointerRow.isHidden = hidden.contains("pointer")
+        refreshBlock.isHidden = hidden.contains("refresh")
+        chargeRow.isHidden = hidden.contains("charge") || !lastSnapshot.chargeCtrlEnabled
         torchRow.isHidden = hidden.contains("torch") || !lastSnapshot.torchAvailable
 
         if changed {
@@ -1852,17 +1855,20 @@ final class StatusPopoverController: NSViewController {
 
     // MARK: - Home Page
 
-    private func makeControlsCard() -> PanelSection {
+    private func makeRefreshBlock() -> NSStackView {
         let refreshHeader = makeRefreshInlineHeader()
         refreshSelector.target = self
         refreshSelector.action = #selector(changeRefreshMode(_:))
-        let refreshBlock = NSStackView(views: [refreshHeader, refreshSelector])
-        refreshBlock.orientation = .vertical
-        refreshBlock.alignment = .leading
-        refreshBlock.spacing = 5
-        refreshHeader.widthAnchor.constraint(equalTo: refreshBlock.widthAnchor).isActive = true
-        refreshSelector.widthAnchor.constraint(equalTo: refreshBlock.widthAnchor).isActive = true
+        let block = NSStackView(views: [refreshHeader, refreshSelector])
+        block.orientation = .vertical
+        block.alignment = .leading
+        block.spacing = 5
+        refreshHeader.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
+        refreshSelector.widthAnchor.constraint(equalTo: block.widthAnchor).isActive = true
+        return block
+    }
 
+    private func makeControlsCard() -> PanelSection {
         chargeSeg.setToolTip("不限制充电上限，充满至 100%", forSegment: 0)
         chargeSeg.setToolTip("充到 80% 自动停充，延长电池寿命", forSegment: 1)
         chargeSeg.setToolTip("保持电量在 40%–60%，适合长期插电使用", forSegment: 2)
@@ -3321,13 +3327,16 @@ final class StatusPopoverController: NSViewController {
         let desktop = DesktopController.shared
         pointerSeg.isEnabled = !desktop.ownsPointer
         pointerSeg.selectedSegment = desktop.ownsPointer ? (desktop.mode == .pad ? 1 : -1) : (HelperSupervisor.shared.isPadRunning ? 1 : 0)
-        chargeRow.isHidden = !s.chargeCtrlEnabled
+        let hiddenCtrls = popoverLayout.resolvedHiddenControls
+        pointerRow.isHidden = hiddenCtrls.contains("pointer")
+        refreshBlock.isHidden = hiddenCtrls.contains("refresh")
+        chargeRow.isHidden = hiddenCtrls.contains("charge") || !s.chargeCtrlEnabled
         if s.chargeCtrlEnabled {
             // Segment order: 0=Stock(0), 1=Limit80(2), 2=Window4060(3), 3=Bypass(1)
             let segIdx: Int = (s.chargeModeCode == 2) ? 1 : (s.chargeModeCode == 3 ? 2 : (s.chargeModeCode == 1 ? 3 : 0))
             chargeSeg.selectedSegment = segIdx
         }
-        let showFwUnlock = s.chargeCtrlEnabled && s.fwChargeActive &&
+        let showFwUnlock = !hiddenCtrls.contains("charge") && s.chargeCtrlEnabled && s.fwChargeActive &&
                            s.fwChargeSource == "battmgr-ctrl" && s.chargeModeCode == 0
         fwUnlockRow.isHidden = !showFwUnlock
         if showFwUnlock {
@@ -3335,7 +3344,7 @@ final class StatusPopoverController: NSViewController {
                 ? "检测到固件 \(s.fwChargeLimitPct)% 充电保护"
                 : "检测到固件充电保护"
         }
-        torchRow.isHidden = !s.torchAvailable
+        torchRow.isHidden = hiddenCtrls.contains("torch") || !s.torchAvailable
         if s.torchAvailable {
             let tIdx: Int = (!s.torchLit || s.torchMa <= 0) ? 0 : (s.torchMa <= 140 ? 1 : (s.torchMa <= 320 ? 2 : 3))
             torchSeg.selectedSegment = tIdx

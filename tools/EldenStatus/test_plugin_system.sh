@@ -146,6 +146,12 @@ struct PluginSystemTestRunner {
             assertEq(e.code, "input_blocked_secure_input")
         } else { assertTrue(false, "expected secure input block") }
 
+        if case .failure(let e) = EldenPluginInputGate.sanitizeAndValidate(
+            text: "q", sessionOnConsole: true, screenLocked: false, secureEventInputEnabled: false, modifierKeysHeld: true
+        ) {
+            assertEq(e.code, "modifier_keys_held")
+        } else { assertTrue(false, "expected modifier_keys_held block") }
+
         if case .success(let cleaned) = EldenPluginInputGate.sanitizeAndValidate(
             text: "你好\u{0003}\u{001B}世界\n", sessionOnConsole: true, screenLocked: false, secureEventInputEnabled: false
         ) {
@@ -270,6 +276,17 @@ struct PluginSystemTestRunner {
                 let denied = rpcCall(fd, ["id": "6", "method": "input.insert_text", "params": ["text": "hack"]])
                 assertEq(denied["ok"] as? Bool, false)
                 assertEq(denied["error"] as? String, "capability_denied:input.insert_text")
+                // Oversized card title & >12 items must be clamped cleanly at broker boundary
+                let hugeTitle = String(repeating: "A", count: 200)
+                let manyItems = (0..<25).map { ["kind": "note", "title": "item-\($0)"] }
+                let hugeResp = rpcCall(fd, ["id": "7", "method": "ui.card.set", "params": [
+                    "title": hugeTitle, "placement": "home", "items": manyItems
+                ]])
+                assertEq(hugeResp["ok"] as? Bool, true)
+
+                // Restore normal card for final assertion
+                _ = rpcCall(fd, ["id": "8", "method": "ui.card.set", "params": cardParams])
+
                 // Abruptly close socket and trigger broadcastTelemetry -> host MUST survive without SIGPIPE!
                 Darwin.close(fd)
             }.value
@@ -277,9 +294,10 @@ struct PluginSystemTestRunner {
             // Wait for 150ms coalesced UI update and verify deduplication + SIGPIPE survival
             try? await Task.sleep(for: .milliseconds(250))
             sup.broadcastTelemetry(["battery_percent": 87])
-            assertTrue(uiUpdateCalls <= 3, "coalesced UI updates expected <=3, got \(uiUpdateCalls)")
+            assertTrue(uiUpdateCalls <= 4, "coalesced UI updates expected <=4, got \(uiUpdateCalls)")
             assertEq(sup.statusBarSegments.first?.segment.sanitizedText, "Mem 42%")
             assertEq(sup.cards(for: .home).first?.spec.title, "测试卡片")
+            assertTrue((sup.cards(for: .home).first?.spec.items.count ?? 0) <= 12)
             sup.stopAll()
         }.value
         print("PASS: Stage 3 plugin discovery, trust store, input gate, circuit breaker, and Unix socket broker")

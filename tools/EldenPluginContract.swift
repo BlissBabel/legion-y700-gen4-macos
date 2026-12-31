@@ -301,6 +301,7 @@ struct EldenPluginTrustRecord: Codable, Equatable, Sendable {
     var approvedCapabilities: [String]
     var approvedDigest: String
     var updatedAt: TimeInterval
+    var resetNonce: TimeInterval?
 }
 
 struct EldenPluginTrustStore: Codable, Equatable, Sendable {
@@ -358,8 +359,27 @@ struct EldenPluginTrustStore: Codable, Equatable, Sendable {
             enabled: true,
             approvedCapabilities: plugin.manifest.capabilities.sorted(),
             approvedDigest: plugin.manifestDigest,
-            updatedAt: now
+            updatedAt: now,
+            resetNonce: now
         )
+    }
+
+    mutating func resetFaultAndEnable(_ plugin: EldenDiscoveredPlugin, now: TimeInterval = Date().timeIntervalSince1970) {
+        if var existing = records[plugin.id] {
+            existing.enabled = true
+            existing.updatedAt = now
+            existing.resetNonce = now
+            records[plugin.id] = existing
+        } else if plugin.source == .builtin {
+            records[plugin.id] = EldenPluginTrustRecord(
+                status: .approved,
+                enabled: true,
+                approvedCapabilities: plugin.manifest.capabilities.sorted(),
+                approvedDigest: plugin.manifestDigest,
+                updatedAt: now,
+                resetNonce: now
+            )
+        }
     }
 
     mutating func setEnabled(_ plugin: EldenDiscoveredPlugin, enabled: Bool, now: TimeInterval = Date().timeIntervalSince1970) {
@@ -474,8 +494,12 @@ enum EldenPluginDiscovery {
     static func computeDigest(manifestData: Data, entrypointURL: URL) -> String {
         var hasher = SHA256()
         hasher.update(data: manifestData)
-        if let entryData = try? Data(contentsOf: entrypointURL) {
-            hasher.update(data: entryData)
+        // Stream entrypoint in 64 KiB chunks so large compiled plugins never spike memory.
+        if let fh = try? FileHandle(forReadingFrom: entrypointURL) {
+            defer { try? fh.close() }
+            while let chunk = try? fh.read(upToCount: 65_536), !chunk.isEmpty {
+                hasher.update(data: chunk)
+            }
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
@@ -579,13 +603,17 @@ enum EldenPluginInputGate {
         text: String,
         sessionOnConsole: Bool,
         screenLocked: Bool,
-        secureEventInputEnabled: Bool
+        secureEventInputEnabled: Bool,
+        modifierKeysHeld: Bool = false
     ) -> Result<String, GateError> {
         guard sessionOnConsole && !screenLocked else {
             return .failure(GateError(code: "input_blocked_lockscreen"))
         }
         guard !secureEventInputEnabled else {
             return .failure(GateError(code: "input_blocked_secure_input"))
+        }
+        guard !modifierKeysHeld else {
+            return .failure(GateError(code: "modifier_keys_held"))
         }
         var scalars: [UnicodeScalar] = []
         scalars.reserveCapacity(min(text.unicodeScalars.count, maxTextLength))

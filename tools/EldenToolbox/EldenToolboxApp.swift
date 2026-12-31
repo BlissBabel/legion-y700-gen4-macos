@@ -282,6 +282,31 @@ final class ToolboxViewModel: ObservableObject {
         }
     }
 
+    func resetFaultAndRestartPlugin(_ item: PluginDisplayItem) {
+        let plugin = item.plugin
+        Task {
+            let errMsg: String? = await Task.detached {
+                var store = EldenPluginTrustStore.load()
+                store.resetFaultAndEnable(plugin)
+                do {
+                    try store.save()
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
+            }.value
+            if let errMsg {
+                showBanner("重置插件熔断失败：\(errMsg)", isError: true)
+            } else {
+                DistributedNotificationCenter.default().postNotificationName(
+                    EldenPluginPaths.reloadNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
+                showBanner("已重置熔断并重启插件「\(plugin.manifest.name)」。")
+            }
+            try? await Task.sleep(for: .milliseconds(300))
+            refreshPluginsOnly()
+        }
+    }
+
     func openPluginsDirectory() {
         let dir = EldenPluginPaths.userPluginsDir
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -1312,10 +1337,7 @@ private struct PluginItemCard: View {
                 } else {
                     if item.runtimeState == .faulted {
                         Button("重置并重启") {
-                            vm.setPluginEnabled(item, enabled: false)
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                                vm.setPluginEnabled(item, enabled: true)
-                            }
+                            vm.resetFaultAndRestartPlugin(item)
                         }
                         .controlSize(.small)
                     }
