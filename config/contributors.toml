@@ -98,6 +98,7 @@ highlights = [
   { summary = "feat(pad): fix four-way rotation gestures, drag release, and multi-display isolation (#36)", ref = "#71" },
   { summary = "fix(keyboard): add dismissed-input re-tap, dual-stage focus probe, and cold-boot unlock recovery", ref = "#81" },
   { summary = "feat(dpu): add external VIG2/VIG3 QSEED4 scaling and optional NV12 scanout (#38)", ref = "#94" },
+  { summary = "fix(platform): dynamically report full physical DRAM size (12GB/16GB/24GB) via hw.memsize", ref = "#82" },
 ]
 
 [[contributors]]
