@@ -133,15 +133,32 @@ def embed(stage: Path, version: str) -> None:
     ota_parts.extend(fingerprint(payload / sub) for sub in ("scripts", "boards", "patches", "config"))
     revisions["ota"] = hashlib.sha256("".join(ota_parts).encode()).hexdigest()
     # Do this before adding the catalog and final signature to avoid self-reference.
-    revisions["toolbox"] = fingerprint(app)
     center_app = tools / "EldenCenter/EldenCenter.app"
     if (center_app / "Contents/MacOS/EldenCenter").is_file():
         center_payload = center_app / "Contents/Resources/Toolkit"
         if center_payload.exists():
             shutil.rmtree(center_payload)
-        shutil.copytree(payload, center_payload, symlinks=True)
+        # Embed a clean EldenCenter.app (without nested Toolkit) inside legacy EldenToolbox.app so
+        # offline alignment from legacy EldenToolbox.app still migrates into EldenCenter.app instead
+        # of deploying 5 legacy split apps.
+        tb_embedded_center = payload / "tools/EldenCenter/EldenCenter.app"
+        if tb_embedded_center.exists():
+            shutil.rmtree(tb_embedded_center)
+        tb_embedded_center.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(center_app, tb_embedded_center, symlinks=True)
+        revisions["toolbox"] = fingerprint(app)
+
+        # Copy toolkit payload into EldenCenter.app without duplicating tools/EldenCenter inside itself.
+        shutil.copytree(
+            payload,
+            center_payload,
+            symlinks=True,
+            ignore=lambda directory, names: ["EldenCenter"] if Path(directory) == payload / "tools" else [],
+        )
         revisions["center"] = fingerprint(center_app)
         executables["center"] = hashlib.sha256((center_app / "Contents/MacOS/EldenCenter").read_bytes()).hexdigest()
+    else:
+        revisions["toolbox"] = fingerprint(app)
     catalog = json.dumps({"tag": version, "built": int(time.time()), "revisions": revisions,
                           "executables": executables, "helpers": helper_digests(payload)},
                          sort_keys=True, separators=(",", ":")) + "\n"

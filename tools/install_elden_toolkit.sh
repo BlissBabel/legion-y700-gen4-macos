@@ -29,6 +29,7 @@ KEEP_LEGACY_APPS=0
 CENTER_INSTALLED_IN_RUN=0
 CENTER_FIRST_INSTALL=0
 LEGACY_TOOLBOX_WAS_RUNNING=0
+EXTERNAL_CENTER_SRC=""
 LEGACY_AUTOSTART_PRESENT=0
 STATUS_INSTALLED_IN_RUN=0
 UNLOCK_INSTALLED_IN_RUN=0
@@ -121,6 +122,10 @@ fi
 APPS_DIR="${ELDEN_APPS_DIR:-/Applications}"
 RECEIPTS="/Library/Application Support/org.elden.Toolbox/Receipts"
 USER_AGENTS_DIR="$TARGET_HOME/Library/LaunchAgents"
+
+escape_ere() {
+  printf '%s' "$1" | sed 's/[][(){}.^$*+?|\\]/\\&/g'
+}
 
 run_cmd() {
   if [ "$DRY_RUN" -eq 1 ]; then
@@ -408,6 +413,9 @@ install_tool() {
       local app_src daemon_src plist_src npu_src
       if [[ "$REPO_ROOT" == *EldenCenter.app/Contents/Resources/Toolkit ]]; then
         app_src="$(cd "$REPO_ROOT/../../.." && pwd)"
+        if [ "$app_src" != "$APPS_DIR/EldenCenter.app" ]; then
+          EXTERNAL_CENTER_SRC="$app_src"
+        fi
       else
         app_src="$(find_artifact "EldenCenter/EldenCenter.app" "EldenCenter/build/EldenCenter.app")" || {
           echo "ERROR: 找不到预编译的 EldenCenter.app，请运行 tools/EldenCenter/build_elden_center.sh" >&2
@@ -461,20 +469,37 @@ install_tool() {
 
       if [ "$app_src" != "$APPS_DIR/EldenCenter.app" ]; then
         if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ]; then
-          run_as_user pkill -f "$APPS_DIR/EldenCenter.app/Contents/Helpers/EldenCenter" 2>/dev/null || true
-          run_as_user pkill -f "$APPS_DIR/EldenCenter.app/Contents/Helpers/EldenUnlock" 2>/dev/null || true
+          local escaped_dst
+          escaped_dst="$(escape_ere "$APPS_DIR/EldenCenter.app")"
+          run_as_user pkill -f "^${escaped_dst}/Contents/Helpers/(EldenCenter|EldenUnlock)( |$)" 2>/dev/null || true
         fi
 
         install_root_app_bundle "$app_src" "$APPS_DIR/EldenCenter.app"
-        if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -f "$SCRIPT_DIR/elden_codesign.sh" ]; then
-          # shellcheck source=/dev/null
-          source "$SCRIPT_DIR/elden_codesign.sh"
-          local local_sign_id
-          local_sign_id="$(run_root bash -c "cd /tmp && source '$SCRIPT_DIR/elden_codesign.sh' && elden_ensure_local_signing_cert" 2>/dev/null | tail -n 1 || true)"
-          if [ -n "$local_sign_id" ] && [ "$local_sign_id" != "-" ]; then
-            run_root bash -c "cd /tmp && source '$SCRIPT_DIR/elden_codesign.sh' && elden_seal_sign_status_app '$APPS_DIR/EldenCenter.app' '$local_sign_id'" >/dev/null 2>&1 || true
-            echo "    [固定签名] 已使用本机证书 ($ELDEN_LOCAL_CERT_CN) 密封签名 EldenCenter.app、Helpers 与 BuiltinPlugins"
-          fi
+        # When deployed offline from EldenToolbox.app's embedded tools/EldenCenter/EldenCenter.app,
+        # seed Contents/Resources/Toolkit from $REPO_ROOT (excluding nested tools/EldenCenter) so
+        # the installed EldenCenter.app stays self-contained for offline repairs and updates.
+        if [ ! -f "$APPS_DIR/EldenCenter.app/Contents/Resources/Toolkit/tools/install_elden_toolkit.sh" ] && \
+           [ -f "$REPO_ROOT/tools/install_elden_toolkit.sh" ]; then
+          run_root mkdir -p "$APPS_DIR/EldenCenter.app/Contents/Resources/Toolkit"
+          run_root rsync -ac --no-owner --no-group --exclude='/tools/EldenCenter' \
+            "$REPO_ROOT/" "$APPS_DIR/EldenCenter.app/Contents/Resources/Toolkit/"
+          run_root chown -R root:wheel "$APPS_DIR/EldenCenter.app/Contents/Resources/Toolkit"
+          run_root chmod -R u+rwX,go+rX,go-w "$APPS_DIR/EldenCenter.app/Contents/Resources/Toolkit"
+        fi
+      else
+        # Manually dragged EldenCenter.app in /Applications has user uid (501), which causes
+        # elden-unlockd to reject settings changes as unauthorized; normalize ownership in place.
+        run_root chown -R root:wheel "$APPS_DIR/EldenCenter.app"
+        run_root chmod -R u+rwX,go+rX,go-w "$APPS_DIR/EldenCenter.app"
+      fi
+      if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -f "$SCRIPT_DIR/elden_codesign.sh" ]; then
+        # shellcheck source=/dev/null
+        source "$SCRIPT_DIR/elden_codesign.sh"
+        local local_sign_id
+        local_sign_id="$(run_root bash -c "cd /tmp && source '$SCRIPT_DIR/elden_codesign.sh' && elden_ensure_local_signing_cert" 2>/dev/null | tail -n 1 || true)"
+        if [ -n "$local_sign_id" ] && [ "$local_sign_id" != "-" ]; then
+          run_root bash -c "cd /tmp && source '$SCRIPT_DIR/elden_codesign.sh' && elden_seal_sign_status_app '$APPS_DIR/EldenCenter.app' '$local_sign_id'" >/dev/null 2>&1 || true
+          echo "    [固定签名] 已使用本机证书 ($ELDEN_LOCAL_CERT_CN) 密封签名 EldenCenter.app、Helpers 与 BuiltinPlugins"
         fi
       fi
       queue_tcc_refresh_app "$APPS_DIR/EldenCenter.app"
@@ -1300,6 +1325,16 @@ if [ "$CENTER_INSTALLED_IN_RUN" -eq 1 ]; then
   if [ "$LEGACY_TOOLBOX_WAS_RUNNING" -eq 1 ] && [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -d "$APPS_DIR/EldenCenter.app" ]; then
     echo "    [窗口切换] 正在拉起全新的 EldenCenter 管理中心窗口..."
     run_as_user /usr/bin/open -a "$APPS_DIR/EldenCenter.app" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$EXTERNAL_CENTER_SRC" ] && [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -d "$APPS_DIR/EldenCenter.app" ]; then
+    echo "    [防双开切换] 正在关闭临时目录旧进程并切到 /Applications/EldenCenter.app..."
+    escaped_ext_src="$(escape_ere "$EXTERNAL_CENTER_SRC")"
+    (
+      sleep 0.4
+      run_as_user pkill -f "^${escaped_ext_src}/Contents/(MacOS|Helpers)/" 2>/dev/null || true
+      sleep 0.3
+      run_as_user /usr/bin/open -a "$APPS_DIR/EldenCenter.app" >/dev/null 2>&1 || true
+    ) >/dev/null 2>&1 &
   fi
 elif [ "$ACTION" = install ] && { [ "$STATUS_INSTALLED_IN_RUN" -eq 1 ] || [ "$UNLOCK_INSTALLED_IN_RUN" -eq 1 ]; }; then
   if [ "$AUTOSTART_MODE" = "off" ]; then

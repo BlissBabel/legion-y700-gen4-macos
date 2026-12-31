@@ -652,13 +652,14 @@ struct ComponentPackage: Sendable {
     static func shouldUseUnifiedCenter(
         hostedByCenter: Bool,
         centerZipDigest: String?,
+        bundledHasCenter: Bool = false,
         codes: [ToolCode],
         uninstall: Bool,
         aligning: Bool
     ) -> Bool {
         if uninstall { return false }
         if hostedByCenter { return true }
-        guard centerZipDigest != nil else { return false }
+        guard centerZipDigest != nil || bundledHasCenter else { return false }
         let centerHosted: Set<ToolCode> = [.toolbox, .status, .keyboard]
         return aligning || codes.contains(where: { centerHosted.contains($0) })
     }
@@ -678,18 +679,23 @@ struct ComponentPackage: Sendable {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }
         let codes = tools.map(\.code)
+        var app = EldenAppBundle.url
+        let bundledHasCenter = FileManager.default.isExecutableFile(
+            atPath: app.appendingPathComponent(Self.resources + "/EldenCenter/EldenCenter.app/Contents/MacOS/EldenCenter").path
+        )
         let unifiedCenter = Self.shouldUseUnifiedCenter(
             hostedByCenter: EldenAppBundle.isHostedByCenter,
             centerZipDigest: centerZipDigest,
+            bundledHasCenter: bundledHasCenter,
             codes: codes,
             uninstall: uninstall,
             aligning: aligning
         )
         let migratingFromLegacy = unifiedCenter && !EldenAppBundle.isHostedByCenter
-        var app = EldenAppBundle.url
         let embedded = Self.bundled(in: app)?.catalog
         let outdated = !uninstall && tools.contains { embedded?.revisions[$0.id] != catalog.revisions[$0.id] }
-        if migratingFromLegacy || outdated || embedded == nil || !Self.isIntact(app) {
+        let needsMigrationDownload = migratingFromLegacy && (centerZipDigest != nil || !bundledHasCenter)
+        if needsMigrationDownload || outdated || embedded == nil || !Self.isIntact(app) {
             app = try await download(to: temp, preferCenter: unifiedCenter)
             guard Self.isIntact(app) else { throw UpdateError("下载的工具箱签名校验失败。") }
         }

@@ -327,10 +327,13 @@ enum ToolboxScanner {
                 code: .keyboard,
                 installed: keyboardInstalled,
                 running: keyboardRunning,
-                autostartEnabled: keyboardAgentOn,
+                autostartEnabled: keyboardHostedByStatus ? statusAgentOn : keyboardAgentOn,
                 detail: keyboardInstalled ? (keyboardRunning ? "运行中（内核虚拟 HID）" : "已安装，按需启动") : "未安装",
                 primaryPath: (centerInstalled && keyboardHostedByStatus) ? centerAppPath : "/Applications/EldenKeyboard.app",
-                extras: [keyboardAgentOn ? "登录自启：开" : "登录自启：关"]
+                extras: [keyboardHostedByStatus
+                    ? (centerInstalled ? "由 EldenCenter 统一托管" : "由 EldenStatus 统一托管")
+                    : (keyboardAgentOn ? "登录自启：开" : "登录自启：关")],
+                autostartManagedByHost: keyboardHostedByStatus
             ),
             ToolRecord(
                 code: .unlock,
@@ -345,7 +348,7 @@ enum ToolboxScanner {
                     }
                     return "已安装但尚未接管系统锁屏（当前仍走原生）"
                 }(),
-                primaryPath: "/Applications/EldenUnlock.app",
+                primaryPath: unlockUIHostedByCenter ? centerAppPath : "/Applications/EldenUnlock.app",
                 extras: [
                     unlockSnap?.pinEnabled == true ? "PIN：已设" : "PIN：未设",
                     unlockSnap?.patternEnabled == true ? "手势：已设" : "手势：未设",
@@ -403,7 +406,13 @@ enum ToolboxScanner {
             deviceIdentity = .notApplicable
         }
         let appBundleURL = EldenAppBundle.url
+        let runningBundlePath = appBundleURL.standardizedFileURL.path
         let ensureOtaPath = resolveEnsureIdentityOtaPath(appBundleURL: appBundleURL)
+        let centerInstallIssue = detectCenterInstallIssue(
+            hostedByCenter: EldenAppBundle.isHostedByCenter,
+            runningBundlePath: runningBundlePath,
+            centerInstalled: centerInstalled
+        )
 
         let osVer = ProcessInfo.processInfo.operatingSystemVersionString
         let restorePath = fileExists("/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh")
@@ -423,7 +432,9 @@ enum ToolboxScanner {
             blackboxScriptPath: blackboxPath,
             restoreAuthDbPath: restorePath,
             deviceIdentity: deviceIdentity,
-            ensureIdentityOtaPath: ensureOtaPath
+            ensureIdentityOtaPath: ensureOtaPath,
+            runningBundlePath: runningBundlePath,
+            centerInstallIssue: centerInstallIssue
         )
 
         var legacyErhaiApps: [String] = []
@@ -559,16 +570,78 @@ enum ToolboxScanner {
         }
     }
 
+    static func evaluateCenterInstallIssue(
+        hostedByCenter: Bool,
+        runningBundlePath: String,
+        centerInstalled: Bool,
+        centerBinaryUid: uid_t?,
+        centerBinaryMode: mode_t?
+    ) -> CenterInstallIssue? {
+        if hostedByCenter && runningBundlePath != "/Applications/EldenCenter.app" {
+            return .runningOutsideApplications(path: runningBundlePath)
+        }
+        if centerInstalled {
+            guard let uid = centerBinaryUid, let mode = centerBinaryMode,
+                  uid == 0, (mode & 0o022) == 0 else {
+                return .manuallyDraggedNotRootOwned
+            }
+        }
+        return nil
+    }
+
+    private static func detectCenterInstallIssue(
+        hostedByCenter: Bool,
+        runningBundlePath: String,
+        centerInstalled: Bool
+    ) -> CenterInstallIssue? {
+        var uid: uid_t?
+        var mode: mode_t?
+        if centerInstalled {
+            let candidates = [
+                "/Applications/EldenCenter.app/Contents/Helpers/EldenUnlock",
+                "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter",
+            ]
+            for path in candidates where isExecutable(path) {
+                var st = stat()
+                if lstat(path, &st) == 0 {
+                    uid = st.st_uid
+                    mode = st.st_mode
+                    break
+                }
+            }
+        }
+        return evaluateCenterInstallIssue(
+            hostedByCenter: hostedByCenter,
+            runningBundlePath: runningBundlePath,
+            centerInstalled: centerInstalled,
+            centerBinaryUid: uid,
+            centerBinaryMode: mode
+        )
+    }
+
     static func openTarget(_ target: SettingsTarget) {
         switch target {
         case .unlockApp:
             if isExecutable("/Applications/EldenCenter.app/Contents/Helpers/EldenUnlock") {
-                DistributedNotificationCenter.default().postNotificationName(
-                    Notification.Name("org.elden.EldenCenter.openUnlockUI"),
-                    object: nil,
-                    userInfo: nil,
-                    deliverImmediately: true
-                )
+                if !isExecutableRunning(fullPath: "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter") && !EldenAppBundle.isHostedByCenter {
+                    let centerURL = URL(fileURLWithPath: "/Applications/EldenCenter.app")
+                    NSWorkspace.shared.openApplication(at: centerURL, configuration: NSWorkspace.OpenConfiguration())
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                        DistributedNotificationCenter.default().postNotificationName(
+                            Notification.Name("org.elden.EldenCenter.openUnlockUI"),
+                            object: nil,
+                            userInfo: nil,
+                            deliverImmediately: true
+                        )
+                    }
+                } else {
+                    DistributedNotificationCenter.default().postNotificationName(
+                        Notification.Name("org.elden.EldenCenter.openUnlockUI"),
+                        object: nil,
+                        userInfo: nil,
+                        deliverImmediately: true
+                    )
+                }
                 return
             }
             let url = URL(fileURLWithPath: "/Applications/EldenUnlock.app")
@@ -591,6 +664,66 @@ enum ToolboxScanner {
         }
     }
 
+    static func openKeyboard() {
+        let workerPaths = [
+            "/Applications/EldenCenter.app/Contents/Helpers/elden-kbd-worker",
+            EldenAppBundle.url.appendingPathComponent("Contents/Helpers/elden-kbd-worker").path,
+            "/Applications/EldenStatus.app/Contents/Helpers/elden-kbd-worker",
+        ]
+        if workerPaths.contains(where: isExecutable) {
+            DistributedNotificationCenter.default().postNotificationName(
+                NSNotification.Name("org.elden.EldenKeyboard.toggle"),
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+            return
+        }
+        launchApp("/Applications/EldenKeyboard.app")
+    }
+
+    static func openStatusCenter() {
+        let centerInstalled = isExecutable("/Applications/EldenCenter.app/Contents/MacOS/EldenCenter")
+        if centerInstalled || EldenAppBundle.isHostedByCenter {
+            if EldenAppBundle.isHostedByCenter || isExecutableRunning(fullPath: "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter") {
+                DistributedNotificationCenter.default().postNotificationName(
+                    NSNotification.Name("org.elden.EldenStatus.toggle"),
+                    object: nil,
+                    userInfo: nil,
+                    deliverImmediately: true
+                )
+            } else {
+                launchApp("/Applications/EldenCenter.app")
+            }
+            return
+        }
+        if isProcessRunning(exactName: "EldenStatus") {
+            DistributedNotificationCenter.default().postNotificationName(
+                NSNotification.Name("org.elden.EldenStatus.toggle"),
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+        } else {
+            launchApp("/Applications/EldenStatus.app")
+        }
+    }
+
+    static func openTool(_ code: ToolCode) {
+        switch code {
+        case .status:
+            openStatusCenter()
+        case .keyboard:
+            openKeyboard()
+        case .unlock:
+            openTarget(.unlockApp)
+        default:
+            if let app = code.appPath {
+                launchApp(app)
+            }
+        }
+    }
+
     static func revealInFinder(_ path: String) {
         guard fileExists(path) else { return }
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
@@ -607,29 +740,87 @@ enum ToolboxScanner {
         NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: NSWorkspace.OpenConfiguration())
     }
 
+    struct UserAutostartSpec: Equatable, Sendable {
+        let label: String
+        let execPath: String
+        let extraArgs: [String]
+        let displayName: String
+    }
+
+    static func resolveUserAutostartSpec(
+        tool: ToolCode,
+        centerInstalled: Bool,
+        keyboardHosted: Bool
+    ) -> UserAutostartSpec? {
+        switch tool {
+        case .status:
+            if centerInstalled {
+                return UserAutostartSpec(
+                    label: "org.elden.EldenCenter",
+                    execPath: "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter",
+                    extraArgs: ["--background"],
+                    displayName: "EldenCenter"
+                )
+            }
+            return UserAutostartSpec(
+                label: "org.elden.EldenStatus",
+                execPath: "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus",
+                extraArgs: [],
+                displayName: "EldenStatus 状态中心"
+            )
+        case .keyboard:
+            guard !keyboardHosted else { return nil }
+            return UserAutostartSpec(
+                label: "org.elden.EldenKeyboard",
+                execPath: "/Applications/EldenKeyboard.app/Contents/MacOS/EldenKeyboard",
+                extraArgs: [],
+                displayName: "EldenKeyboard 悬浮键盘"
+            )
+        default:
+            return nil
+        }
+    }
+
     static func setUserAutostart(tool: ToolCode, enable: Bool) -> (Bool, String) {
-        guard tool.supportsUserAutostart, let label = tool.userAgentLabel, let appPath = tool.appPath else {
+        let centerInstalled = isExecutable("/Applications/EldenCenter.app/Contents/MacOS/EldenCenter")
+        let keyboardHosted = isExecutable("/Applications/EldenCenter.app/Contents/Helpers/elden-kbd-worker")
+            || isExecutable("/Applications/EldenStatus.app/Contents/Helpers/elden-kbd-worker")
+        if tool == .keyboard && keyboardHosted {
+            return (false, "悬浮键盘已由宿主统一托管，请在状态中心控制登录自启。")
+        }
+        guard let spec = resolveUserAutostartSpec(
+            tool: tool,
+            centerInstalled: centerInstalled,
+            keyboardHosted: keyboardHosted
+        ) else {
             return (false, "该组件不支持用户级自启切换。")
         }
-        let execName = (appPath as NSString).lastPathComponent.replacingOccurrences(of: ".app", with: "")
-        let execPath = "\(appPath)/Contents/MacOS/\(execName)"
-        if enable && !isExecutable(execPath) {
-            return (false, "未找到已安装的 \(execName)。")
+        if enable && !isExecutable(spec.execPath) {
+            return (false, "未找到已安装的 \(spec.displayName)。")
         }
         let plist = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents/\(label).plist")
+            .appendingPathComponent("Library/LaunchAgents/\(spec.label).plist")
+        let preserveLiveProcess = (spec.label == "org.elden.EldenCenter" && EldenAppBundle.isHostedByCenter)
         do {
-            try updateUserAgent(label: label, execPath: execPath, plist: plist, enable: enable) {
+            try updateUserAgent(
+                label: spec.label,
+                execPath: spec.execPath,
+                extraArgs: spec.extraArgs,
+                plist: plist,
+                enable: enable,
+                preserveLiveProcess: preserveLiveProcess
+            ) {
                 runCapture("/bin/launchctl", $0, timeoutSec: 3)
             }
-            return (true, "已为 \(tool.displayName) \(enable ? "开启" : "关闭")登录自启。")
+            return (true, "已为 \(spec.displayName) \(enable ? "开启" : "关闭")登录自启。")
         } catch {
             return (false, error.localizedDescription)
         }
     }
 
     static func updateUserAgent(
-        label: String, execPath: String, plist: URL, enable: Bool,
+        label: String, execPath: String, extraArgs: [String] = [], plist: URL, enable: Bool,
+        preserveLiveProcess: Bool = false,
         launchctl: ([String]) -> (Int32, String)
     ) throws {
         let domain = "gui/\(getuid())"
@@ -663,7 +854,7 @@ enum ToolboxScanner {
         do {
             if enable {
                 let spec: [String: Any] = [
-                    "Label": label, "ProgramArguments": [execPath],
+                    "Label": label, "ProgramArguments": [execPath] + extraArgs,
                     "RunAtLoad": true, "KeepAlive": false, "LimitLoadToSessionType": "Aqua",
                 ]
                 let data = try PropertyListSerialization.data(fromPropertyList: spec, format: .xml, options: 0)
@@ -672,7 +863,9 @@ enum ToolboxScanner {
                 changedFile = true
                 try run(["enable", service])
                 changedOverride = wasDisabled
-                try run(loaded ? ["kickstart", "-k", service] : ["bootstrap", domain, plist.path])
+                if !preserveLiveProcess {
+                    try run(loaded ? ["kickstart", "-k", service] : ["bootstrap", domain, plist.path])
+                }
             } else {
                 try run(["disable", service])
                 changedOverride = !wasDisabled
@@ -680,7 +873,7 @@ enum ToolboxScanner {
                     try fm.removeItem(at: plist)
                     changedFile = true
                 }
-                if loaded { try run(["bootout", service]) }
+                if loaded && !preserveLiveProcess { try run(["bootout", service]) }
             }
         } catch let cause {
             var errors = [cause.localizedDescription]

@@ -52,6 +52,73 @@ struct TestEldenToolbox {
         try change(enable: false, loaded: false)
         precondition(!commands.contains("bootout"))
         precondition(!FileManager.default.fileExists(atPath: plist.path))
+
+        // Unified EldenCenter autostart: must route .status -> org.elden.EldenCenter with --background,
+        // suppress standalone .keyboard autostart when hosted, and avoid killing live host when preserveLiveProcess=true.
+        let centerSpec = ToolboxScanner.resolveUserAutostartSpec(tool: .status, centerInstalled: true, keyboardHosted: true)
+        precondition(centerSpec == ToolboxScanner.UserAutostartSpec(
+            label: "org.elden.EldenCenter",
+            execPath: "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter",
+            extraArgs: ["--background"],
+            displayName: "EldenCenter"
+        ))
+        precondition(ToolboxScanner.resolveUserAutostartSpec(tool: .keyboard, centerInstalled: true, keyboardHosted: true) == nil)
+        let legacyStatusSpec = ToolboxScanner.resolveUserAutostartSpec(tool: .status, centerInstalled: false, keyboardHosted: false)
+        precondition(legacyStatusSpec?.label == "org.elden.EldenStatus" && legacyStatusSpec?.extraArgs.isEmpty == true)
+        let legacyKbSpec = ToolboxScanner.resolveUserAutostartSpec(tool: .keyboard, centerInstalled: false, keyboardHosted: false)
+        precondition(legacyKbSpec?.label == "org.elden.EldenKeyboard")
+
+        commands.removeAll()
+        try ToolboxScanner.updateUserAgent(
+            label: "org.elden.EldenCenter",
+            execPath: "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter",
+            extraArgs: ["--background"],
+            plist: plist,
+            enable: true,
+            preserveLiveProcess: true
+        ) { args in
+            commands.append(args[0])
+            if args[0] == "print" { return (113, "not loaded") }
+            if args[0] == "print-disabled" { return (0, "") }
+            return (0, "")
+        }
+        precondition(!commands.contains("bootstrap") && !commands.contains("kickstart"))
+        let writtenPlist = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil) as? [String: Any]
+        precondition((writtenPlist?["ProgramArguments"] as? [String]) == [
+            "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter", "--background"
+        ])
+        commands.removeAll()
+        try ToolboxScanner.updateUserAgent(
+            label: "org.elden.EldenCenter",
+            execPath: "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter",
+            extraArgs: ["--background"],
+            plist: plist,
+            enable: false,
+            preserveLiveProcess: true
+        ) { args in
+            commands.append(args[0])
+            return (0, "")
+        }
+        precondition(!commands.contains("bootout"))
+        precondition(!FileManager.default.fileExists(atPath: plist.path))
+
+        // Center installation health checks (Downloads direct launch vs manual Finder drag vs clean root-owned install)
+        precondition(ToolboxScanner.evaluateCenterInstallIssue(
+            hostedByCenter: true, runningBundlePath: "/tmp/Downloads/EldenCenter.app",
+            centerInstalled: false, centerBinaryUid: nil, centerBinaryMode: nil
+        ) == .runningOutsideApplications(path: "/tmp/Downloads/EldenCenter.app"))
+        precondition(ToolboxScanner.evaluateCenterInstallIssue(
+            hostedByCenter: true, runningBundlePath: "/Applications/EldenCenter.app",
+            centerInstalled: true, centerBinaryUid: 501, centerBinaryMode: 0o755
+        ) == .manuallyDraggedNotRootOwned)
+        precondition(ToolboxScanner.evaluateCenterInstallIssue(
+            hostedByCenter: true, runningBundlePath: "/Applications/EldenCenter.app",
+            centerInstalled: true, centerBinaryUid: 0, centerBinaryMode: 0o775
+        ) == .manuallyDraggedNotRootOwned)
+        precondition(ToolboxScanner.evaluateCenterInstallIssue(
+            hostedByCenter: true, runningBundlePath: "/Applications/EldenCenter.app",
+            centerInstalled: true, centerBinaryUid: 0, centerBinaryMode: 0o755
+        ) == nil)
     }
 
     static func testComponentUpdates() async throws {
@@ -209,6 +276,8 @@ struct TestEldenToolbox {
             hostedByCenter: false, centerZipDigest: fakeDigest, codes: [.powerkey], uninstall: false, aligning: false))
         precondition(!ComponentPackage.shouldUseUnifiedCenter(
             hostedByCenter: false, centerZipDigest: nil, codes: [.status, .ota], uninstall: false, aligning: true))
+        precondition(ComponentPackage.shouldUseUnifiedCenter(
+            hostedByCenter: false, centerZipDigest: nil, bundledHasCenter: true, codes: [.status, .ota], uninstall: false, aligning: true))
         precondition(!ComponentPackage.shouldUseUnifiedCenter(
             hostedByCenter: true, centerZipDigest: fakeDigest, codes: [.status], uninstall: true, aligning: false))
         precondition(!ComponentPackage.isUpdateAction(

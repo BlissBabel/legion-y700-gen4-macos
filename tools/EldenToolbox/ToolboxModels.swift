@@ -125,6 +125,7 @@ struct ToolRecord: Identifiable, Sendable {
     let extras: [String]
     var needsRepair = false
     var catalog: ComponentCatalog?
+    var autostartManagedByHost = false
 }
 
 enum PermissionStatus: String, Sendable, Equatable {
@@ -306,6 +307,11 @@ enum DeviceIdentityInspector {
     }
 }
 
+enum CenterInstallIssue: Equatable, Sendable {
+    case runningOutsideApplications(path: String)
+    case manuallyDraggedNotRootOwned
+}
+
 struct SystemHealthSnapshot: Sendable {
     let macOSVersion: String
     let sipSummary: String
@@ -318,6 +324,8 @@ struct SystemHealthSnapshot: Sendable {
     let restoreAuthDbPath: String?
     var deviceIdentity: DeviceIdentityStatus = .notApplicable
     var ensureIdentityOtaPath: String? = nil
+    var runningBundlePath: String = "/Applications/EldenCenter.app"
+    var centerInstallIssue: CenterInstallIssue? = nil
 }
 
 struct LegacyResidueInfo: Sendable, Equatable {
@@ -661,6 +669,7 @@ enum PermissionEvaluator {
         }
 
         // 6. System Feature: EldenUnlock LoginWindow AuthDB Takeover
+        let unlockRevealPath = input.centerAppInstalled ? "/Applications/EldenCenter.app" : "/Applications/EldenUnlock.app"
         if !input.unlockInstalled && !input.unlockPluginInstalled {
             items.append(PermissionItem(
                 id: "unlock_authdb",
@@ -685,7 +694,7 @@ enum PermissionEvaluator {
                 impact: "启动 elden-unlockd 服务",
                 howToFix: "通用 → 登录项与扩展",
                 target: .loginItems,
-                revealPath: "/Applications/EldenUnlock.app"
+                revealPath: unlockRevealPath
             ))
         } else if let u = input.unlockStatus {
             let hasSecret = (u.pinEnabled == true) || (u.patternEnabled == true)
@@ -699,7 +708,7 @@ enum PermissionEvaluator {
                 impact: u.authdbEnabled == true ? "已接管锁屏与开机登录" : (hasSecret ? "开启后替代原生锁屏" : "设置数字或手势密码并接管锁屏"),
                 howToFix: "解锁设置",
                 target: .unlockApp,
-                revealPath: "/Applications/EldenUnlock.app"
+                revealPath: unlockRevealPath
             ))
 
             // 7. Face Unlock Status (if Face component installed)
@@ -715,7 +724,7 @@ enum PermissionEvaluator {
                     impact: enrolled ? (u.faceReady == true ? "唤醒前摄自动解锁" : "已录入，锁屏画一次手势激活") : "录入人脸用于唤醒解锁",
                     howToFix: "解锁设置",
                     target: .unlockApp,
-                    revealPath: "/Applications/EldenUnlock.app"
+                    revealPath: unlockRevealPath
                 ))
             }
 

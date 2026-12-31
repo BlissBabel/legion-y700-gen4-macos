@@ -655,6 +655,81 @@ class UpdatePaths(unittest.TestCase):
         self.assertIn("Applications/EldenCenter.app/Contents/Helpers/elden-kbd-worker", paths)
         self.assertTrue(all(f["volume"] == "Data" and f["uid"] == 0 and f["gid"] == 0 for f in files))
 
+    def test_offline_toolbox_embeds_center_and_prebuilt_verifies_center_release(self):
+        builder = load("pack_toolkit_center", "scripts/builder/elden_toolkit.py")
+        pack = load("pack_prebuilt_center", "scripts/builder/elden-pack-prebuilt.py")
+        stage = self.root / "kit-center"
+        tools = stage / "tools"
+        app = tools / "EldenToolbox/EldenToolbox.app"
+        app.mkdir(parents=True)
+        center = tools / "EldenCenter/EldenCenter.app"
+        (center / "Contents/MacOS").mkdir(parents=True)
+        (center / "Contents/MacOS/EldenCenter").write_bytes(b"CENTER_BIN")
+        shutil.copy2(ROOT / "tools/install_elden_toolkit.sh", tools)
+        for directory, *files in builder.PAYLOADS.values():
+            for name in files:
+                dest = tools / directory / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b"fixture")
+        (tools / "EldenOta/runtime.tar.gz").write_bytes(b"fixture")
+        (tools / "EldenOta/runtime.sha256").write_bytes(b"fixture")
+        for path in ("scripts/elden-ota-files.txt", "scripts/elden-self-update.sh", "scripts/elden-install-runtime.sh"):
+            (stage / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / path, stage / path)
+        for path in (stage / "scripts/elden-ota-files.txt").read_text().splitlines():
+            dest = stage / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if (ROOT / path).is_dir():
+                shutil.copytree(ROOT / path, dest, ignore=shutil.ignore_patterns("__pycache__"))
+            else:
+                shutil.copy2(ROOT / path, dest)
+        builder.embed(stage, "v1.1.0-elden")
+
+        # Legacy EldenToolbox.app carries a clean EldenCenter.app for offline migration;
+        # EldenCenter.app itself carries Toolkit without recursively nesting tools/EldenCenter.
+        tb_center = app / "Contents/Resources/Toolkit/tools/EldenCenter/EldenCenter.app"
+        self.assertTrue((tb_center / "Contents/MacOS/EldenCenter").is_file())
+        self.assertFalse((tb_center / "Contents/Resources/Toolkit").exists())
+        self.assertFalse((center / "Contents/Resources/Toolkit/tools/EldenCenter").exists())
+        pack.check_toolbox_payload(center)
+        catalog = json.loads((center / "Contents/Resources/Toolkit/tools/components.json").read_text())
+        self.assertIn("center", catalog["revisions"])
+        self.assertIn("center", catalog["executables"])
+
+        # Dry-run installing center-all from embedded EldenCenter.app succeeds
+        res = subprocess.run(
+            ["bash", str(center / "Contents/Resources/Toolkit/tools/install_elden_toolkit.sh"),
+             "--dry-run", "--yes", "--install", "center-all"],
+            text=True, capture_output=True, check=True,
+        )
+        self.assertIn("EldenCenter.app", res.stdout)
+
+        # verify_toolkit_release validates center_bundled=True against EldenCenter-*.zip & toolkit tarball
+        raw_cat = (tools / "components.json").read_bytes()
+        manifest = {
+            "center_bundled": True,
+            "release_tag": "v1.1.0-elden",
+            "toolbox_components_sha256": hashlib.sha256(raw_cat).hexdigest(),
+            "ota_revision": catalog["revisions"]["ota"],
+        }
+        kit_name = "legion-y700-gen4-macos-toolkit-v1.1.0-elden-macos-arm64"
+        kit_tar = self.root / f"{kit_name}.tar.gz"
+        center_zip = self.root / "EldenCenter-v1.1.0-elden-macos-arm64.zip"
+        userland_tar = self.root / "userland-center.tar"
+        with tarfile.open(userland_tar, "w") as tf:
+            tf.add(center, "center/EldenCenter.app")
+        with tarfile.open(kit_tar, "w:gz") as tf:
+            tf.add(tools / "components.json", f"{kit_name}/tools/components.json")
+            tf.add(center, f"{kit_name}/tools/EldenCenter/EldenCenter.app")
+        with zipfile.ZipFile(center_zip, "w") as zf:
+            for p in sorted(center.rglob("*")):
+                if p.is_file():
+                    zf.write(p, f"EldenCenter.app/{p.relative_to(center).as_posix()}")
+        sums = "".join(f"{pack.sha256_file(p)}  {p.name}\n" for p in (center_zip, kit_tar))
+        (self.root / "SHA256SUMS.txt").write_bytes(sums.encode() + b"# elden-components-v1 " + raw_cat)
+        with tarfile.open(userland_tar) as tf:
+            pack.verify_toolkit_release(self.root, manifest, tf)
+
     def test_gui_ota_progress_events_and_apply_staged_integrity(self):
         su = self.su
         status_file = self.root / "ota-status.jsonl"

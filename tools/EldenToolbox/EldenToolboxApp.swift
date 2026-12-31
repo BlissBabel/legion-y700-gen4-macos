@@ -122,6 +122,7 @@ final class ToolboxViewModel: ObservableObject {
     @Published var checkingSystem = false
     @Published var changing: ToolCode?
     @Published var aligning = false
+    @Published var installingToSystem = false
     @Published var checkedSystem: SystemRelease?
     @Published var plugins: [PluginDisplayItem] = []
     @Published var cleaningLegacy = false
@@ -207,7 +208,77 @@ final class ToolboxViewModel: ObservableObject {
     }
 
     var busy: Bool {
-        scanning || changing != nil || aligning || checkingComponents || checkingSystem || repairingIdentity || cleaningLegacy
+        scanning || changing != nil || aligning || installingToSystem || checkingComponents || checkingSystem || repairingIdentity || cleaningLegacy
+    }
+
+    func installCenterToSystem() {
+        guard !busy else { return }
+        guard let script = snapshot?.system.toolkitScriptPath else {
+            showBanner("未找到内置安装脚本，请从最新 Releases 下载完整的 EldenCenter 压缩包。", isError: true)
+            return
+        }
+        let runningExternal = EldenAppBundle.isHostedByCenter
+            && EldenAppBundle.url.standardizedFileURL.path != "/Applications/EldenCenter.app"
+        let alert = NSAlert()
+        alert.messageText = "一键安装并合并至系统（EldenCenter）？"
+        alert.informativeText = "将把 EldenCenter 安装到 /Applications（root:wheel 属主与本机证书封签），自动合并清理旧版分体应用，并同步刷新率守护、机内更新（OTA）与触控锁屏组件，保留原有锁屏与偏好设置。"
+        alert.addButton(withTitle: "立即安装")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        installingToSystem = true
+        checkedSystem = nil
+        let quoted = script.replacingOccurrences(of: "'", with: "'\\''")
+        let cmd = "/bin/bash '\(quoted)' --yes --install center-all"
+        Task {
+            let (ok, message) = await Task.detached {
+                ToolboxScanner.runAdminScript(shellCommand: cmd)
+            }.value
+            installingToSystem = false
+            if !ok {
+                showBanner("安装未完成：\(message)", isError: true)
+                refresh()
+                return
+            }
+            if runningExternal && FileManager.default.fileExists(atPath: "/Applications/EldenCenter.app") {
+                showBanner("已安装到 /Applications/EldenCenter.app，正在切换至正式版窗口…")
+                try? await Task.sleep(for: .milliseconds(350))
+                NSApp.terminate(nil)
+                return
+            }
+            showBanner("已完成系统安装、权限封签与组件合并，现在可正常使用「解锁设置」与「系统更新」。")
+            refresh()
+        }
+    }
+
+    func openUnlockSettings() {
+        if snapshot?.system.centerInstallIssue != nil {
+            selectedSection = .overview
+            showBanner("请先点击首页「一键安装并合并至系统（EldenCenter）」，完成系统目录安装与权限封签后再打开解锁设置。", isError: true)
+            return
+        }
+        ToolboxScanner.openTarget(.unlockApp)
+    }
+
+    func openTool(_ code: ToolCode) {
+        if code == .unlock {
+            openUnlockSettings()
+            return
+        }
+        ToolboxScanner.openTool(code)
+    }
+
+    func openSystemUpdateFromOverview() {
+        if snapshot?.system.centerInstallIssue != nil {
+            showBanner("请先点击上方「一键安装并合并至系统（EldenCenter）」，完成后即可直接检查系统更新。", isError: true)
+            return
+        }
+        if plan?.changes.contains(where: { $0.code == .ota }) == true {
+            selectedSection = .tools
+            showBanner("机内更新组件（OTA）待对齐，请先点击「一键对齐…」再检查系统更新。")
+            return
+        }
+        checkSystem()
     }
 
     func checkSystem() {
@@ -229,9 +300,18 @@ final class ToolboxViewModel: ObservableObject {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         aligning = true
         checkedSystem = nil
+        let runningExternal = EldenAppBundle.isHostedByCenter
+            && EldenAppBundle.url.standardizedFileURL.path != "/Applications/EldenCenter.app"
         Task {
             do {
                 try await source.apply(plan.changes, aligning: true)
+                if runningExternal && FileManager.default.fileExists(atPath: "/Applications/EldenCenter.app") {
+                    aligning = false
+                    showBanner("已完成组件对齐并安装至 /Applications/EldenCenter.app，正在切换至正式版窗口…")
+                    try? await Task.sleep(for: .milliseconds(350))
+                    NSApp.terminate(nil)
+                    return
+                }
                 let updated = await Task.detached { ToolboxScanner.scan() }.value
                 snapshot = updated
                 let remaining = AlignmentPlan(updated.tools, target: source.catalog)
@@ -725,9 +805,89 @@ private struct OverviewPage: View {
     let snap: ToolboxSnapshot
     @ObservedObject var vm: ToolboxViewModel
 
+    private var needsSystemInstallHero: Bool {
+        if snap.system.centerInstallIssue != nil { return true }
+        if snap.legacyResidue.hasLegacyResidue { return true }
+        if EldenAppBundle.isHostedByCenter, let plan = vm.plan, !plan.changes.isEmpty { return true }
+        return false
+    }
+
+    private var systemInstallHeroTitle: String {
+        switch snap.system.centerInstallIssue {
+        case .runningOutsideApplications:
+            return "当前正在临时目录运行，尚未安装到系统"
+        case .manuallyDraggedNotRootOwned:
+            return "检测到手动拖入的 EldenCenter，需要一键完成系统安装与封签"
+        case nil:
+            if snap.legacyResidue.hasLegacyResidue {
+                return "检测到旧版分体组件，建议一键合并安装至 EldenCenter"
+            }
+            let count = vm.plan?.changes.count ?? 0
+            return "发现 \(count) 个配套组件待对齐"
+        }
+    }
+
+    private var systemInstallHeroDetail: String {
+        switch snap.system.centerInstallIssue {
+        case .runningOutsideApplications(let path):
+            return "当前运行路径：\(path)。请点击右侧按钮一键安装并合并到 /Applications/EldenCenter.app（自动清理旧版分体应用、配置后台服务与解锁权限，完成后自动切换避免菜单栏双开）。"
+        case .manuallyDraggedNotRootOwned:
+            return "直接从访达拖入 /Applications 会导致属主为普通用户，触发「解锁设置」报 unauthorized 且缺少本机证书封签与后台组件同步；点击右侧按钮一键修复并合并旧版组件。"
+        case nil:
+            if snap.legacyResidue.hasLegacyResidue {
+                return "已检测到待清理的旧版组件（\(snap.legacyResidue.residueItems.joined(separator: "、"))），一键安装合并后系统设置只需保留 EldenCenter 一项授权。"
+            }
+            return "同步更新刷新率守护、机内更新（OTA）与配套组件后，即可直接使用原生图形「系统更新」。"
+        }
+    }
+
+    private var unifiedCenterMode: Bool {
+        EldenAppBundle.isHostedByCenter || snap.legacyResidue.unifiedCenterInstalled
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                if needsSystemInstallHero {
+                    HStack(alignment: .center, spacing: 14) {
+                        Image(systemName: snap.system.centerInstallIssue != nil ? "square.and.arrow.down.on.square.fill" : "arrow.triangle.2.circlepath.circle.fill")
+                            .font(.system(size: 32))
+                            .foregroundStyle(Color.accentColor)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(systemInstallHeroTitle)
+                                .font(.headline)
+                            Text(systemInstallHeroDetail)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        if snap.system.centerInstallIssue != nil || snap.legacyResidue.hasLegacyResidue {
+                            Button(vm.installingToSystem ? "正在安装合并…" : "一键安装并合并至系统（EldenCenter）") {
+                                vm.installCenterToSystem()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(vm.busy)
+                        } else if let plan = vm.plan, !plan.changes.isEmpty {
+                            HStack(spacing: 8) {
+                                Button("查看详情") { vm.selectedSection = .tools }
+                                    .buttonStyle(.bordered)
+                                Button(vm.aligning ? "正在对齐…" : "一键对齐（\(plan.changes.count) 项）") {
+                                    vm.align()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(vm.busy)
+                            }
+                        }
+                    }
+                    .padding(16)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(Color.accentColor.opacity(0.45), lineWidth: 1)
+                    )
+                }
+
                 if snap.system.deviceIdentity == .missing || vm.identityRepairedPendingReboot {
                     HStack(alignment: .center, spacing: 14) {
                         Image(systemName: vm.identityRepairedPendingReboot ? "checkmark.circle.fill" : "person.crop.circle.badge.exclamationmark")
@@ -806,7 +966,7 @@ private struct OverviewPage: View {
                 )
 
                 // Metric cards
-                if let plan = vm.plan, !plan.changes.isEmpty {
+                if !needsSystemInstallHero, let plan = vm.plan, !plan.changes.isEmpty {
                     Button("\(plan.changes.count) 个组件待对齐，查看详情") { vm.selectedSection = .tools }
                 }
                 HStack(spacing: 12) {
@@ -826,12 +986,41 @@ private struct OverviewPage: View {
                     )
                 }
 
+                // System Update direct entry card (fulfills Release Notes "打开 EldenCenter → 系统更新")
+                HStack(alignment: .center, spacing: 14) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(Color.blue)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("系统更新").font(.headline)
+                        Text(snap.system.centerInstallIssue != nil
+                             ? "完成上方「一键安装并合并至系统」后，即可在此直接打开原生图形界面升级底层系统与驱动。"
+                             : (vm.plan?.changes.contains(where: { $0.code == .ota }) == true
+                                ? "机内更新组件（OTA）待对齐，先对齐组件后即可在原生窗口检查并升级系统。"
+                                : "在原生图形窗口自动测速下载并升级底层系统与驱动，失败自动回滚不丢数据。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(vm.checkingSystem ? "正在检查系统…" : "检查系统更新…") {
+                        vm.openSystemUpdateFromOverview()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(vm.busy)
+                }
+                .padding(14)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.blue.opacity(0.28), lineWidth: 1)
+                )
+
                 // Quick launchers
                 VStack(alignment: .leading, spacing: 10) {
                     Text("常用快捷入口").font(.headline)
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
                         QuickActionButton(title: "解锁设置", subtitle: "PIN / 手势 / 人脸 / 锁屏开关", symbol: "lock.ipad", tint: .teal) {
-                            ToolboxScanner.openTarget(.unlockApp)
+                            vm.openUnlockSettings()
                         }
                         QuickActionButton(title: "未授权调整", subtitle: "逐项检查并直达系统设置", symbol: "checkmark.shield", tint: .orange) {
                             vm.permissionFilter = .ungrantedOnly
@@ -844,15 +1033,15 @@ private struct OverviewPage: View {
                             ToolboxScanner.openTarget(.loginItems)
                         }
                         QuickActionButton(title: "唤起悬浮键盘", subtitle: "显示/隐藏托管悬浮键盘", symbol: "keyboard", tint: .purple) {
-                            if FileManager.default.isExecutableFile(atPath: "/Applications/EldenStatus.app/Contents/Helpers/elden-kbd-worker") {
-                                DistributedNotificationCenter.default().postNotificationName(
-                                    NSNotification.Name("org.elden.EldenKeyboard.toggle"), object: nil, userInfo: nil, deliverImmediately: true)
-                            } else {
-                                ToolboxScanner.launchApp("/Applications/EldenKeyboard.app")
-                            }
+                            ToolboxScanner.openKeyboard()
                         }
-                        QuickActionButton(title: "启动状态中心", subtitle: "打开菜单栏 EldenStatus", symbol: "menubar.rectangle", tint: .cyan) {
-                            ToolboxScanner.launchApp("/Applications/EldenStatus.app")
+                        QuickActionButton(
+                            title: unifiedCenterMode ? "菜单栏控制中心" : "启动状态中心",
+                            subtitle: unifiedCenterMode ? "展开顶部 EldenCenter 控制面板" : "打开菜单栏 EldenStatus",
+                            symbol: "menubar.rectangle",
+                            tint: .cyan
+                        ) {
+                            ToolboxScanner.openStatusCenter()
                         }
                     }
                 }
@@ -1282,6 +1471,9 @@ private struct ToolsPage: View {
                         vm.checkSystem()
                     }
                     .disabled(vm.busy || vm.plan?.changes.contains(where: { $0.code == .ota }) == true)
+                    .help(vm.plan?.changes.contains(where: { $0.code == .ota }) == true
+                          ? "请先点击下方「一键对齐…」更新机内更新组件（OTA）后再检查系统更新"
+                          : "在原生图形窗口检查并更新底层系统")
                     Button(vm.checkingComponents ? "正在检查组件…" : "检查组件更新") {
                         vm.checkComponents()
                     }
@@ -1382,11 +1574,11 @@ private struct ToolRowCard: View {
                         .help(record.catalog.map { "\($0.tag) · \(($0.revisions[record.id] ?? "").prefix(10))" } ?? "")
                 }
                 Spacer()
-                if record.installed, let app = record.code.appPath, record.code != .toolbox {
-                    Button("打开") { ToolboxScanner.launchApp(app) }
+                if record.installed, record.code.appPath != nil, record.code != .toolbox {
+                    Button("打开") { vm.openTool(record.code) }
                         .controlSize(.small)
                 }
-                if record.installed && record.code.supportsUserAutostart {
+                if record.installed && record.code.supportsUserAutostart && !record.autostartManagedByHost {
                     Toggle("登录自启", isOn: Binding(
                         get: { record.autostartEnabled },
                         set: { vm.toggleAutostart(tool: record.code, enable: $0) }
@@ -1605,8 +1797,9 @@ private struct PluginsPage: View {
                             .font(.title2)
                             .foregroundStyle(.blue)
                         VStack(alignment: .leading, spacing: 4) {
+                            let hostName = (vm.snapshot?.legacyResidue.unifiedCenterInstalled == true || EldenAppBundle.isHostedByCenter) ? "EldenCenter" : "EldenStatus"
                             Text("单权限微内核 + 进程外沙箱插件").font(.headline)
-                            Text("社区插件在独立子进程中运行，自身无需任何系统权限；只能按 manifest.json 声明的能力通过本地 Broker Socket 与 EldenStatus 通信。新放入的社区插件默认处于「待信任」状态，不会静默覆盖官方组件。")
+                            Text("社区插件在独立子进程中运行，自身无需任何系统权限；只能按 manifest.json 声明的能力通过本地 Broker Socket 与 \(hostName) 通信。新放入的社区插件默认处于「待信任」状态，不会静默覆盖官方组件。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

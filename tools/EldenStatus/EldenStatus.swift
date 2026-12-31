@@ -1953,7 +1953,7 @@ final class StatusPopoverController: NSViewController {
             if kind == 1 {
                 PermissionGuide.showSleepServiceGuide()
             } else if kind == 2 {
-                PermissionGuide.showAccessibilityGuide(feature: "状态栏快捷键与全局触控", appName: "EldenStatus")
+                PermissionGuide.showAccessibilityGuide(feature: "状态栏快捷键与全局触控", appName: PermissionGuide.hostAppName)
             }
         }
     }
@@ -3289,7 +3289,7 @@ final class StatusPopoverController: NSViewController {
 
     @objc private func openKeyboardAccessibilityGuide() {
         dismiss?()
-        let ownerName = HelperSupervisor.shared.kbdWorkerURL != nil ? "EldenStatus" : "EldenKeyboard"
+        let ownerName = HelperSupervisor.shared.kbdWorkerURL != nil ? PermissionGuide.hostAppName : "EldenKeyboard"
         DispatchQueue.main.async {
             PermissionGuide.showAccessibilityGuide(feature: "点击输入框自动弹出键盘", appName: ownerName)
         }
@@ -5882,7 +5882,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         defer { showingPadAlert = false }
         closePanel()
         let alert = NSAlert()
-        let ownerApp = HelperSupervisor.shared.padWorkerURL != nil ? "EldenStatus" : "EldenPad"
+        let ownerApp = HelperSupervisor.shared.padWorkerURL != nil ? PermissionGuide.hostAppName : "EldenPad"
         alert.messageText = "触控板模式需要授权"
         alert.informativeText = """
         已回到直接触控。请前往“系统设置 → 隐私与安全性 → 系统与App保护覆盖”，允许「\(ownerApp)」控制指针。
@@ -6418,6 +6418,66 @@ struct EldenStatusMain {
         }
     }
 
+    private static var singleInstanceLockFd: Int32 = -1
+
+    @MainActor private static func enforceSingleInstancePerBundle() {
+        let myPid = getpid()
+        let myBundleURL = Bundle.main.bundleURL.standardizedFileURL
+        let myBundlePath = myBundleURL.path
+        let isBackground = CommandLine.arguments.contains("--background")
+        let hasCenterUI = FileManager.default.isExecutableFile(
+            atPath: myBundleURL.appendingPathComponent("Contents/Helpers/EldenCenter").path
+        )
+
+        // 1. Atomic kernel-level per-bundle-path flock prevents the ~5ms LaunchServices race
+        //    when `launchctl bootstrap ... --background` and `open -a` execute back-to-back.
+        var pathHash: UInt64 = 14695981039346656037
+        for byte in myBundlePath.utf8 {
+            pathHash ^= UInt64(byte)
+            pathHash &*= 1099511628211
+        }
+        let lockPath = String(format: "/tmp/elden-host-%u-%016llx.lock", getuid(), pathHash)
+        let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        let acquiredLock = (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0)
+
+        func findPeerSameBundle() -> NSRunningApplication? {
+            guard let bid = Bundle.main.bundleIdentifier else { return nil }
+            return NSRunningApplication.runningApplications(withBundleIdentifier: bid).first { other in
+                other.processIdentifier != myPid &&
+                    !other.isTerminated &&
+                    other.bundleURL?.standardizedFileURL == myBundleURL
+            }
+        }
+
+        var peer = findPeerSameBundle()
+        if !acquiredLock || peer != nil {
+            if fd >= 0 { close(fd) }
+            if !isBackground {
+                // If peer just started via launchd and hasn't finished registering observers yet, wait briefly.
+                if peer == nil {
+                    for _ in 0..<8 {
+                        usleep(50_000)
+                        if let found = findPeerSameBundle() {
+                            peer = found
+                            break
+                        }
+                    }
+                }
+                let noteName = hasCenterUI ? "org.elden.EldenCenter.openCenterUI" : "org.elden.EldenStatus.toggle"
+                DistributedNotificationCenter.default().postNotificationName(
+                    NSNotification.Name(noteName),
+                    object: nil,
+                    userInfo: nil,
+                    deliverImmediately: true
+                )
+                peer?.activate(options: [.activateAllWindows])
+                usleep(50_000)
+            }
+            exit(0)
+        }
+        singleInstanceLockFd = fd
+    }
+
     @MainActor static func main() {
         if CommandLine.arguments.contains("--probe-permissions") ||
            CommandLine.arguments.contains("--probe-permissions-file") {
@@ -6478,6 +6538,7 @@ struct EldenStatusMain {
             print("NPU=\(state.code) panels=\(state.panels) \(state.detail)")
             exit(state.available && (op == "?" || op == state.code) ? 0 : 1)
         }
+        enforceSingleInstancePerBundle()
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate

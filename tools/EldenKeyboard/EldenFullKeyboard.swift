@@ -3551,7 +3551,9 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private func updateIcon() {
         guard let btn = statusItem?.button else { return }
         let needsTrust = autoEnabled && !trusted && !panel.isVisible
-        let ownerLabel = managedByHost ? "EldenStatus" : "EldenKeyboard"
+        let ownerLabel = managedByHost
+            ? ((CommandLine.arguments.first?.contains("/EldenCenter.app/") == true || Bundle.main.bundlePath.contains("/EldenCenter.app")) ? "EldenCenter" : "EldenStatus")
+            : "EldenKeyboard"
         btn.toolTip = needsTrust
             ? "EldenKeyboard（请在“系统与App保护覆盖”中授权 \(ownerLabel)，右键打开授权页）"
             : (panel.isVisible ? "收起键盘" : "显示键盘")
