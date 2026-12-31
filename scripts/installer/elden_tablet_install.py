@@ -33,12 +33,14 @@ from pathlib import Path
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 import uuid
+import zlib
 
 INSTALLER_DIR = Path(__file__).resolve().parent
 if str(INSTALLER_DIR) not in sys.path:
@@ -908,6 +910,199 @@ def mark_boot_slot_a_successful(esp_dev: Path, upstream_root: Path) -> bool:
     return True
 
 
+_GPT_HEADER_STRUCT = struct.Struct("<8sIIIIQQQQ16sQIII")
+_GPT_ENTRY_STRUCT = struct.Struct("<16s16sQQQ72s")
+_ABL_SLOT_BYTE_OFFSET = 48 + 6
+_ABL_SLOT_MARKED = 0x7F
+_ABL_SLOT_ACTIVE_BIT = 0x04
+_ABL_SLOT_SUCCESSFUL_BIT = 0x40
+_ABL_SLOT_UNBOOTABLE_BIT = 0x80
+
+
+def _gpt_header_crc(header: bytes, hdr_size: int) -> int:
+    return zlib.crc32(header[:16] + b"\x00\x00\x00\x00" + header[20:hdr_size]) & 0xFFFFFFFF
+
+
+def _read_gpt_copy(fd: int, header_lba: int, sector_size: int) -> tuple[bytes, bytes, tuple]:
+    header = os.pread(fd, sector_size, header_lba * sector_size)
+    if len(header) != sector_size:
+        raise ValueError(f"Short read of LUN4 GPT header at LBA {header_lba}")
+    fields = _GPT_HEADER_STRUCT.unpack_from(header, 0)
+    sig, _rev, hdr_size, hdr_crc, _res, cur_lba, _other_lba, _first, _last, _guid, ent_lba, count, ent_size, ent_crc = fields
+    if sig != b"EFI PART" or not (_GPT_HEADER_STRUCT.size <= hdr_size <= sector_size):
+        raise ValueError(f"Invalid LUN4 GPT header signature/size at LBA {header_lba}")
+    if cur_lba != header_lba or _gpt_header_crc(header, hdr_size) != hdr_crc:
+        raise ValueError(f"Corrupt LUN4 GPT header CRC/LBA at LBA {header_lba}")
+    if ent_size < _GPT_ENTRY_STRUCT.size or count == 0:
+        raise ValueError(f"Invalid LUN4 GPT entry table layout at LBA {header_lba}")
+    arr_bytes = count * ent_size
+    arr_sectors = (arr_bytes + sector_size - 1) // sector_size
+    entries = os.pread(fd, arr_sectors * sector_size, ent_lba * sector_size)
+    if len(entries) != arr_sectors * sector_size:
+        raise ValueError(f"Short read of LUN4 GPT entries at LBA {ent_lba}")
+    if (zlib.crc32(entries[:arr_bytes]) & 0xFFFFFFFF) != ent_crc:
+        raise ValueError(f"Corrupt LUN4 GPT entries CRC at LBA {ent_lba}")
+    return header, entries, fields
+
+
+def _patch_gpt_slot_byte(header: bytes, entries: bytes, fields: tuple, entry_index: int, new_byte: int) -> tuple[bytes, bytes]:
+    hdr_size = fields[2]
+    count = fields[11]
+    ent_size = fields[12]
+    arr_bytes = count * ent_size
+    new_entries = bytearray(entries)
+    new_entries[entry_index * ent_size + _ABL_SLOT_BYTE_OFFSET] = new_byte
+    new_ent_crc = zlib.crc32(new_entries[:arr_bytes]) & 0xFFFFFFFF
+    new_header = bytearray(header)
+    struct.pack_into("<I", new_header, 88, new_ent_crc)
+    new_hdr_crc = _gpt_header_crc(bytes(new_header), hdr_size)
+    struct.pack_into("<I", new_header, 16, new_hdr_crc)
+    return bytes(new_header), bytes(new_entries)
+
+
+def mark_lun4_slot_successful_direct(
+    lun4_dev: Path,
+    slot: str,
+    *,
+    backup_dir: Path | None = None,
+    sector_size: int = SECTOR_BYTES,
+) -> bool:
+    """Safely mark LUN4 `boot_{a,b}` A/B attribute byte as successful (0x7F) in both GPT copies.
+
+    Writes backup GPT first and verifies CRC32 + byte-exact readback before touching primary GPT,
+    restoring original bytes on any readback mismatch. Works identically for slot A and slot B so
+    ABL never falls back or drops to fastboot after 7 boots (Pitfall P0-2).
+    """
+    if slot not in ("a", "b"):
+        raise ValueError(f"Unsupported Android slot {slot!r}")
+    if not lun4_dev.exists():
+        return False
+    if lun4_dev.is_block_device():
+        subprocess.run(["blockdev", "--setrw", str(lun4_dev)], check=True)
+
+    fd = os.open(str(lun4_dev), os.O_RDWR)
+    try:
+        pri_hdr, pri_ent, pri_f = _read_gpt_copy(fd, 1, sector_size)
+        bak_lba = pri_f[6]
+        bak_hdr, bak_ent, bak_f = _read_gpt_copy(fd, bak_lba, sector_size)
+        if bak_f[6] != 1:
+            raise ValueError("LUN4 primary and backup GPT headers do not point at each other")
+        if pri_ent != bak_ent:
+            raise ValueError("LUN4 primary and backup GPT entry tables differ")
+
+        count, ent_size = pri_f[11], pri_f[12]
+        slots: dict[str, tuple[int, int, int, int]] = {}
+        for idx in range(count):
+            _t, _u, first, last, attrs, raw_name = _GPT_ENTRY_STRUCT.unpack_from(pri_ent, idx * ent_size)
+            name = raw_name.decode("utf-16-le", "ignore").split("\x00", 1)[0]
+            if name in ("boot_a", "boot_b"):
+                if name in slots:
+                    raise ValueError(f"Duplicate {name} entry in LUN4 GPT")
+                slots[name] = (idx, first, last, (attrs >> 48) & 0xFF)
+        target_name = f"boot_{slot}"
+        other_name = f"boot_{'b' if slot == 'a' else 'a'}"
+        if target_name not in slots or other_name not in slots:
+            raise ValueError(f"LUN4 GPT missing {target_name} or {other_name}")
+
+        t_idx, t_first, t_last, t_byte = slots[target_name]
+        _o_idx, _o_first, _o_last, o_byte = slots[other_name]
+        if t_last - t_first + 1 != BOOT_PARTITION_BYTES // sector_size:
+            raise ValueError(
+                f"LUN4 {target_name} 分区大小异常（{(t_last - t_first + 1) * sector_size} B，预期 {BOOT_PARTITION_BYTES} B），"
+                "常见于第三方移植包篡改了 LUN4 分区表。"
+            )
+        if not (t_byte & _ABL_SLOT_ACTIVE_BIT) or (o_byte & _ABL_SLOT_ACTIVE_BIT):
+            raise ValueError(
+                f"LUN4 活动槽位状态不匹配（{target_name}=0x{t_byte:02x}, {other_name}=0x{o_byte:02x}），拒绝写入。"
+            )
+        if t_byte & _ABL_SLOT_UNBOOTABLE_BIT:
+            raise ValueError(f"LUN4 {target_name} 已被标记为 unbootable (0x{t_byte:02x})，拒绝写入。")
+
+        if t_byte == _ABL_SLOT_MARKED:
+            return True
+
+        # Verify primary and backup spans do not overlap
+        pri_ent_lba, bak_ent_lba = pri_f[10], bak_f[10]
+        ent_sectors = len(pri_ent) // sector_size
+        used = set(range(pri_ent_lba, pri_ent_lba + ent_sectors)) | {1}
+        bak_used = set(range(bak_ent_lba, bak_ent_lba + ent_sectors)) | {bak_lba}
+        if used & bak_used:
+            raise ValueError("LUN4 primary and backup GPT sectors overlap")
+
+        if backup_dir is not None:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            for fname, blob in (
+                (f"lun4-primary-hdr-lba1.bin", pri_hdr),
+                (f"lun4-primary-ent-lba{pri_ent_lba}.bin", pri_ent),
+                (f"lun4-backup-hdr-lba{bak_lba}.bin", bak_hdr),
+                (f"lun4-backup-ent-lba{bak_ent_lba}.bin", bak_ent),
+            ):
+                p = backup_dir / fname
+                p.write_bytes(blob)
+                if p.read_bytes() != blob:
+                    raise IOError(f"LUN4 GPT backup readback mismatch: {p}")
+
+        new_bak_hdr, new_bak_ent = _patch_gpt_slot_byte(bak_hdr, bak_ent, bak_f, t_idx, _ABL_SLOT_MARKED)
+        new_pri_hdr, new_pri_ent = _patch_gpt_slot_byte(pri_hdr, pri_ent, pri_f, t_idx, _ABL_SLOT_MARKED)
+        byte_off = t_idx * ent_size + _ABL_SLOT_BYTE_OFFSET
+        ent_sec_idx = byte_off // sector_size
+
+        def _write_copy(hdr_lba: int, hdr_b: bytes, ent_lba: int, ent_b: bytes) -> None:
+            sec_slice = ent_b[ent_sec_idx * sector_size : (ent_sec_idx + 1) * sector_size]
+            if os.pwrite(fd, sec_slice, (ent_lba + ent_sec_idx) * sector_size) != sector_size:
+                raise IOError(f"Short write to LUN4 GPT entry sector at LBA {ent_lba + ent_sec_idx}")
+            if os.pwrite(fd, hdr_b, hdr_lba * sector_size) != sector_size:
+                raise IOError(f"Short write to LUN4 GPT header at LBA {hdr_lba}")
+            os.fsync(fd)
+
+        written_copies: list[tuple[int, bytes, int, bytes]] = []
+        try:
+            # Backup copy first, verify, then primary copy, then re-verify backup
+            for hdr_lba, new_h, orig_h, ent_lba, new_e, orig_e in (
+                (bak_lba, new_bak_hdr, bak_hdr, bak_ent_lba, new_bak_ent, bak_ent),
+                (1, new_pri_hdr, pri_hdr, pri_ent_lba, new_pri_ent, pri_ent),
+            ):
+                written_copies.insert(0, (hdr_lba, orig_h, ent_lba, orig_e))
+                _write_copy(hdr_lba, new_h, ent_lba, new_e)
+                rb_h, rb_e, _ = _read_gpt_copy(fd, hdr_lba, sector_size)
+                if rb_h != new_h or rb_e != new_e:
+                    raise IOError(f"LUN4 GPT readback mismatch at header LBA {hdr_lba}")
+            rb_bh, rb_be, _ = _read_gpt_copy(fd, bak_lba, sector_size)
+            if rb_bh != new_bak_hdr or rb_be != new_bak_ent:
+                raise IOError(f"LUN4 backup GPT changed after primary write at LBA {bak_lba}")
+        except Exception:
+            for hdr_lba, orig_h, ent_lba, orig_e in written_copies:
+                try:
+                    _write_copy(hdr_lba, orig_h, ent_lba, orig_e)
+                except OSError:
+                    pass
+            raise
+        return True
+    finally:
+        os.close(fd)
+
+
+def mark_boot_slot_successful(
+    slot: str,
+    esp_dev: Path,
+    upstream_root: Path,
+    *,
+    lun4_dev: Path | None = None,
+    backup_dir: Path | None = None,
+) -> bool:
+    """Mark active Android slot A or B as successful (0x7F) in LUN4 GPT so ABL never drops slot after 7 boots."""
+    if slot not in ("a", "b"):
+        raise ValueError(f"Unsupported Android slot {slot!r}")
+    if slot == "a" and lun4_dev is None:
+        return mark_boot_slot_a_successful(esp_dev, upstream_root)
+    target_lun4 = lun4_dev if lun4_dev is not None else Path("/dev/sde")
+    try:
+        return mark_lun4_slot_successful_direct(target_lun4, slot, backup_dir=backup_dir)
+    except Exception as exc:
+        print(f"WARNING boot_{slot} is not marked as started successfully: {exc}", file=sys.stderr)
+        return False
+
+
 def apply_carved_gpt(lun0_dev: Path, plan: dict, *, dry_run: bool = False,
                      board_toml: Path = DEFAULT_BOARD) -> None:
     """Write ONLY LBA 0..5 (24,576 B) primary GPT and 5-sector backup GPT to LUN0 with readback check."""
@@ -1062,7 +1257,10 @@ def run_preflight(
     if boot_size == 0 and boot_a_dev.is_block_device():
         boot_size = int(subprocess.check_output(["blockdev", "--getsize64", str(boot_a_dev)], text=True).strip())
     if boot_size != BOOT_PARTITION_BYTES:
-        raise ValueError(f"Unexpected boot_a size {boot_size} B (expected {BOOT_PARTITION_BYTES} B)")
+        raise ValueError(
+            f"Unexpected boot_a size {boot_size} B (expected {BOOT_PARTITION_BYTES} B = 96 MiB；"
+            "常见于第三方移植包篡改了 LUN4 分区表把 boot_a 缩成 64 MiB，请先刷回原厂 LUN4 分区表或联系移植包作者确认)"
+        )
     sums = parse_prebuilt_sums(prebuilt_sums) if prebuilt_sums.is_file() else {}
     return {
         "board": "elden",

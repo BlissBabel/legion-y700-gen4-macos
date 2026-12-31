@@ -3529,6 +3529,10 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         errs_seq = vr.check_policy_no_kernel_dw_force_idle_patch(bad_no_seq)
         self.assertTrue(any("sm8750-policy-display-sleep-seq" in e for e in errs_seq), errs_seq)
 
+        bad_no_darkwake = patch_all.replace("iopmRootDomainReportUserInput(root)", "// removed")
+        errs_dw = vr.check_policy_no_kernel_dw_force_idle_patch(bad_no_darkwake)
+        self.assertTrue(any("iopmRootDomainReportUserInput(root)" in e for e in errs_dw), errs_dw)
+
 
 if __name__ == "__main__":
     unittest.main()

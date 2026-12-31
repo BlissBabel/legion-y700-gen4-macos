@@ -953,7 +953,8 @@ def run_on_device_install(
         pwr = ti.read_linux_power_status(cfg.power_sysfs)
         if not pwr.safe_to_flash:
             raise RuntimeError(
-                f"Battery too low ({pwr.battery_pct}%, charger unplugged); connect charger or charge >= 50%."
+                f"电量不足（当前 {pwr.battery_pct}%，未检测到充电器）：插上充电器即可立即开始（无需等充到 50%），"
+                f"或充至 ≥ 50% 后重试。(Battery too low ({pwr.battery_pct}%, charger unplugged); connect charger or charge >= 50%.)"
             )
         if not cfg.fw_report.is_file():
             raise RuntimeError(f"Missing local stock firmware extraction report: {cfg.fw_report}")
@@ -1375,8 +1376,16 @@ def run_on_device_install(
         slot_marked = False
         if not cfg.dry_run:
             if active_slot == "a":
-                slot_marked = ti.mark_boot_slot_a_successful(cfg.esp_dev, cfg.upstream_repo)
+                slot_marked = ti.mark_boot_slot_successful("a", cfg.esp_dev, cfg.upstream_repo)
             with ops.mount_esp(writable=True) as esp_rw:
+                if active_slot == "b":
+                    slot_marked = ti.mark_boot_slot_successful(
+                        "b",
+                        cfg.esp_dev,
+                        cfg.upstream_repo,
+                        lun4_dev=cfg.lun4_dev,
+                        backup_dir=esp_rw / BACKUP_REL / "lun4-gpt",
+                    )
                 ti.save_resumable_state(
                     esp_rw,
                     {

@@ -1172,12 +1172,49 @@ class WizardController:
         else:
             stock_boot = self._require_path(raw_boot, f"原厂 boot_{slot}.img", dry_run=dry_run)
 
+        if not dry_run and use_9008_unlocked and stock_boot is None and fh is not None:
+            qdl_pre = _resolve_qdl_executable()
+            if self.env["tools"].get("qdl") or Path(qdl_pre).is_file():
+                job.set_progress(10, "步骤 0/4：已解锁 9008 直刷前先只读备份当前安卓 boot，防止覆盖丢失三方/原厂内核…")
+                bdir = backup.read_9008_backup(
+                    self.state,
+                    fh,
+                    slot=slot,
+                    qdl=qdl_pre,
+                    dry_run=False,
+                    run=job.run_subproc,
+                    progress=lambda pct, msg: job.set_progress(min(18, 10 + pct // 12), msg),
+                )
+                slot = self.state.slot or slot
+                if self.state.stock_boot:
+                    stock_boot = Path(self.state.stock_boot).expanduser().resolve()
+                if self.state.gpt_main4:
+                    gpt4 = Path(self.state.gpt_main4).expanduser().resolve()
+                job.log(f"已自动只读备份当前 {slot.upper()} 槽引导至 {bdir}，本次将随身打包保留当前系统内核。")
+
         if not dry_run and (not unlocked or use_9008_unlocked):
             backup.check_install_backups(slot, gpt4)
+        android_seed_boot: Path | None = None
         if not dry_run and stock_boot is not None and stock_boot.is_file():
-            boot_kind = backup.classify_boot_image_content(stock_boot)["kind"]
-            if boot_kind in ("stock_android", "multiboot_with_android"):
+            boot_cls = backup.classify_boot_image_content(stock_boot)
+            boot_kind = boot_cls["kind"]
+            if boot_kind == "elden_installer" and boot_cls.get("has_embedded_android_seed"):
+                job.log(f"检测到所选镜像为含随身安卓种子的触控安装器，本次重刷将自动幂等继承当前 {slot.upper()} 槽原厂安卓内核。")
+            elif boot_kind in ("stock_android", "multiboot_with_android"):
                 job.log(f"将把已核验的当前 {slot.upper()} 槽安卓内核压缩随身打包进活动槽安装器镜像（不写入备用槽）。")
+            else:
+                rescue_boot = find_local_stock_android_boot(self.work_dir, exclude=stock_boot)
+                if rescue_boot is not None:
+                    android_seed_boot = rescue_boot
+                    job.log(
+                        f"所选 boot_{slot}.img（{boot_cls.get('label', boot_kind)}）不含安卓内核，已自动关联本地原厂备份 "
+                        f"{rescue_boot.name} 随身打包进安装器，避免丢失安卓启动能力。"
+                    )
+                else:
+                    job.log(
+                        f"[警告] 所选 boot_{slot}.img（{boot_cls.get('label', boot_kind)}）不含安卓内核且未在本地 backups/ 找到纯原厂备份；"
+                        "若需保留安卓双系统，请先改选首次备份的原厂 boot.img 再刷入。"
+                    )
 
         job.set_progress(20, "步骤 1/4：获取并校验平板 3K 触控安装器镜像…")
         installer_img = releases.ensure_on_device_installer_image(self.state, dry_run=dry_run)
@@ -1275,6 +1312,7 @@ class WizardController:
                 slot=slot,
                 gpt4=gpt4,
                 seed_inactive_boot=False,
+                android_seed_boot=android_seed_boot,
             )
             job.run_subproc(prep_cmd, dry_run=dry_run)
 
@@ -1283,9 +1321,10 @@ class WizardController:
                 job.out_dir = str(prep_dir)
                 job.summary = (
                     "未选取高通 9008 引导文件，已为你生成带标准 AVB 页脚的 96 MB 安装器镜像（尚未写入平板）。"
-                    "如需在向导内一键 6 秒直刷，请返回上一步选取 prog_firehose_ddr.elf 并连接 9008；"
-                    f"或手动让平板进入 Fastboot 模式执行：fastboot set_active {slot} && fastboot boot \"{signed_unlocked}\" "
-                    f"（或 fastboot flash boot_{slot} \"{signed_unlocked}\" && fastboot reboot）。"
+                    "推荐先让平板进入 Fastboot 执行内存启动（不改写原盘、完整保留三方/原厂安卓内核）："
+                    f"fastboot boot \"{signed_unlocked}\" ；"
+                    "如需向导内一键 6 秒 9008 直刷（会自动先只读备份当前内核），请返回上一步选好 prog_firehose_ddr.elf 并连接 9008"
+                    f"（仅在 fastboot boot 不可用且已备份原厂/三方 boot_{slot} 时，才考虑 fastboot flash boot_{slot} \"{signed_unlocked}\" && fastboot reboot）。"
                 )
                 return
 

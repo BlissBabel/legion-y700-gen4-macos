@@ -610,16 +610,21 @@ class EldenSetupServer:
                 unlocked=bool(self.device.get("unlocked", False)),
             )
             res = engine.run_on_device_install(cfg, progress_cb=report_progress)
-            slot_warning = not cfg.dry_run and res["slot"] == "a" and not res["slot_marked"]
+            slot_warning = not cfg.dry_run and res.get("slot") in ("a", "b") and not res.get("slot_marked")
             self._finish_report("slot-warning" if slot_warning else "completed")
             self.send({
                 "screen": "done",
                 "mode": self.mode or "install",
+                "slot": res.get("slot", "a"),
                 "reboot_s": 0 if slot_warning else 10,
                 "slot_warning": slot_warning,
                 "boot_a_sha256": res.get("boot_a_sha256", ""),
                 "rollback_index": res.get("rollback_index", 0),
                 "dry_run": bool(res.get("dry_run", False)),
+                "recovery_hint": (
+                    "若新版 ZUXOS（如 Android 17 2.5.10.038）原厂 Recovery 报 /metadata 格式化错误或双清后仍卡开机动画，"
+                    "可在已解锁环境下进 Fastboot 执行 fastboot -w，或按排障手册重新初始化 userdata/metadata。"
+                ),
             })
         except Exception as exc:
             self._finish_report("failed", exc)

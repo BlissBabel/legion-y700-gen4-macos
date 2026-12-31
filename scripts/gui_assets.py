@@ -1748,7 +1748,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
               <span style="font-size:12px; color:var(--text-2); line-height:1.65;">
                 安卓数据区缩小后，首次进入安卓前需在原厂 Recovery 执行一次 <strong>Wipe data/factory reset</strong>（若直接切安卓卡在拯救者动画，或因插着线 VBUS 导致手按组合键失败，请按下面两步走）：<br>
                 1. 先开机进入 macOS（或在开机 UniXNU 菜单选 Fastboot），在 macOS 终端运行 <code>sudo /usr/local/bin/boot-switch next fastboot &amp;&amp; sudo reboot</code>（通过硬件寄存器 100% 稳定停在 Fastboot 界面）；<br>
-                2. 在 Fastboot 界面按音量键选 <strong>Recovery mode</strong>、按电源键确认，进入联想原厂 Recovery 执行 <strong>Wipe data/factory reset</strong> 后重启即可正常进入安卓（若旧版双系统引导将 Recovery 弹回开机菜单，可先在菜单点一次 Android 试探直通，或按手册 §7.6.1 仅临时刷回原厂 boot 完成双清后再刷回双系统 boot，保留 macOS）！
+                2. 在 Fastboot 界面按音量键选 <strong>Recovery mode</strong>、按电源键确认，进入联想原厂 Recovery 执行 <strong>Wipe data/factory reset</strong> 后重启即可正常进入安卓（若旧版双系统引导将 Recovery 弹回开机菜单，可先在菜单点一次 Android 试探直通，或按手册 §7.6.1 仅临时刷回原厂 boot 完成双清后再刷回双系统 boot，保留 macOS）；若新版 ZUXOS（如 Android 17 2.5.10.038）原厂 Recovery 报 <code>/metadata</code> 格式化失败或双清后仍卡开机动画，可在已解锁环境下进 Fastboot 执行 <code>fastboot -w</code>，或按排障手册重新初始化 userdata/metadata！
               </span>
             </div>
 
@@ -1805,7 +1805,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
   <!-- Native Modal Sheet: Safety Confirmation -->
   <dialog id="dlg-confirm" aria-labelledby="dlg-confirm-title">
     <h3 id="dlg-confirm-title">开始写入平板前，请确认 3 项安全条件</h3>
-    <p id="android-resize-note" class="hidden">安卓分区缩小后，首次进入安卓前需在原厂 Recovery 执行 Format data（Wipe data/factory reset），清空安卓个人数据，请先备份照片和文件。若后续卡安卓动画或盲按按键失败，可先开机进 macOS 执行 <code>sudo /usr/local/bin/boot-switch next fastboot &amp;&amp; sudo reboot</code> 进 Fastboot，再用音量键选 Recovery mode 电源键确认（旧版引导若被弹回开机菜单，参见手册 §7.6.1 仅临时刷回原厂 boot 完成双清）。</p>
+    <p id="android-resize-note" class="hidden">安卓分区缩小后，首次进入安卓前需在原厂 Recovery 执行 Format data（Wipe data/factory reset），清空安卓个人数据，请先备份照片和文件。若后续卡安卓动画或盲按按键失败，可先开机进 macOS 执行 <code>sudo /usr/local/bin/boot-switch next fastboot &amp;&amp; sudo reboot</code> 进 Fastboot，再用音量键选 Recovery mode 电源键确认（旧版引导若被弹回开机菜单，参见手册 §7.6.1 仅临时刷回原厂 boot 完成双清；若新版 ZUXOS 原厂 Recovery 报 <code>/metadata</code> 格式化错误或双清后仍卡开机动画，可在已解锁环境下进 Fastboot 执行 <code>fastboot -w</code> 或按排障手册重新初始化 userdata/metadata）。</p>
     <p id="clean-gpt-note" class="callout danger hidden"></p>
     <label class="check-label">
       <input type="checkbox" class="confirm-chk">
@@ -1963,6 +1963,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
       winDrvStickyError: false,
       coachActionKind: 'backup',
       firehoseCheck: null,
+      oemResign: null,
       jobRunning: false,
       jobMode: 'run', // 'run' | 'inline_backup'
       jobDone: false,
@@ -2304,6 +2305,29 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           txt.textContent = '原厂备份已就绪！现在按下方 3 步让平板进入 9008（亮绿灯后自动解锁「下一步」）。';
           dot.textContent = '3';
           nextBlockReason = '等待平板进入 9008 模式…';
+        }} else if (!unlocked && app.oemResign && app.oemResign.needed && app.mode === 'pc_install') {{
+          stepReady = false;
+          txt.textContent = '检测到 ZUXOS .259 / .358 联想正式签名：绿锁模式暂不支持电脑端离线全量组装，请点右侧「一键切换到平板 3K 触控安装器」（自动免降级完成）。';
+          dot.textContent = '!';
+          app.coachActionKind = 'switch_tablet_installer';
+          actBtn.textContent = '一键切换到平板 3K 触控安装器';
+          actBtn.disabled = false;
+          actBtn.classList.remove('hidden');
+          nextBlockReason = '绿锁 .259/.358 请改用平板 3K 触控安装器';
+        }} else if (!unlocked && app.oemResign && app.oemResign.needed && !app.oemResign.abl_ok) {{
+          const ablVal = $('inp-testkey-abl') ? $('inp-testkey-abl').value.trim() : '';
+          const ablLower = ablVal.toLowerCase();
+          const pickedFirehose = Boolean(
+            ablVal && ((fhVal && ablVal === fhVal) || ablLower.includes('firehose') || ablLower.includes('devprg'))
+          );
+          stepReady = false;
+          dot.textContent = '!';
+          txt.textContent = pickedFirehose
+            ? '选重了 9008 引导文件（prog_firehose_ddr.elf）！请在下方改选旧版 .073/.096/.138 的约 1 MB 绿锁 abl.elf / abl.img。'
+            : (app.oemResign.abl_msg
+                ? ('免降级签名链未就绪：' + app.oemResign.abl_msg)
+                : '检测到 ZUXOS .259 / .358 联想签名：请先在下方选取旧版 1 MB 绿锁 abl.elf（核验通过后自动亮绿灯）。');
+          nextBlockReason = pickedFirehose ? '请改选旧版 1 MB abl.elf（勿选 Firehose）' : '请先选取并核验旧版 1 MB 绿锁 abl.elf';
         }} else {{
           stepReady = true;
           txt.textContent = unlocked
@@ -2862,6 +2886,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             const ct = res.boot.content;
             if (ct) {{
               lines.push(`引导内核体检：${{ct.label}}`);
+              if (ct.likely_rooted) {{
+                hasWarn = true;
+                lines.push(`Root / Ramdisk 提示：${{ct.advice}}`);
+              }}
               if (!ct.has_android_kernel) {{
                 hasWarn = true;
                 hasHighRisk = true;
@@ -2885,6 +2913,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           }} else {{ hasWarn = true; hasHighRisk = true; lines.push(`引导文件异常：${{res.boot.error}}`); }}
         }}
         const oemCard = $('oem-resign-card');
+        app.oemResign = (res && res.oem_resign) ? res.oem_resign : null;
         if (oemCard) {{
           const oem = res.oem_resign;
           const showOem = Boolean(oem && oem.needed && !$('chk-unlocked-bl').checked);
@@ -2894,7 +2923,20 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
             if (oem.testkey_abl && !$('inp-testkey-abl').value.trim()) $('inp-testkey-abl').value = oem.testkey_abl;
             const st = $('oem-abl-status');
             if (st) {{
-              if (oem.abl_ok) {{
+              if (app.mode === 'pc_install') {{
+                st.style.color = 'var(--red)';
+                st.innerHTML = '✗ 电脑端全量离线组装（绿锁）暂不支持 .259/.358 自动重签，请切换「平板 3K 触控安装器」完成免降级安装。' +
+                  ' <button type="button" class="btn primary sm" id="btn-switch-tablet-installer" style="margin-left:6px;">一键切换到平板 3K 触控安装器</button>';
+                const swBtn = $('btn-switch-tablet-installer');
+                if (swBtn) {{
+                  swBtn.addEventListener('click', () => {{
+                    app.mode = 'tablet_installer';
+                    goStepIndex(1);
+                    inspectSelectedFiles();
+                  }});
+                }}
+                hasWarn = true;
+              }} else if (oem.abl_ok) {{
                 st.style.color = 'var(--green)';
                 st.textContent = '✓ ' + oem.abl_msg + ' — 现在可直接点右下角「下一步」执行免降级 6 秒刷入！';
               }} else if (oem.abl_msg) {{
@@ -3326,7 +3368,23 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     }});
     ['inp-stock-boot', 'inp-gpt0', 'inp-gpt0-bak', 'inp-gpt4', 'inp-fw-dir', 'inp-upd-fw', 'inp-upd-disk', 'inp-upd-inv', 'inp-testkey-abl', 'inp-stock-vbmeta'].forEach((id) => {{
       if (!$(id)) return;
-      $(id).addEventListener('input', updateCoachBanners);
+      $(id).addEventListener('input', () => {{
+        if (id === 'inp-stock-boot' && !$(id).value.trim()) app.oemResign = null;
+        if (id === 'inp-testkey-abl' && app.oemResign) {{
+          const v = $(id).value.trim();
+          const fh = $('inp-firehose') ? $('inp-firehose').value.trim() : '';
+          const vl = v.toLowerCase();
+          if (v && ((fh && v === fh) || vl.includes('firehose') || vl.includes('devprg'))) {{
+            app.oemResign = Object.assign({{}}, app.oemResign, {{
+              abl_ok: false,
+              abl_msg: '你选成了 9008 引导文件（prog_firehose_ddr.elf）！这里需要选旧版 .073/.096/.138 的约 1 MB 绿锁 abl.elf / abl.img。',
+            }});
+            const st = $('oem-abl-status');
+            if (st) {{ st.style.color = 'var(--red)'; st.textContent = '✗ ' + app.oemResign.abl_msg; }}
+          }}
+        }}
+        updateCoachBanners();
+      }});
       $(id).addEventListener('change', () => {{
         updateCoachBanners();
         if (['inp-gpt0', 'inp-gpt0-bak', 'inp-gpt4', 'inp-stock-boot', 'inp-fw-dir', 'inp-testkey-abl', 'inp-stock-vbmeta'].includes(id)) {{
@@ -3478,6 +3536,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
     $('btn-coach-action').addEventListener('click', () => {{
       if (app.coachActionKind === 'install_drv') {{
         runInstallWinDriver();
+      }} else if (app.coachActionKind === 'switch_tablet_installer') {{
+        app.mode = 'tablet_installer';
+        goStepIndex(1);
+        inspectSelectedFiles();
       }} else {{
         launchBackup();
       }}

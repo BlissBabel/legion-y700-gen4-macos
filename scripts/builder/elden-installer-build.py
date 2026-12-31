@@ -326,6 +326,10 @@ if grep -q 'androidboot\\.' /proc/cmdline; then
 else
     tr -d '\\000' </proc/device-tree/chosen/erhai,abl-bootargs >/run/erhai/abl-cmdline 2>/dev/null || :
 fi
+if [ -r /proc/bootconfig ] && [ -s /proc/bootconfig ]; then
+    printf '\\n' >>/run/erhai/abl-cmdline
+    cat /proc/bootconfig >>/run/erhai/abl-cmdline 2>/dev/null || :
+fi
 
 # Wait for UFS storage (sda + sde) and USB controller
 i=0

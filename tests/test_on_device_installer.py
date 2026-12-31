@@ -1656,12 +1656,13 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
 
         server = _load("elden_setup_server", "scripts/installer/elden_setup_server.py")
         srv = server.EldenSetupServer(lambda line: None, async_net=False)
-        for slot, marked, warning in (("a", False, True), ("a", True, False), ("b", False, False)):
+        for slot, marked, warning in (("a", False, True), ("a", True, False), ("b", False, True), ("b", True, False)):
             result = {"slot": slot, "slot_marked": marked}
             with mock.patch.object(server.engine, "run_on_device_install", return_value=result):
                 srv._run_install()
             self.assertEqual(srv.current()["slot_warning"], warning)
             self.assertEqual(srv.current()["reboot_s"], 0 if warning else 10)
+            self.assertIn("fastboot -w", srv.current().get("recovery_hint", ""))
 
     def test_pitfall78_on_device_engine_holds_session_during_install(self) -> None:
         """Pitfall #78: installer_session_hold() must create /run/elden-installer-busy, heartbeat
@@ -3052,6 +3053,250 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
                 _write_recovery_hdr("recovery_a", header_version=4, kernel_size=0)
                 ENG._prepare_multiboot(cfg, hydrated, ("android", "macos"), android_boot, None, root / "out2.img", True)
             self.assertEqual(seen_flags, [False, True])
+
+    def test_p0_1_embedded_android_seed_idempotent_reextract_and_lz4_root_detection(self) -> None:
+        """P0-1 & P1-3: Re-flashing an elden_installer preserves ELDENSD1 seed; LZ4 & rooted boot.img detected."""
+        import struct
+        import elden_boot_image as ebi
+        from elden_wizard.backup import classify_boot_image_content
+        from _gpt_fixtures import make_synthetic_android_v4_boot
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stock_bytes, _ = make_synthetic_android_v4_boot()
+            stock_p = root / "stock_boot_a.img"
+            stock_p.write_bytes(stock_bytes)
+
+            inst_hdr = bytearray(4096)
+            inst_k = b"\x00" * 56 + b"ARMd" + b"\x00" * 4036
+            struct.pack_into("<8sIIII", inst_hdr, 0, b"ANDROID!", len(inst_k), 0, 0, 1584)
+            struct.pack_into("<I", inst_hdr, 40, 4)
+            inst_hdr[44 : 44 + len(b"erhai.installer=1")] = b"erhai.installer=1"
+            inst_payload = bytes(inst_hdr) + inst_k
+
+            # Pass 1: pack stock Android seed into installer
+            bound1, meta1 = ebi.prepare_installer_with_embedded_android_seed(
+                inst_payload, stock_p, "a", partition_bytes=2 << 20
+            )
+            self.assertIsNotNone(bound1)
+            inst_img = root / "elden-installer-seeded.img"
+            buf = bytearray(2 << 20)
+            buf[: len(bound1)] = bound1
+            buf[meta1["offset"] : meta1["offset"] + len(meta1["container"])] = meta1["container"]
+            inst_img.write_bytes(bytes(buf))
+
+            cls = classify_boot_image_content(inst_img)
+            self.assertEqual(cls["kind"], "elden_installer")
+            self.assertTrue(cls["has_embedded_android_seed"])
+            self.assertTrue(cls["has_android_kernel"])
+
+            # Pass 2: re-flashing using the already-seeded installer as stock_boot must idempotently inherit seed
+            extracted = ebi.extract_stock_android_gki_v4_payload(inst_img, expected_slot="a")
+            self.assertIsNotNone(extracted)
+            bound2, meta2 = ebi.prepare_installer_with_embedded_android_seed(
+                inst_payload, inst_img, "a", partition_bytes=2 << 20
+            )
+            self.assertEqual(meta2["uncompressed_sha256"], meta1["uncompressed_sha256"])
+            self.assertIn(b"elden.seed=v1:a:", bound2[44:1580])
+
+            # LZ4-legacy compressed kernel + non-zero Magisk ramdisk must classify as stock_android + likely_rooted
+            raw_k = bytearray(8192)
+            raw_k[56:60] = b"ARMd"
+            # Encode raw_k as a valid LZ4 legacy literal-only block (token 0xF0 + extended literal length)
+            rem = len(raw_k) - 15
+            lz4_blk = bytearray([0xF0])
+            while rem >= 255:
+                lz4_blk.append(255)
+                rem -= 255
+            lz4_blk.append(rem)
+            lz4_blk.extend(raw_k)
+            lz4_stream = ebi.LZ4_LEGACY_MAGIC + struct.pack("<I", len(lz4_blk)) + bytes(lz4_blk)
+            rd = b"initramfs-magisk-overlay" + b"\x00" * 100
+            hdr_r = bytearray(4096)
+            struct.pack_into("<8sIIII", hdr_r, 0, b"ANDROID!", len(lz4_stream), len(rd), 0, 1584)
+            struct.pack_into("<I", hdr_r, 40, 4)
+            k_pad = lz4_stream + b"\x00" * (ebi._align_up(len(lz4_stream)) - len(lz4_stream))
+            rd_pad = rd + b"\x00" * (ebi._align_up(len(rd)) - len(rd))
+            rooted_p = root / "rooted_lz4_boot.img"
+            rooted_p.write_bytes(bytes(hdr_r) + k_pad + rd_pad)
+
+            cls_r = classify_boot_image_content(rooted_p)
+            self.assertEqual(cls_r["kind"], "stock_android")
+            self.assertEqual(cls_r["kernel_compression"], "lz4")
+            self.assertTrue(cls_r["likely_rooted"])
+            self.assertIn("android-boot.img", cls_r["advice"])
+
+    def test_p0_2_mark_lun4_slot_b_successful_direct(self) -> None:
+        """P0-2: Active slot B must be marked successful (0x7F) in both LUN4 GPT copies with CRC & readback."""
+        import os
+        import struct
+        import zlib
+        import elden_gpt_carve as gpt
+
+        sector = 4096
+        total_sectors = 65536  # sparse 256 MiB LUN4 disk (realistic 96 MiB boot_a + boot_b)
+        ent_count = 128
+        ent_size = 128
+        ent_sectors = (ent_count * ent_size) // sector  # 4 sectors
+        pri_ent_lba = 2
+        bak_ent_lba = total_sectors - 1 - ent_sectors
+        bak_hdr_lba = total_sectors - 1
+
+        def _write_lun4(path: Path, a_byte: int, b_byte: int) -> None:
+            entries = bytearray(ent_count * ent_size)
+            for idx, (name, first, last, sbyte) in enumerate((
+                ("boot_a", 1000, 1000 + 24576 - 1, a_byte),
+                ("boot_b", 30000, 30000 + 24576 - 1, b_byte),
+            )):
+                attrs = (sbyte & 0xFF) << 48
+                struct.pack_into(
+                    "<16s16sQQQ72s",
+                    entries,
+                    idx * ent_size,
+                    b"\x11" * 16,
+                    bytes([idx + 1]) * 16,
+                    first,
+                    last,
+                    attrs,
+                    name.encode("utf-16-le").ljust(72, b"\x00"),
+                )
+            ent_crc = zlib.crc32(entries) & 0xFFFFFFFF
+            with path.open("wb") as f:
+                f.truncate(total_sectors * sector)
+                for cur_lba, other_lba, e_lba in ((1, bak_hdr_lba, pri_ent_lba), (bak_hdr_lba, 1, bak_ent_lba)):
+                    hdr = bytearray(sector)
+                    struct.pack_into(
+                        "<8sIIIIQQQQ16sQIII",
+                        hdr,
+                        0,
+                        b"EFI PART",
+                        0x00010000,
+                        92,
+                        0,
+                        0,
+                        cur_lba,
+                        other_lba,
+                        6,
+                        bak_ent_lba - 1,
+                        b"\x22" * 16,
+                        e_lba,
+                        ent_count,
+                        ent_size,
+                        ent_crc,
+                    )
+                    hcrc = zlib.crc32(hdr[:16] + b"\x00\x00\x00\x00" + hdr[20:92]) & 0xFFFFFFFF
+                    struct.pack_into("<I", hdr, 16, hcrc)
+                    f.seek(cur_lba * sector)
+                    f.write(hdr)
+                    f.seek(e_lba * sector)
+                    f.write(entries)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lun4 = root / "sde.img"
+            _write_lun4(lun4, a_byte=0x00, b_byte=0x3F)
+            bak_dir = root / "esp-bak"
+
+            ok = TAB.mark_boot_slot_successful("b", root / "esp", root, lun4_dev=lun4, backup_dir=bak_dir)
+            self.assertTrue(ok)
+            self.assertTrue((bak_dir / "lun4-primary-hdr-lba1.bin").is_file())
+            self.assertTrue((bak_dir / f"lun4-backup-hdr-lba{bak_hdr_lba}.bin").is_file())
+
+            # Verify both primary and backup GPT copies now mark boot_b = 0x7F with valid CRCs
+            entries_after = gpt.read_lun4_entries(lun4)
+            st = gpt.boot_slot_status(entries_after)
+            self.assertTrue(st["boot_b"]["active"])
+            self.assertTrue(st["boot_b"]["successful"])
+            self.assertEqual((entries_after["boot_b"][2] >> 48) & 0xFF, 0x7F)
+            # Backup header & entries CRC check via internal reader
+            fd = os.open(str(lun4), os.O_RDONLY)
+            try:
+                _ph, pe, _pf = TAB._read_gpt_copy(fd, 1, sector)
+                _bh, be, _bf = TAB._read_gpt_copy(fd, bak_hdr_lba, sector)
+                self.assertEqual(pe, be)
+            finally:
+                os.close(fd)
+
+            # Second call is idempotent
+            self.assertTrue(TAB.mark_boot_slot_successful("b", root / "esp", root, lun4_dev=lun4))
+
+            # Inactive slot B must fail closed (returns False via wrapper, leaves GPT untouched)
+            lun4_bad = root / "sde_inactive_b.img"
+            _write_lun4(lun4_bad, a_byte=0x7F, b_byte=0x00)
+            with lun4_bad.open("rb") as fb:
+                pri_before = fb.read(6 * sector)
+            with mock.patch.object(sys, "stderr"):
+                self.assertFalse(TAB.mark_boot_slot_successful("b", root / "esp", root, lun4_dev=lun4_bad))
+            with lun4_bad.open("rb") as fb:
+                self.assertEqual(fb.read(6 * sector), pri_before)
+
+    def test_p1_1_unlocked_avb_marker_and_bootconfig_capture(self) -> None:
+        """P1-1: Unlocked installer stamps com.elden.bl_mode=unlocked and init captures /proc/bootconfig."""
+        import struct
+        import tomllib
+        prep = _load("elden_installer_prep_p11", "scripts/elden-installer-prep.py")
+        bs = _load("elden_boot_source_p11", "scripts/installer/elden_boot_source.py")
+
+        init_sh = BLD.generate_elden_init_script()
+        self.assertIn("/proc/bootconfig", init_sh)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            inst_hdr = bytearray(4096)
+            inst_k = b"\x00" * 56 + b"ARMd" + b"\x00" * 4036
+            struct.pack_into("<8sIIII", inst_hdr, 0, b"ANDROID!", len(inst_k), 0, 0, 1584)
+            struct.pack_into("<I", inst_hdr, 40, 4)
+            inst_hdr[44 : 44 + len(b"erhai.installer=1")] = b"erhai.installer=1"
+            inst_p = root / "elden-installer.img"
+            inst_p.write_bytes(bytes(inst_hdr) + inst_k)
+
+            cfg = tomllib.loads((REPO_ROOT / "config/elden_config.toml").read_text(encoding="utf-8"))
+            res = prep.prepare_unlocked_bl_installer(
+                inst_p,
+                root / "out",
+                cfg=cfg,
+                image_only=True,
+            )
+            self.assertEqual(res["props"].get("com.elden.bl_mode"), "unlocked")
+            # Even with empty cmdline and valid AOSP-signed image (passed=True), probe detects unlocked=True
+            empty_cmd = root / "empty-cmdline"
+            empty_cmd.write_text("console=tty0\n", encoding="utf-8")
+            self.assertTrue(
+                bs.detect_bootloader_unlocked(
+                    empty_cmd,
+                    boot_dev=Path(res["signed_image"]),
+                    probe_boot_dev=True,
+                )
+            )
+
+    def test_p1_3_and_p2_2_third_party_gpt_and_battery_hints(self) -> None:
+        """P1-3 & P2-2: Clear Chinese guidance for third-party LUN4 GPT anomalies and low-battery charger bypass."""
+        import elden_gpt_carve as gpt
+
+        # All-zero LUN4 slot attributes -> plain-language third-party ROM hint
+        zero_entries = {"boot_a": (1000, 1000 + 24575, 0), "boot_b": (30000, 30000 + 24575, 0)}
+        with self.assertRaisesRegex(ValueError, "第三方移植包"):
+            gpt.active_boot_slot(zero_entries)
+
+        # 64 MiB boot_a -> mentions 96 MiB and third-party LUN4 hint
+        small_entries = {"boot_a": (1000, 1000 + 16383, 0x7F << 48), "boot_b": (30000, 30000 + 24575, 0)}
+        with self.assertRaisesRegex(ValueError, "96 MiB"):
+            gpt.check_install_slot(small_entries, "a")
+
+        # Low battery message clearly explains plugging charger bypasses 50% wait
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = ENG.EngineConfig(
+                work_root=root,
+                power_sysfs=root / "pwr",
+                elden_repo=REPO_ROOT,
+                slot="a",
+                dry_run=True,
+            )
+            fake_pwr = TAB.PowerStatus(battery_pct=22, charger_online=False)
+            with mock.patch.object(TAB, "read_linux_power_status", return_value=fake_pwr):
+                with self.assertRaisesRegex(RuntimeError, "插上充电器即可立即开始"):
+                    ENG.run_on_device_install(cfg)
 
 
 if __name__ == "__main__":

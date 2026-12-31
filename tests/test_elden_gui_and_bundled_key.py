@@ -1704,6 +1704,24 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertIn("scripts/verify_release.py", wf_txt)
         self.assertIn("--gpt4", wf_txt)
 
+    def test_p1_2_and_p2_2_gui_oem_step2_gate_and_recovery_fastboot_hint(self) -> None:
+        """P1-2 & P2-2: Step 2 must block false-green on .259/.358 missing abl.elf, offer pc_install switch,
+        guard abl.elf vs Firehose collision, and show Android 17 fastboot -w recovery fallback."""
+        import gui_assets
+
+        html = gui_assets.render_gui_html(session_token="test-token", release_tag="v1.0.6-elden")
+        # Step 2 gate caches oemResign and blocks false green when needed && !abl_ok
+        self.assertIn("oemResign: null", html)
+        self.assertIn("app.oemResign && app.oemResign.needed && !app.oemResign.abl_ok", html)
+        # pc_install on .259/.358 offers 1-click switch to tablet_installer right at Step 2
+        self.assertIn("switch_tablet_installer", html)
+        self.assertIn("btn-switch-tablet-installer", html)
+        # Client-side abl.elf vs Firehose foolproofing
+        self.assertIn("pickedFirehose", html)
+        # P2-2 Android 17 / ZUXOS Recovery fastboot -w fallback guidance
+        self.assertIn("fastboot -w", html)
+        self.assertIn("2.5.10.038", html)
+
 
 if __name__ == "__main__":
     unittest.main()

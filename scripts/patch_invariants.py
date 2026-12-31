@@ -1148,5 +1148,11 @@ def check_policy_no_kernel_dw_force_idle_patch(patch_text: str) -> list[str]:
         errors.append(
             "POLICY DISPLAY-SLEEP GUARD: Sm8750Policy.cpp missing sm8750-policy-display-sleep-seq userspace handoff (Pitfall #152)"
         )
+    for tok in ("__ZN14IOPMrootDomain15reportUserInputEv", "iopmRootDomainReportUserInput(root)"):
+        if tok not in pol_added:
+            errors.append(
+                f"POLICY DARKWAKE WAKE GUARD: Sm8750Policy.cpp missing '{tok}' "
+                "(required so DarkWake promotes to FullWake on power-key wake even when UserIsActive/PreventSystemSleep is held)"
+            )
     return errors
 

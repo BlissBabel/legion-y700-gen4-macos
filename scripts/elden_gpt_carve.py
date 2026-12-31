@@ -322,6 +322,11 @@ def _validate_ranges(partitions: list[dict], first: int, last: int) -> None:
             raise ValueError(f"分区名称为空或重复：{name!r}")
         seen.add(name)
         if not first <= part["first_lba"] <= part["last_lba"] <= last:
+            if name == "userdata":
+                raise ValueError(
+                    "userdata 分区范围超出可用空间（常见于第三方线刷包刷完未进安卓自动展开 userdata）；"
+                    "可先在向导首页使用「清理脏分区表」一键重建标准 sda16 原厂分区，或先进安卓开机一次再重新备份。"
+                )
             raise ValueError(f"{name} 分区范围超出可用空间")
         if previous and part["first_lba"] <= previous["last_lba"]:
             raise PartitionOverlap(f"{previous['name']} 与 {name} 分区重叠")
@@ -658,7 +663,11 @@ def active_boot_slot(entries: dict[str, tuple[int, int, int]]) -> str:
         if priorities["boot_a"] != priorities["boot_b"]:
             return max(priorities, key=priorities.get)[-1]
     detail = ", ".join(f"{name}=0x{entries[name][2] >> 48 & 255:02x}" for name in slots)
-    raise ValueError(f"Cannot determine active boot slot from LUN4 GPT ({detail})")
+    raise ValueError(
+        f"Cannot determine active boot slot from LUN4 GPT ({detail}) — "
+        "无法识别当前活动槽位（常见于第三方移植包写入自定义 gpt_main4 导致槽位属性位全零）；"
+        "请先刷回原厂 LUN4 分区表或在 Fastboot 确认当前活动槽位。"
+    )
 
 
 def check_install_slot(entries: dict[str, tuple[int, int, int]], slot: str) -> None:
@@ -667,7 +676,10 @@ def check_install_slot(entries: dict[str, tuple[int, int, int]], slot: str) -> N
         raise ValueError(f"分区表当前为 {active.upper()} 槽，选择的是 {slot.upper()} 槽。请重新读取本机备份并核对槽位。")
     first, last, _ = entries[f"boot_{slot}"]
     if last - first + 1 != 24576:
-        raise ValueError(f"boot_{slot} 分区大小异常")
+        raise ValueError(
+            f"boot_{slot} 分区大小异常（当前 {(last - first + 1) * SECTOR_SIZE // (1 << 20)} MiB，预期 96 MiB；"
+            "常见于第三方移植包篡改了 LUN4 分区表，请先刷回原厂 gpt_main4 后重试）"
+        )
 
 
 def detect_active_boot_slot_from_gpt4(gpt4: Path, *, sector_bytes: int = SECTOR_SIZE) -> str:
@@ -692,7 +704,10 @@ def resolve_lun4_boot_geometry(
             raise ValueError(f"Partition '{label}' not found in LUN4 GPT {gpt4_path}")
         first, last, _ = entries[label]
         if last - first + 1 != 24576:
-            raise ValueError(f"{label} 分区大小异常")
+            raise ValueError(
+                f"{label} 分区大小异常（当前 {(last - first + 1) * SECTOR_SIZE // (1 << 20)} MiB，预期 96 MiB；"
+                "常见于第三方移植包篡改了 LUN4 分区表，请先刷回原厂 gpt_main4 后重试）"
+            )
         return {"label": label, "lun": 4, "start_sector": first, "num_sectors": last - first + 1}
     if rawprogram4_path is not None:
         root = ET.parse(rawprogram4_path).getroot()

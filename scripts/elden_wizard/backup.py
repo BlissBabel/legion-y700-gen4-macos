@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 from typing import Any
 
 import elden_gpt_carve as gpt
-from elden_boot_image import boot_image_kind
+from elden_boot_image import boot_image_kind, inspect_boot_kernel_details
 from .console import run_cmd
 from .firehose import stage_firehose_for_qdl
 from .keys import AOSP_TESTKEY_PUB_SHA1
@@ -104,11 +104,16 @@ def require_locked_bl_stock_boot_route(
 def classify_boot_image_content(boot_path: Path) -> dict[str, Any]:
     """Explain which installation paths can use this backup."""
     try:
-        kind = boot_image_kind(boot_path)
+        details = inspect_boot_kernel_details(boot_path)
+        kind = details["kind"]
     except OSError as exc:
         return {
             "kind": "invalid",
             "has_android_kernel": False,
+            "has_embedded_android_seed": False,
+            "likely_rooted": False,
+            "ramdisk_size": 0,
+            "kernel_compression": "unknown",
             "label": "无法读取引导文件",
             "advice": str(exc),
         }
@@ -121,9 +126,24 @@ def classify_boot_image_content(boot_path: Path) -> dict[str, Any]:
         "stock_android": ("安卓引导镜像", "可用于单系统、安卓和 macOS 双系统或三系统安装。"),
     }
     label, advice = labels[kind]
+    has_embedded_seed = bool(details.get("has_embedded_android_seed"))
+    likely_rooted = bool(details.get("likely_rooted_or_patched"))
+    if kind == "elden_installer" and has_embedded_seed:
+        label = "平板触控安装器（内含原厂安卓内核）"
+        advice = "二次重刷时会自动继承其中已随身打包的原厂安卓内核，不会丢失安卓启动能力。"
+    elif kind == "stock_android" and likely_rooted:
+        label = "安卓引导镜像（含自定义 ramdisk / Root 补丁）"
+        advice = (
+            "检测到该 boot.img 含有自定义 ramdisk 或 Root 补丁（如 Magisk / KernelSU / APatch）。"
+            "建议优先使用同 ROM 未修补原版 boot.img 安装双系统，装好后再对 ESP 内的 android-boot.img 打 Root 补丁。"
+        )
     return {
         "kind": kind,
-        "has_android_kernel": kind in ("stock_android", "multiboot_with_android"),
+        "has_android_kernel": kind in ("stock_android", "multiboot_with_android") or has_embedded_seed,
+        "has_embedded_android_seed": has_embedded_seed,
+        "likely_rooted": likely_rooted,
+        "ramdisk_size": int(details.get("ramdisk_size", 0)),
+        "kernel_compression": str(details.get("kernel_compression", "unknown")),
         "label": label,
         "advice": advice,
     }
