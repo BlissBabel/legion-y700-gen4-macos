@@ -277,9 +277,81 @@ do {
     assert(!absentCtrl.lastSyncSucceeded && !absentCtrl.dispatched)
     let cfgDefault = try! JSONDecoder().decode(RefreshConfig.self, from: Data("{}".utf8))
     assert(cfgDefault.wifi_low_latency == false)
+    assert(cfgDefault.resolvedWifiLowLatencyMode == .auto)
     let cfgEnabled = try! JSONDecoder().decode(RefreshConfig.self, from: Data(#"{"wifi_low_latency":true}"#.utf8))
     assert(cfgEnabled.wifi_low_latency == true)
+    assert(cfgEnabled.resolvedWifiLowLatencyMode == .on)
+    let cfgExplicitOff = try! JSONDecoder().decode(RefreshConfig.self, from: Data(#"{"wifi_low_latency_mode":"off"}"#.utf8))
+    assert(cfgExplicitOff.resolvedWifiLowLatencyMode == .off)
+    let cfgExplicitAuto = try! JSONDecoder().decode(RefreshConfig.self, from: Data(#"{"wifi_low_latency":true,"wifi_low_latency_mode":"auto"}"#.utf8))
+    assert(cfgExplicitAuto.resolvedWifiLowLatencyMode == .auto)
     print("PASS WifiLowLatencyController enable/disable/manual-preserve/exit-restore/config-decode")
+}
+
+// WifiLowLatencyPolicy: adaptive AC/performance/game/active-traffic switching with 20 s quiet hold hysteresis.
+do {
+    var pol = WifiLowLatencyPolicy()
+    let c0 = NetTrafficCounters(packets: 1000, bytes: 100_000)
+    // Display off or low power always drops to power-save in auto mode.
+    assert(!pol.evaluate(mode: .auto, displayOn: false, lowPower: false, plugged: true, preset: .performance, isGame: true, counters: c0, now: 0).desired)
+    assert(!pol.evaluate(mode: .auto, displayOn: true, lowPower: true, plugged: true, preset: .performance, isGame: true, counters: c0, now: 2).desired)
+    // Plugged / performance / game immediately enable low-latency in auto mode.
+    assert(pol.evaluate(mode: .auto, displayOn: true, lowPower: false, plugged: true, preset: .balanced, isGame: false, counters: c0, now: 4).desired)
+    assert(pol.evaluate(mode: .auto, displayOn: true, lowPower: false, plugged: false, preset: .performance, isGame: false, counters: c0, now: 6).desired)
+    assert(pol.evaluate(mode: .auto, displayOn: true, lowPower: false, plugged: false, preset: .balanced, isGame: true, counters: c0, now: 8).desired)
+    // Battery + balanced + quiet traffic stays in power-save.
+    let c1 = NetTrafficCounters(packets: 1004, bytes: 101_000)
+    assert(!pol.evaluate(mode: .auto, displayOn: true, lowPower: false, plugged: false, preset: .balanced, isGame: false, counters: c1, now: 10).desired)
+    // Burst of 30 packets in 2 s (15 pps >= 12 pps) triggers adaptive low-latency.
+    let c2 = NetTrafficCounters(packets: 1034, bytes: 110_000)
+    assert(pol.evaluate(mode: .auto, displayOn: true, lowPower: false, plugged: false, preset: .balanced, isGame: false, counters: c2, now: 12).desired)
+    // Quiet for 18 s (< 20 s hold) keeps low-latency active (no WMI thrash).
+    let c3 = NetTrafficCounters(packets: 1036, bytes: 111_000)
+    assert(pol.evaluate(mode: .auto, displayOn: true, lowPower: false, plugged: false, preset: .balanced, isGame: false, counters: c3, now: 14).desired)
+    let c4 = NetTrafficCounters(packets: 1038, bytes: 112_000)
+    assert(pol.evaluate(mode: .auto, displayOn: true, lowPower: false, plugged: false, preset: .balanced, isGame: false, counters: c4, now: 32).desired)
+    // Once quiet >= 20 s (14 -> 34), smoothly returns to power-save.
+    let c5 = NetTrafficCounters(packets: 1040, bytes: 113_000)
+    assert(!pol.evaluate(mode: .auto, displayOn: true, lowPower: false, plugged: false, preset: .balanced, isGame: false, counters: c5, now: 34).desired)
+    // Explicit on/off overrides.
+    assert(pol.evaluate(mode: .on, displayOn: false, lowPower: true, plugged: false, preset: .eco, isGame: false, counters: c5, now: 36).desired)
+    assert(!pol.evaluate(mode: .off, displayOn: true, lowPower: false, plugged: true, preset: .performance, isGame: true, counters: c5, now: 38).desired)
+    print("PASS WifiLowLatencyPolicy adaptive AC/perf/game/traffic + 20s quiet hysteresis")
+}
+
+// ExperimentalSysctlController: allowlisted probe, EBUSY surfacing, and exit restore.
+do {
+    var sysctls: [String: Int32] = [
+        "machdep.sm8750_dpu_ext_vig": 1,
+        "machdep.sm8750_dpu_yuv": 0,
+    ]
+    var busyOnYuvDisable = false
+    var ctrl = ExperimentalSysctlController()
+    var cfg = RefreshConfig()
+    ctrl.sync(config: cfg, read: { sysctls[$0] }, write: { k, v in sysctls[k] = v; return 0 })
+    assert(ctrl.states["dpu_ext_vig"]?.available == true && ctrl.states["dpu_ext_vig"]?.enabled == true)
+    assert(ctrl.states["dpu_yuv"]?.available == true && ctrl.states["dpu_yuv"]?.enabled == false)
+    assert(ctrl.states["wifi_tso"]?.available == false && ctrl.states["wifi_lro"]?.available == false)
+
+    cfg.dpu_yuv = true
+    ctrl.sync(config: cfg, read: { sysctls[$0] }, write: { k, v in sysctls[k] = v; return 0 })
+    assert(sysctls["machdep.sm8750_dpu_yuv"] == 1 && ctrl.states["dpu_yuv"]?.enabled == true && ctrl.states["dpu_yuv"]?.ok == true)
+
+    // EBUSY while disabling active NV12 scanout must surface busy=true without claiming disabled.
+    busyOnYuvDisable = true
+    cfg.dpu_yuv = false
+    ctrl.sync(config: cfg, read: { sysctls[$0] }, write: { k, v in
+        if k == "machdep.sm8750_dpu_yuv" && v == 0 && busyOnYuvDisable { return EBUSY }
+        sysctls[k] = v
+        return 0
+    })
+    assert(ctrl.states["dpu_yuv"]?.busy == true && ctrl.states["dpu_yuv"]?.ok == false && ctrl.states["dpu_yuv"]?.enabled == true)
+
+    // Daemon exit restores managed experimental toggles (dpu_yuv back to 0) while leaving dpu_ext_vig alone.
+    busyOnYuvDisable = false
+    ctrl.restoreOnExit(read: { sysctls[$0] }, write: { k, v in sysctls[k] = v; return 0 })
+    assert(sysctls["machdep.sm8750_dpu_yuv"] == 0 && sysctls["machdep.sm8750_dpu_ext_vig"] == 1)
+    print("PASS ExperimentalSysctlController allowlist/absent-probe/EBUSY/exit-restore")
 }
 TEST
 swiftc "$tmp/main.swift" -o "$tmp/profiles"

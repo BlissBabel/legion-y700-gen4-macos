@@ -971,8 +971,11 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
     def test_adaptive_refresh_vsync_sync_and_shared_config_invariants(self) -> None:
         """Pitfall #29: enforce non-atomic sticky /Users/Shared config write and v0.17.0 DPU timing bridge."""
         status_swift = (REPO_ROOT / "tools/EldenStatus/EldenStatus.swift").read_text()
+        sleep_policy_swift = (REPO_ROOT / "tools/EldenStatus/SleepPolicy.swift").read_text()
         self.assertIn("/Users/Shared/elden-refresh.json", status_swift)
         self.assertNotIn('write(to: url, options: .atomic)', status_swift)
+        self.assertIn("/Users/Shared/elden-sleep.json", sleep_policy_swift)
+        self.assertNotIn('options: .atomic', sleep_policy_swift)
         dpu_cpp = self._file_section("drivers/soc/display/Sm8750Dpu/DpuFlip.cpp")
         self.assertIn("sm8750_dpu_mode", dpu_cpp)
 

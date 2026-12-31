@@ -6,12 +6,26 @@
 
 import Foundation
 import IOKit
+import Darwin
 
 private let kConfigPath        = "/Users/Shared/elden-refresh.json"
 private let kHintPath          = "/Users/Shared/elden-refresh-hint.json"
 private let kStatePath         = "/Users/Shared/elden-refresh-state.json"
 private let kWsGlobalPlistPath = "/Library/Preferences/com.apple.windowserver.displays.plist"
 private let kWsDisplayDomain   = "com.apple.windowserver.displays" as CFString
+
+enum WifiLowLatencyMode: String, Codable, Equatable {
+    case auto
+    case on
+    case off
+}
+
+struct ExperimentalToggleState: Codable, Equatable {
+    var available: Bool
+    var enabled: Bool
+    var busy: Bool
+    var ok: Bool
+}
 
 struct RefreshConfig: Codable {
     var mode: String = "auto"         // "auto" | "60" | "90" | "120" | "144" | "165"
@@ -24,13 +38,22 @@ struct RefreshConfig: Codable {
     var low_power_hz: Int = 60        // Hz when Low Power Mode is active or battery <= 20%
     var thermal_cap: Bool = true      // step down auto Hz under sustained thermal pressure (saves 0.9-1.7 W)
     var battery_smart: Bool = true    // unplugged adaptive ceiling (<=40%) & faster idle drop
-    var wifi_low_latency: Bool = false // request disabling WCN7851 DTIM power-save (machdep.sm8750_wifi_ps=0) for low-jitter LAN/remote desktop
+    var wifi_low_latency: Bool = false // legacy bool preserved for backwards compatibility
+    var wifi_low_latency_mode: String = WifiLowLatencyMode.auto.rawValue // "auto" | "on" | "off"
+    var dpu_ext_vig: Bool? = nil      // optional override for machdep.sm8750_dpu_ext_vig
+    var dpu_yuv: Bool? = nil          // optional override for machdep.sm8750_dpu_yuv
+    var wifi_tso: Bool? = nil         // optional override for machdep.sm8750_wifi_tso
+    var wifi_lro: Bool? = nil         // optional override for machdep.sm8750_wifi_lro
     var game_apps: [String] = [
         "steam", "moonlight", "dolphin", "ppsspp", "retroarch", "pcsx2",
         "crossover", "whisky", "minecraft", "genshin", "starrail", "wuthering",
         "ryujinx", "citra", "openemu", "geforcenow", "parsec", "chiaki", "rpcs3",
         "xcode", "blender", "unity"
     ]
+
+    var resolvedWifiLowLatencyMode: WifiLowLatencyMode {
+        WifiLowLatencyMode(rawValue: wifi_low_latency_mode) ?? (wifi_low_latency ? .on : .auto)
+    }
 
     init() {}
 
@@ -48,7 +71,22 @@ struct RefreshConfig: Codable {
         low_power_hz = try c.decodeIfPresent(Int.self, forKey: .low_power_hz) ?? d.low_power_hz
         thermal_cap = try c.decodeIfPresent(Bool.self, forKey: .thermal_cap) ?? d.thermal_cap
         battery_smart = try c.decodeIfPresent(Bool.self, forKey: .battery_smart) ?? d.battery_smart
-        wifi_low_latency = try c.decodeIfPresent(Bool.self, forKey: .wifi_low_latency) ?? d.wifi_low_latency
+        let decodedLegacyWifi = try c.decodeIfPresent(Bool.self, forKey: .wifi_low_latency)
+        let decodedModeRaw = try c.decodeIfPresent(String.self, forKey: .wifi_low_latency_mode)
+        if let raw = decodedModeRaw, let valid = WifiLowLatencyMode(rawValue: raw) {
+            wifi_low_latency_mode = valid.rawValue
+            wifi_low_latency = decodedLegacyWifi ?? (valid == .on)
+        } else if let legacy = decodedLegacyWifi {
+            wifi_low_latency = legacy
+            wifi_low_latency_mode = legacy ? WifiLowLatencyMode.on.rawValue : WifiLowLatencyMode.auto.rawValue
+        } else {
+            wifi_low_latency = d.wifi_low_latency
+            wifi_low_latency_mode = d.wifi_low_latency_mode
+        }
+        dpu_ext_vig = try c.decodeIfPresent(Bool.self, forKey: .dpu_ext_vig)
+        dpu_yuv = try c.decodeIfPresent(Bool.self, forKey: .dpu_yuv)
+        wifi_tso = try c.decodeIfPresent(Bool.self, forKey: .wifi_tso)
+        wifi_lro = try c.decodeIfPresent(Bool.self, forKey: .wifi_lro)
         game_apps = try c.decodeIfPresent([String].self, forKey: .game_apps) ?? d.game_apps
     }
 }
@@ -72,8 +110,11 @@ struct RefreshState: Codable {
     var power_profile: String
     var power_note: String
     var wifi_low_latency: Bool
+    var wifi_low_latency_mode: String
+    var wifi_low_latency_reason: String
     var wifi_low_latency_dispatched: Bool
     var wifi_low_latency_ok: Bool
+    var experimental: [String: ExperimentalToggleState]
     var display_on: Bool
     var updated_at: Double
 }
@@ -88,8 +129,11 @@ struct RefreshStateKey: Equatable {
     var power_profile: String
     var power_note: String
     var wifi_low_latency: Bool
+    var wifi_low_latency_mode: String
+    var wifi_low_latency_reason: String
     var wifi_low_latency_dispatched: Bool
     var wifi_low_latency_ok: Bool
+    var experimental: [String: ExperimentalToggleState]
     var display_on: Bool
 }
 
@@ -126,6 +170,42 @@ func readSysctlInt32(_ name: String) -> Int32? {
 func writeSysctlInt32(_ name: String, _ newVal: Int32) -> Bool {
     var v = newVal
     return sysctlbyname(name, nil, nil, &v, MemoryLayout<Int32>.size) == 0
+}
+
+func writeSysctlInt32WithErrno(_ name: String, _ newVal: Int32) -> Int32 {
+    var v = newVal
+    errno = 0
+    if sysctlbyname(name, nil, nil, &v, MemoryLayout<Int32>.size) == 0 {
+        return 0
+    }
+    return errno != 0 ? errno : EIO
+}
+
+struct NetTrafficCounters: Equatable {
+    var packets: UInt64
+    var bytes: UInt64
+}
+
+func readInterfaceCounters(_ ifName: String = "en0") -> NetTrafficCounters? {
+    var head: UnsafeMutablePointer<ifaddrs>? = nil
+    guard getifaddrs(&head) == 0, let first = head else { return nil }
+    defer { freeifaddrs(first) }
+    var cursor: UnsafeMutablePointer<ifaddrs>? = first
+    while let cur = cursor {
+        let addr = cur.pointee
+        if let namePtr = addr.ifa_name,
+           String(cString: namePtr) == ifName,
+           let sa = addr.ifa_addr, sa.pointee.sa_family == UInt8(AF_LINK),
+           let dataPtr = addr.ifa_data {
+            let d = dataPtr.assumingMemoryBound(to: if_data.self).pointee
+            return NetTrafficCounters(
+                packets: UInt64(d.ifi_ipackets) &+ UInt64(d.ifi_opackets),
+                bytes: UInt64(d.ifi_ibytes) &+ UInt64(d.ifi_obytes)
+            )
+        }
+        cursor = addr.ifa_next
+    }
+    return nil
 }
 
 /// Reusable IOKit service handle cache to avoid repeated IOServiceGetMatchingService IPC on hot ticks.
@@ -659,6 +739,184 @@ struct ClockLimits: Equatable {
     }
 }
 
+/// Adaptive policy for `machdep.sm8750_wifi_ps`: eliminates 100-150 ms DTIM wakeup jitter
+/// while plugged in, in performance/game contexts, or during active interactive Wi-Fi traffic,
+/// then automatically returns to power-save after `quietHoldSec` of idle battery time.
+struct WifiLowLatencyPolicy {
+    static let activatePps: Double = 12.0        // packets/sec threshold to enter low-latency on battery
+    static let activateBps: Double = 32_768.0    // 32 KiB/s threshold to enter low-latency on battery
+    static let quietPps: Double = 6.0            // below both thresholds counts as quiet
+    static let quietBps: Double = 8_192.0
+    static let quietHoldSec: Double = 20.0       // hold low-latency for 20 s after last burst to avoid WMI thrash
+
+    private var prevSample: (counters: NetTrafficCounters, at: Double)? = nil
+    private var trafficActive = false
+    private var quietSince: Double? = nil
+
+    mutating func evaluate(
+        mode: WifiLowLatencyMode,
+        displayOn: Bool,
+        lowPower: Bool,
+        plugged: Bool,
+        preset: PowerPreset,
+        isGame: Bool,
+        counters: NetTrafficCounters?,
+        now: Double
+    ) -> (desired: Bool, reason: String) {
+        // Always track counter deltas so transitions into auto have fresh rate baselines.
+        var pps: Double = 0
+        var bps: Double = 0
+        var haveRate = false
+        if let c = counters {
+            if let prev = prevSample, now > prev.at {
+                let dt = now - prev.at
+                if dt >= 0.25, c.packets >= prev.counters.packets, c.bytes >= prev.counters.bytes {
+                    pps = Double(c.packets - prev.counters.packets) / dt
+                    bps = Double(c.bytes - prev.counters.bytes) / dt
+                    haveRate = true
+                }
+            }
+            prevSample = (c, now)
+        }
+
+        switch mode {
+        case .on:
+            trafficActive = false
+            quietSince = nil
+            return (true, "始终低延迟")
+        case .off:
+            trafficActive = false
+            quietSince = nil
+            return (false, "省电优先")
+        case .auto:
+            if !displayOn {
+                trafficActive = false
+                quietSince = nil
+                return (false, "息屏已自动省电")
+            }
+            if lowPower {
+                trafficActive = false
+                quietSince = nil
+                return (false, "低电量已自动省电")
+            }
+            if plugged {
+                trafficActive = false
+                quietSince = nil
+                return (true, "插电自动低延迟")
+            }
+            if preset == .performance {
+                trafficActive = false
+                quietSince = nil
+                return (true, "性能模式自动低延迟")
+            }
+            if isGame {
+                trafficActive = false
+                quietSince = nil
+                return (true, "游戏/串流自动低延迟")
+            }
+            if haveRate {
+                if pps >= Self.activatePps || bps >= Self.activateBps {
+                    trafficActive = true
+                    quietSince = nil
+                } else if trafficActive {
+                    if pps <= Self.quietPps && bps <= Self.quietBps {
+                        if let start = quietSince {
+                            if now - start >= Self.quietHoldSec {
+                                trafficActive = false
+                                quietSince = nil
+                            }
+                        } else {
+                            quietSince = now
+                        }
+                    } else {
+                        quietSince = nil
+                    }
+                }
+            }
+            return trafficActive
+                ? (true, "网络活跃自动低延迟")
+                : (false, "网络空闲自动省电")
+        }
+    }
+}
+
+/// Strictly allowlisted kernel toggle manager for optional display/Wi-Fi sysctls.
+/// Probes availability before writing so older kernels degrade cleanly without errors.
+struct ExperimentalSysctlController {
+    struct Spec {
+        let id: String
+        let sysctlKey: String
+        let restoreOnExit: Bool
+    }
+
+    static let specs: [Spec] = [
+        Spec(id: "dpu_ext_vig", sysctlKey: "machdep.sm8750_dpu_ext_vig", restoreOnExit: false),
+        Spec(id: "dpu_yuv", sysctlKey: "machdep.sm8750_dpu_yuv", restoreOnExit: true),
+        Spec(id: "wifi_tso", sysctlKey: "machdep.sm8750_wifi_tso", restoreOnExit: true),
+        Spec(id: "wifi_lro", sysctlKey: "machdep.sm8750_wifi_lro", restoreOnExit: true),
+    ]
+
+    private var initialValues: [String: Int32] = [:]
+    private var managed: Set<String> = []
+    private(set) var states: [String: ExperimentalToggleState] = [:]
+
+    mutating func sync(
+        config: RefreshConfig,
+        read: (String) -> Int32? = readSysctlInt32,
+        write: (String, Int32) -> Int32 = writeSysctlInt32WithErrno
+    ) {
+        let desiredMap: [String: Bool?] = [
+            "dpu_ext_vig": config.dpu_ext_vig,
+            "dpu_yuv": config.dpu_yuv,
+            "wifi_tso": config.wifi_tso,
+            "wifi_lro": config.wifi_lro,
+        ]
+        for spec in Self.specs {
+            guard let cur = read(spec.sysctlKey) else {
+                states[spec.id] = ExperimentalToggleState(available: false, enabled: false, busy: false, ok: true)
+                continue
+            }
+            if initialValues[spec.id] == nil {
+                initialValues[spec.id] = cur
+            }
+            let desiredOpt = desiredMap[spec.id] ?? nil
+            guard let desired = desiredOpt else {
+                // No override requested in config: report live kernel state untouched.
+                states[spec.id] = ExperimentalToggleState(available: true, enabled: cur != 0, busy: false, ok: true)
+                continue
+            }
+            let target: Int32 = desired ? 1 : 0
+            if cur == target {
+                managed.insert(spec.id)
+                states[spec.id] = ExperimentalToggleState(available: true, enabled: desired, busy: false, ok: true)
+                continue
+            }
+            let rc = write(spec.sysctlKey, target)
+            if rc == 0 {
+                managed.insert(spec.id)
+                let after = read(spec.sysctlKey) ?? target
+                states[spec.id] = ExperimentalToggleState(available: true, enabled: after != 0, busy: false, ok: true)
+            } else {
+                let isBusy = (rc == EBUSY)
+                let after = read(spec.sysctlKey) ?? cur
+                states[spec.id] = ExperimentalToggleState(available: true, enabled: after != 0, busy: isBusy, ok: false)
+            }
+        }
+    }
+
+    mutating func restoreOnExit(
+        read: (String) -> Int32? = readSysctlInt32,
+        write: (String, Int32) -> Int32 = writeSysctlInt32WithErrno
+    ) {
+        for spec in Self.specs where spec.restoreOnExit && managed.contains(spec.id) {
+            guard let initVal = initialValues[spec.id] else { continue }
+            if let cur = read(spec.sysctlKey), cur == initVal { continue }
+            _ = write(spec.sysctlKey, initVal)
+        }
+        managed.removeAll()
+    }
+}
+
 /// Controls WCN7851 station 802.11 power-save target (`machdep.sm8750_wifi_ps`).
 /// `sysctlPs()` updates `gPsWanted` and the driver's `psTurn()` sends the firmware WMI command
 /// asynchronously, so `dispatched` strictly records whether the sysctl target was dispatched
@@ -1105,6 +1363,11 @@ for key in ClockLimits.sysctlKeys {
 }
 
 ensureDefaultConfig()
+if !FileManager.default.fileExists(atPath: SleepSettings.url.path),
+   let data = try? JSONEncoder().encode(SleepSettings()) {
+    try? data.write(to: SleepSettings.url)
+}
+chmod(SleepSettings.url.path, 0o666)
 
 private let sleepService = SleepService()
 private let policyService = CachedIOService("Sm8750Policy")
@@ -1122,8 +1385,12 @@ private var lastSleepCheck = -Double.infinity
 var cfg = loadJSON(RefreshConfig.self, path: kConfigPath) ?? RefreshConfig()
 var hint = loadJSON(RefreshHint.self, path: kHintPath) ?? RefreshHint()
 var wifiLowLatency = WifiLowLatencyController()
+var wifiLowLatencyPolicy = WifiLowLatencyPolicy()
+var wifiLowLatencyDesired = false
+var wifiLowLatencyReason = "等待网络状态"
 wifiLowLatency.captureInitial()
-wifiLowLatency.sync(enabled: cfg.wifi_low_latency)
+var experimentalCtrl = ExperimentalSysctlController()
+experimentalCtrl.sync(config: cfg)
 var cfgMtime = fileMtime(kConfigPath)
 var hintMtime = fileMtime(kHintPath)
 var wsPlistMtime: TimeInterval = -1   // force initial check on daemon startup
@@ -1167,12 +1434,18 @@ while gTerminateRequested == 0 {
         if cm != cfgMtime {
             if let loaded = loadJSON(RefreshConfig.self, path: kConfigPath) {
                 cfgMtime = cm
-                if cfg.power_profile != loaded.power_profile { lastPowerCheck = 0 }
-                if cfg.wifi_low_latency != loaded.wifi_low_latency {
-                    wifiLowLatency.sync(enabled: loaded.wifi_low_latency)
+                if cfg.power_profile != loaded.power_profile ||
+                   cfg.wifi_low_latency != loaded.wifi_low_latency ||
+                   cfg.wifi_low_latency_mode != loaded.wifi_low_latency_mode ||
+                   cfg.dpu_ext_vig != loaded.dpu_ext_vig ||
+                   cfg.dpu_yuv != loaded.dpu_yuv ||
+                   cfg.wifi_tso != loaded.wifi_tso ||
+                   cfg.wifi_lro != loaded.wifi_lro {
+                    lastPowerCheck = 0
                 }
                 cfg = loaded
                 cachedIsGame = recomputeIsGame(cfg, hint)
+                experimentalCtrl.sync(config: cfg)
             }
         }
 
@@ -1210,16 +1483,31 @@ while gTerminateRequested == 0 {
 
     if uptime - lastPowerCheck >= 2.0 || lastPowerCheck == 0 || wasOn != cachedDisplayOn {
         lastPowerCheck = uptime
-        wifiLowLatency.sync(enabled: cfg.wifi_low_latency)
         cachedLowPower = lowPowerMode(hint: hint.low_power)
         sampleBattery(&cachedBattery)
         let reading = readThermalReading()
         let preset = PowerPreset(rawValue:cfg.power_profile) ?? .balanced
-        let (limits, reason) = powerCurve.evaluate(preset, reading, low: cachedLowPower || cachedBattery.isLow,
+        let lowPwrNow = cachedLowPower || cachedBattery.isLow
+        let (limits, reason) = powerCurve.evaluate(preset, reading, low: lowPwrNow,
                                                    now: uptime, displayOn: cachedDisplayOn)
         powerNote = limits.apply() ? reason + " · " + limits.summary : "频率上限未生效，正在重试"
+        let wifiMode = cfg.resolvedWifiLowLatencyMode
+        let wifiDecision = wifiLowLatencyPolicy.evaluate(
+            mode: wifiMode,
+            displayOn: cachedDisplayOn,
+            lowPower: lowPwrNow,
+            plugged: cachedBattery.externalConnected,
+            preset: preset,
+            isGame: cachedIsGame,
+            counters: readInterfaceCounters("en0"),
+            now: uptime
+        )
+        wifiLowLatencyDesired = wifiDecision.desired
+        wifiLowLatencyReason = wifiDecision.reason
+        wifiLowLatency.sync(enabled: wifiDecision.desired)
+        experimentalCtrl.sync(config: cfg)
         if cfg.thermal_cap {
-            cachedThermalTier = thermalTracker.update(reading, now: uptime, savage: preset == .performance && !cachedLowPower && !cachedBattery.isLow)
+            cachedThermalTier = thermalTracker.update(reading, now: uptime, savage: preset == .performance && !lowPwrNow)
         } else {
             thermalTracker = ThermalVrrTracker()
             cachedThermalTier = .normal
@@ -1255,9 +1543,12 @@ while gTerminateRequested == 0 {
             low_power: lowPwrFlag,
             power_profile: cfg.power_profile,
             power_note: powerNote,
-            wifi_low_latency: cfg.wifi_low_latency,
+            wifi_low_latency: wifiLowLatencyDesired,
+            wifi_low_latency_mode: cfg.resolvedWifiLowLatencyMode.rawValue,
+            wifi_low_latency_reason: wifiLowLatencyReason,
             wifi_low_latency_dispatched: wifiLowLatency.dispatched,
             wifi_low_latency_ok: wifiLowLatency.lastSyncSucceeded,
+            experimental: experimentalCtrl.states,
             display_on: true
         )
         // Event-gated write: zero steady-state APFS disk churn when refresh state is unchanged.
@@ -1273,8 +1564,11 @@ while gTerminateRequested == 0 {
                 power_profile: key.power_profile,
                 power_note: key.power_note,
                 wifi_low_latency: key.wifi_low_latency,
+                wifi_low_latency_mode: key.wifi_low_latency_mode,
+                wifi_low_latency_reason: key.wifi_low_latency_reason,
                 wifi_low_latency_dispatched: key.wifi_low_latency_dispatched,
                 wifi_low_latency_ok: key.wifi_low_latency_ok,
+                experimental: key.experimental,
                 display_on: true,
                 updated_at: now
             ))
@@ -1298,9 +1592,12 @@ while gTerminateRequested == 0 {
             low_power: lowPwrFlag,
             power_profile: cfg.power_profile,
             power_note: powerNote,
-            wifi_low_latency: cfg.wifi_low_latency,
+            wifi_low_latency: wifiLowLatencyDesired,
+            wifi_low_latency_mode: cfg.resolvedWifiLowLatencyMode.rawValue,
+            wifi_low_latency_reason: wifiLowLatencyReason,
             wifi_low_latency_dispatched: wifiLowLatency.dispatched,
             wifi_low_latency_ok: wifiLowLatency.lastSyncSucceeded,
+            experimental: experimentalCtrl.states,
             display_on: false
         )
         if key != lastWrittenKey {
@@ -1315,8 +1612,11 @@ while gTerminateRequested == 0 {
                 power_profile: key.power_profile,
                 power_note: key.power_note,
                 wifi_low_latency: key.wifi_low_latency,
+                wifi_low_latency_mode: key.wifi_low_latency_mode,
+                wifi_low_latency_reason: key.wifi_low_latency_reason,
                 wifi_low_latency_dispatched: key.wifi_low_latency_dispatched,
                 wifi_low_latency_ok: key.wifi_low_latency_ok,
+                experimental: key.experimental,
                 display_on: false,
                 updated_at: now
             ))
@@ -1342,6 +1642,7 @@ while gTerminateRequested == 0 {
 }
 
 sleepService.stop()
+experimentalCtrl.restoreOnExit()
 wifiLowLatency.restoreOnExit()
 ClockLimits.restoreOnExit(initialCaps: initialPowerCaps)
 removeState()
