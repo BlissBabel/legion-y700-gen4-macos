@@ -649,15 +649,37 @@ struct ComponentPackage: Sendable {
         return "/bin/bash '\(quoted)' --yes --\(action) \(items.joined(separator: ","))"
     }
 
+    static func shouldUseUnifiedCenter(
+        hostedByCenter: Bool,
+        centerZipDigest: String?,
+        codes: [ToolCode],
+        uninstall: Bool,
+        aligning: Bool
+    ) -> Bool {
+        if uninstall { return false }
+        if hostedByCenter { return true }
+        guard centerZipDigest != nil else { return false }
+        let centerHosted: Set<ToolCode> = [.toolbox, .status, .keyboard]
+        return aligning || codes.contains(where: { centerHosted.contains($0) })
+    }
+
     func apply(_ tools: [ToolRecord], uninstall: Bool = false, aligning: Bool = false) async throws {
         guard let first = tools.first else { return }
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }
-        let unifiedCenter = EldenAppBundle.isHostedByCenter
+        let codes = tools.map(\.code)
+        let unifiedCenter = Self.shouldUseUnifiedCenter(
+            hostedByCenter: EldenAppBundle.isHostedByCenter,
+            centerZipDigest: centerZipDigest,
+            codes: codes,
+            uninstall: uninstall,
+            aligning: aligning
+        )
+        let migratingFromLegacy = unifiedCenter && !EldenAppBundle.isHostedByCenter
         var app = EldenAppBundle.url
         let embedded = Self.bundled(in: app)?.catalog
         let outdated = !uninstall && tools.contains { embedded?.revisions[$0.id] != catalog.revisions[$0.id] }
-        if outdated || embedded == nil || !Self.isIntact(app) {
+        if migratingFromLegacy || outdated || embedded == nil || !Self.isIntact(app) {
             app = try await download(to: temp, preferCenter: unifiedCenter)
             guard Self.isIntact(app) else { throw UpdateError("下载的工具箱签名校验失败。") }
         }
@@ -665,7 +687,7 @@ struct ComponentPackage: Sendable {
         guard FileManager.default.fileExists(atPath: script.path) else {
             throw UpdateError("找不到工具箱内置安装脚本。")
         }
-        let command = Self.command(script: script.path, codes: tools.map(\.code),
+        let command = Self.command(script: script.path, codes: codes,
                                    installed: aligning || first.installed, uninstall: uninstall,
                                    unifiedCenter: unifiedCenter)
         let (ok, message) = ToolboxScanner.runAdminScript(shellCommand: command)

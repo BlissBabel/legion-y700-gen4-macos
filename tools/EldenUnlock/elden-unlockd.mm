@@ -310,6 +310,26 @@ struct PeerInfo {
     bool isTrustedUi = false;
 };
 
+static bool isTrustedUiBinaryPath(const std::string &path) {
+    constexpr const char *kAllowedPaths[] = {
+        "/Applications/EldenCenter.app/Contents/MacOS/EldenCenter",
+        "/Applications/EldenStatus.app/Contents/MacOS/EldenStatus",
+        "/usr/local/bin/elden-unlock-ctl",
+    };
+    const char *matched = nullptr;
+    for (const char *candidate : kAllowedPaths) {
+        if (path == candidate) {
+            matched = candidate;
+            break;
+        }
+    }
+    if (!matched) return false;
+    struct stat st {};
+    if (lstat(matched, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if ((st.st_mode & 0022) != 0) return false;
+    return true;
+}
+
 PeerInfo inspectPeer(int fd) {
     PeerInfo p;
     p.socketFd = fd;
@@ -327,13 +347,12 @@ PeerInfo inspectPeer(int fd) {
         p.uid = cred.cr_uid;
     }
     p.isRoot = (p.uid == 0);
-    if (p.path.find("/SecurityAgent.bundle/") != std::string::npos &&
+    if (p.path.rfind("/System/Library/Frameworks/Security.framework/", 0) == 0 &&
+        p.path.find("/SecurityAgent.bundle/") != std::string::npos &&
         p.path.find("SecurityAgentHelper") != std::string::npos) {
         p.isSecurityAgentHelper = true;
     }
-    if (p.isRoot || p.isSecurityAgentHelper ||
-        p.path.find("/EldenStatus.app/") != std::string::npos ||
-        p.path.find("/elden-unlock-ctl") != std::string::npos) {
+    if (p.isRoot || p.isSecurityAgentHelper || isTrustedUiBinaryPath(p.path)) {
         p.isTrustedUi = true;
     }
     return p;
@@ -971,11 +990,22 @@ static std::string configureLogin(const std::string &req, const PeerInfo &peer,
         uint8_t salt[kSaltLen], iv[kIvLen];
         bool authenticated = settingsSession.verify(peer,user,req,&password);
         const std::string hwUuid = getHardwareUuid();
+        const std::string prevUuid = loadPrevHardwareUuid();
+        const bool hadSudoFace = (elden_sudo::state() == elden_sudo::State::enabled) &&
+                                 faceGrant(env, nullptr, kSudoFace, "sudo-face-v1");
+        const bool hadAdminFace = adminEnabled() &&
+                                  faceGrant(env, nullptr, kAdminFace, kAdminPurpose);
         std::string existingFaceVec;
         bool faceBoundToPin = false;
         bool hasMigratableFace = false;
+        bool faceFromPrevUuid = false;
         if (authenticated && hasFace) {
             hasMigratableFace = decryptFaceTemplate(env, password, hwUuid, existingFaceVec, &faceBoundToPin);
+            if (!hasMigratableFace && !prevUuid.empty() && prevUuid != hwUuid) {
+                secureZeroString(existingFaceVec);
+                hasMigratableFace = decryptFaceTemplate(env, password, prevUuid, existingFaceVec, &faceBoundToPin);
+                faceFromPrevUuid = hasMigratableFace;
+            }
         }
         bool ok = authenticated && randomBytes(salt,sizeof salt) && randomBytes(iv,sizeof iv) &&
             replaceLoginSlot(env,pin,false,user,hwUuid,password,secret,salt,iv);
@@ -990,14 +1020,19 @@ static std::string configureLogin(const std::string &req, const PeerInfo &peer,
             secureZeroString(existingFaceVec);
             return errJson("save_failed");
         }
-        if (hasMigratableFace && faceBoundToPin == pin) {
+        if (hasMigratableFace && (faceBoundToPin == pin || faceFromPrevUuid)) {
             uint8_t fSalt[kSaltLen] = {}, fIv[kIvLen] = {};
             VaultSlot fRe;
             if (randomBytes(fSalt, sizeof fSalt) && randomBytes(fIv, sizeof fIv) &&
-                encryptSlot(password, existingFaceVec, bindingFor(env, pin), hwUuid,
+                encryptSlot(password, existingFaceVec, bindingFor(env, faceBoundToPin), hwUuid,
                             "face-template", fSalt, fIv, kDefaultPbkdf2Iters, fRe)) {
                 (void)writeTextFileAtomic(kFacePath, json_detail::serializeSlot(fRe), 0600);
             }
+        }
+        if (hadSudoFace) (void)enableFaceGrant(env, password, kSudoFace, "sudo-face-v1");
+        if (hadAdminFace) (void)enableFaceGrant(env, password, kAdminFace, kAdminPurpose);
+        if (!prevUuid.empty()) {
+            markPrevHardwareUuidSlotMigrated(prevUuid, pin, pin ? env.patternSlot.enabled : env.pinSlot.enabled);
         }
         secureZeroString(password);
         secureZeroString(existingFaceVec);
@@ -1443,19 +1478,30 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
             return "{\"ok\":false,\"error\":\"system_password_changed\",\"forceNativePassword\":true}";
         }
         if (migratedFromPrevUuid) {
-            // Seamlessly re-encrypt the verified slot (and enrolled face template if bound to it)
-            // under the new permanent IOPlatformUUID after an IDENTITY.BIN upgrade.
+            // Seamlessly re-encrypt the verified slot, any enrolled face template (even if bound
+            // to the sibling slot), and active sudo/admin face grants under the new permanent
+            // IOPlatformUUID after an IDENTITY.BIN upgrade.
             const bool isPinSlot = (slot == &env.pinSlot);
             VaultSlot *mutSlot = isPinSlot ? &env.pinSlot : &env.patternSlot;
+            const bool hadSudoFace = (elden_sudo::state() == elden_sudo::State::enabled) &&
+                                     faceGrant(env, nullptr, kSudoFace, "sudo-face-v1");
+            const bool hadAdminFace = adminEnabled() &&
+                                      faceGrant(env, nullptr, kAdminFace, kAdminPurpose);
             std::string migratedFaceVec;
             bool faceBoundToPin = false;
-            bool hadMigratedFace = false;
-            if (access(kFacePath, R_OK) == 0 &&
-                decryptFaceTemplate(env, plainPass, prevUuid, migratedFaceVec, &faceBoundToPin) &&
-                faceBoundToPin == isPinSlot) {
-                hadMigratedFace = true;
-            } else {
-                secureZeroString(migratedFaceVec);
+            bool faceNeedsRewrite = false;
+            if (access(kFacePath, R_OK) == 0) {
+                if (decryptFaceTemplate(env, plainPass, prevUuid, migratedFaceVec, &faceBoundToPin)) {
+                    faceNeedsRewrite = true;
+                } else {
+                    secureZeroString(migratedFaceVec);
+                    if (decryptFaceTemplate(env, plainPass, hwUuid, migratedFaceVec, &faceBoundToPin) &&
+                        faceBoundToPin == isPinSlot) {
+                        faceNeedsRewrite = true;
+                    } else {
+                        secureZeroString(migratedFaceVec);
+                    }
+                }
             }
             uint8_t newSalt[kSaltLen] = {}, newIv[kIvLen] = {};
             VaultSlot reencrypted;
@@ -1468,18 +1514,23 @@ std::string handleRequest(const std::string &req, const PeerInfo &peer) {
                     os_log(OS_LOG_DEFAULT,
                            "[elden-unlockd] Auto-migrated %{public}s vault slot across IOPlatformUUID transition",
                            slotName);
-                    if (hadMigratedFace) {
+                    if (faceNeedsRewrite) {
                         uint8_t fSalt[kSaltLen] = {}, fIv[kIvLen] = {};
                         VaultSlot fRe;
                         if (randomBytes(fSalt, sizeof(fSalt)) && randomBytes(fIv, sizeof(fIv)) &&
-                            encryptSlot(plainPass, migratedFaceVec, bindingFor(env, isPinSlot), hwUuid,
+                            encryptSlot(plainPass, migratedFaceVec, bindingFor(env, faceBoundToPin), hwUuid,
                                         "face-template", fSalt, fIv, kDefaultPbkdf2Iters, fRe)) {
                             (void)writeTextFileAtomic(kFacePath, json_detail::serializeSlot(fRe), 0600);
                         }
                     }
-                    if (!(env.pinSlot.enabled && env.patternSlot.enabled)) {
-                        clearPrevHardwareUuid();
+                    if (hadSudoFace) {
+                        (void)enableFaceGrant(env, plainPass, kSudoFace, "sudo-face-v1");
                     }
+                    if (hadAdminFace) {
+                        (void)enableFaceGrant(env, plainPass, kAdminFace, kAdminPurpose);
+                    }
+                    markPrevHardwareUuidSlotMigrated(
+                        prevUuid, isPinSlot, isPinSlot ? env.patternSlot.enabled : env.pinSlot.enabled);
                 }
             }
             secureZeroString(migratedFaceVec);

@@ -200,6 +200,17 @@ struct TestEldenToolbox {
         let unifiedCmd = ComponentPackage.command(script: "/kit", codes: plan.changes.map(\.code),
                                                   installed: true, uninstall: false, unifiedCenter: true)
         precondition(unifiedCmd == "/bin/bash '/kit' --yes --update ota,center")
+        let fakeDigest = String(repeating: "c", count: 64)
+        precondition(ComponentPackage.shouldUseUnifiedCenter(
+            hostedByCenter: false, centerZipDigest: fakeDigest, codes: [.status, .ota], uninstall: false, aligning: true))
+        precondition(ComponentPackage.shouldUseUnifiedCenter(
+            hostedByCenter: false, centerZipDigest: fakeDigest, codes: [.toolbox], uninstall: false, aligning: false))
+        precondition(!ComponentPackage.shouldUseUnifiedCenter(
+            hostedByCenter: false, centerZipDigest: fakeDigest, codes: [.powerkey], uninstall: false, aligning: false))
+        precondition(!ComponentPackage.shouldUseUnifiedCenter(
+            hostedByCenter: false, centerZipDigest: nil, codes: [.status, .ota], uninstall: false, aligning: true))
+        precondition(!ComponentPackage.shouldUseUnifiedCenter(
+            hostedByCenter: true, centerZipDigest: fakeDigest, codes: [.status], uninstall: true, aligning: false))
         records[1].catalog = target
         let retry = AlignmentPlan(records, target: target)
         precondition(retry.changes.map(\.code) == [.keyboard, .ota, .toolbox])

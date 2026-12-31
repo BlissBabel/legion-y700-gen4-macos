@@ -1094,20 +1094,24 @@ private final class OtaUpdateViewModel: ObservableObject {
 
 // MARK: - Animated Native SwiftUI Views
 
+private final class EmblemAnimationState: ObservableObject {
+    @Published var rotating = false
+    @Published var pulsing = false
+    @Published var bounced = false
+}
+
 private struct AnimatedEmblem: View {
     enum Style { case working, awaitingAuth, ready, success, error }
     let style: Style
 
-    @State private var rotating = false
-    @State private var pulsing = false
-    @State private var bounced = false
+    @StateObject private var anim = EmblemAnimationState()
 
     var body: some View {
         ZStack {
             Circle()
-                .fill(accentColor.opacity(pulsing ? 0.18 : 0.08))
+                .fill(accentColor.opacity(anim.pulsing ? 0.18 : 0.08))
                 .frame(width: 58, height: 58)
-                .scaleEffect(pulsing ? 1.08 : 0.94)
+                .scaleEffect(anim.pulsing ? 1.08 : 0.94)
 
             if style == .working || style == .awaitingAuth {
                 Circle()
@@ -1120,7 +1124,7 @@ private struct AnimatedEmblem: View {
                         style: StrokeStyle(lineWidth: 3, lineCap: .round)
                     )
                     .frame(width: 52, height: 52)
-                    .rotationEffect(.degrees(rotating ? 360 : 0))
+                    .rotationEffect(.degrees(anim.rotating ? 360 : 0))
             } else {
                 Circle()
                     .stroke(accentColor.opacity(0.35), lineWidth: 2)
@@ -1130,7 +1134,7 @@ private struct AnimatedEmblem: View {
             Image(systemName: symbolName)
                 .font(.system(size: 24, weight: .semibold))
                 .foregroundStyle(accentColor)
-                .scaleEffect(bounced ? 1.0 : 0.72)
+                .scaleEffect(anim.bounced ? 1.0 : 0.72)
         }
         .frame(width: 60, height: 60)
         .onAppear { startAnimations() }
@@ -1157,23 +1161,23 @@ private struct AnimatedEmblem: View {
     }
 
     private func startAnimations() {
-        bounced = false
+        anim.bounced = false
         withAnimation(.spring(response: 0.42, dampingFraction: 0.62)) {
-            bounced = true
+            anim.bounced = true
         }
         if style == .working || style == .awaitingAuth {
-            rotating = false
-            pulsing = false
+            anim.rotating = false
+            anim.pulsing = false
             withAnimation(.linear(duration: 1.25).repeatForever(autoreverses: false)) {
-                rotating = true
+                anim.rotating = true
             }
             withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
-                pulsing = true
+                anim.pulsing = true
             }
         } else {
             withAnimation(.easeOut(duration: 0.25)) {
-                rotating = false
-                pulsing = false
+                anim.rotating = false
+                anim.pulsing = false
             }
         }
     }

@@ -1,5 +1,5 @@
 diff --git a/drivers/common/platform/DiagnosticDataReadOnly.cpp b/drivers/common/platform/DiagnosticDataReadOnly.cpp
-index af9b92a1..6c838511 100644
+index af9b92a..6c83851 100644
 --- a/drivers/common/platform/DiagnosticDataReadOnly.cpp
 +++ b/drivers/common/platform/DiagnosticDataReadOnly.cpp
 @@ -2,8 +2,71 @@
@@ -85,7 +85,7 @@ index af9b92a1..6c838511 100644
      // before notifying clients. There is no flash device or user client.
      OSObject *source = provider->copyProperty("syscfg-v2-data");
 diff --git a/drivers/common/platform/KeyStoreStandIn.cpp b/drivers/common/platform/KeyStoreStandIn.cpp
-index 776cb33b..c7f77069 100644
+index 776cb33..c7f7706 100644
 --- a/drivers/common/platform/KeyStoreStandIn.cpp
 +++ b/drivers/common/platform/KeyStoreStandIn.cpp
 @@ -2619,6 +2619,24 @@ class AppleKeyStoreUserClient final : public IOUserClient {
@@ -115,7 +115,7 @@ index 776cb33b..c7f77069 100644
      }
 diff --git a/drivers/common/platform/PhysicalMemoryReporting.h b/drivers/common/platform/PhysicalMemoryReporting.h
 new file mode 100755
-index 00000000..11fc789f
+index 0000000..11fc789
 --- /dev/null
 +++ b/drivers/common/platform/PhysicalMemoryReporting.h
 @@ -0,0 +1,229 @@
@@ -349,7 +349,7 @@ index 00000000..11fc789f
 +
 +} // namespace elden::platform
 diff --git a/drivers/common/platform/tests/ShadowHashSamples.h b/drivers/common/platform/tests/ShadowHashSamples.h
-index 702b4746..cc695662 100644
+index 702b474..cc69566 100644
 --- a/drivers/common/platform/tests/ShadowHashSamples.h
 +++ b/drivers/common/platform/tests/ShadowHashSamples.h
 @@ -136,6 +136,20 @@ const Sample kSamples[] = {
@@ -374,7 +374,7 @@ index 702b4746..cc695662 100644
       "62706c6973743030d90102030405060708090a0d0f11131517181a5f101861757468656e7469636174696f6e5f617574686f72697479"
       "5c67656e6572617465647569645367696454686f6d65546e616d6556706173737764587265616c6e616d65557368656c6c53756964a2"
 diff --git a/drivers/common/platform/tests/keystore.cpp b/drivers/common/platform/tests/keystore.cpp
-index e6c34e3d..7db7543c 100644
+index e6c34e3..7db7543 100644
 --- a/drivers/common/platform/tests/keystore.cpp
 +++ b/drivers/common/platform/tests/keystore.cpp
 @@ -198,6 +198,7 @@ const std::map<std::string, std::string> kSamplePins = {
@@ -451,7 +451,7 @@ index e6c34e3d..7db7543c 100644
      return 0;
  }
 diff --git a/drivers/common/platform/tests/make-shadowhash-samples.py b/drivers/common/platform/tests/make-shadowhash-samples.py
-index 0f946f4f..a2b53dff 100644
+index 0f946f4..a2b53df 100644
 --- a/drivers/common/platform/tests/make-shadowhash-samples.py
 +++ b/drivers/common/platform/tests/make-shadowhash-samples.py
 @@ -64,6 +64,7 @@ samples = {
@@ -464,7 +464,7 @@ index 0f946f4f..a2b53dff 100644
  good = samples['User']
 diff --git a/drivers/common/platform/tests/physical_memory_host.cpp b/drivers/common/platform/tests/physical_memory_host.cpp
 new file mode 100755
-index 00000000..1801e520
+index 0000000..1801e52
 --- /dev/null
 +++ b/drivers/common/platform/tests/physical_memory_host.cpp
 @@ -0,0 +1,275 @@
@@ -744,7 +744,7 @@ index 00000000..1801e520
 +    return 0;
 +}
 diff --git a/drivers/common/policy/Sm8750Policy/Policy.h b/drivers/common/policy/Sm8750Policy/Policy.h
-index 70f11fc4..eb46de5a 100644
+index 70f11fc..eb46de5 100644
 --- a/drivers/common/policy/Sm8750Policy/Policy.h
 +++ b/drivers/common/policy/Sm8750Policy/Policy.h
 @@ -57,6 +57,15 @@ constexpr const char *kDisplayMessagesKey = "sm8750-display-power-messages";
@@ -926,7 +926,7 @@ index 70f11fc4..eb46de5a 100644
  };
  
 diff --git a/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp b/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
-index 328f911d..d83deaee 100644
+index 328f911..d83deae 100644
 --- a/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
 +++ b/drivers/common/policy/Sm8750Policy/Sm8750Policy.cpp
 @@ -57,6 +57,7 @@
@@ -1390,7 +1390,7 @@ index 328f911d..d83deaee 100644
      if (logged(n))
        note("power key: short press (%u ms), display %s: %s%s", held, screenName(in.screen), why,
 diff --git a/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp b/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
-index a0c5f6ac..b1753a34 100644
+index a0c5f6a..b1753a3 100644
 --- a/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
 +++ b/drivers/common/policy/Sm8750Policy/tests/policy_host.cpp
 @@ -1,3 +1,4 @@
@@ -1659,7 +1659,7 @@ index a0c5f6ac..b1753a34 100644
    return 0;
  }
 diff --git a/drivers/soc/power/BatteryWire.h b/drivers/soc/power/BatteryWire.h
-index a413e7ce..970dfe35 100644
+index a413e7c..970dfe3 100644
 --- a/drivers/soc/power/BatteryWire.h
 +++ b/drivers/soc/power/BatteryWire.h
 @@ -22,7 +22,8 @@ static inline int erhai_battery_receive(PbmState *state, const uint8_t *data, ui
@@ -1674,7 +1674,7 @@ index a413e7ce..970dfe35 100644
                  state->set_in_flight && pbat_le32(data + 12) == state->flight.property)
 diff --git a/drivers/soc/power/EldenChargeLimit.h b/drivers/soc/power/EldenChargeLimit.h
 new file mode 100644
-index 00000000..fe000131
+index 0000000..fe00013
 --- /dev/null
 +++ b/drivers/soc/power/EldenChargeLimit.h
 @@ -0,0 +1,517 @@
@@ -2196,7 +2196,7 @@ index 00000000..fe000131
 +
 +} // namespace erhaipower
 diff --git a/drivers/soc/power/ErhaiPower.cpp b/drivers/soc/power/ErhaiPower.cpp
-index 8c876e92..09d58ac9 100644
+index 8c876e9..63abf61 100644
 --- a/drivers/soc/power/ErhaiPower.cpp
 +++ b/drivers/soc/power/ErhaiPower.cpp
 @@ -18,6 +18,8 @@
@@ -2624,7 +2624,7 @@ index 8c876e92..09d58ac9 100644
  static void feedPump(uint64_t now) {
      const PbmState &b = session.battery;
      const int32_t *v = b.value;
-@@ -894,6 +1140,7 @@ static void feedPump(uint64_t now) {
+@@ -894,11 +1140,13 @@ static void feedPump(uint64_t now) {
      IOLockUnlock(runtime.lock);
      if (changed) wakePump();
  }
@@ -2632,22 +2632,42 @@ index 8c876e92..09d58ac9 100644
  
  // The port for Sm8750Dwc3 (UsbcPresence), after each pass: a committed status stands until a failure, a link change or a change
  // indication invalidates it, so a refresh or a repeated reply leaves the word as it is.
-@@ -909,8 +1156,14 @@ static void publishPresence() {
+ static void publishPresence() {
+     static UsbcPort *port;
++    static UsbcPort *port2;
+     if (!port) {
+         const UsbcPort unknown = {};
+         OSData *d = OSData::withBytes(&unknown, sizeof unknown);
+@@ -908,9 +1156,27 @@ static void publishPresence() {
+         d->release();
      }
      const Sm8750ChargeContract &c = session.contract;
-     port->publish(UsbcPresence::next(port->read(), c.status_valid, c.connected, c.status_raw[3] >> 5));
-+    if (c.cap_connectors > 1) {
-+        const uint32_t prev = __atomic_load_n(&otherPresenceWord, __ATOMIC_RELAXED);
-+        const uint32_t next = UsbcPresence::next(prev, c.other_valid, c.other_connected, c.other_status_raw[3] >> 5);
-+        __atomic_store_n(&otherPresenceWord, next, __ATOMIC_RELEASE);
+-    port->publish(UsbcPresence::next(port->read(), c.status_valid, c.connected, c.status_raw[3] >> 5));
++    // Keep second-resource creation conditional on multi-connector capability (or explicit connector 2),
++    // but once created always update it—including after GLINK resets when cap_connectors clears to 0.
++    if (!port2 && (c.cap_connectors > 1 || c.connector == 2)) {
++        const UsbcPort unknown2 = {};
++        if (OSData *d2 = OSData::withBytes(&unknown2, sizeof unknown2)) {
++            port2 = static_cast<UsbcPort *>(const_cast<void *>(d2->getBytesNoCopy()));
++            IOService::publishResource(UsbcPresence::kResource2, d2);
++            d2->release();
++        }
 +    }
++    const auto phys = UsbcPresence::mapPhysical(
++        c.connector, c.status_valid != 0, c.connected != 0, unsigned(c.status_raw[3] >> 5),
++        c.other_valid != 0, c.other_connected != 0, unsigned(c.other_status_raw[3] >> 5));
++    port->publish(UsbcPresence::next(port->read(), phys.port1Valid, phys.port1Connected, phys.port1PartnerType));
++    if (port2) port2->publish(UsbcPresence::next(port2->read(), phys.port2Valid, phys.port2Connected, phys.port2PartnerType));
++    const uint32_t prevOther = __atomic_load_n(&otherPresenceWord, __ATOMIC_RELAXED);
++    const uint32_t nextOther = UsbcPresence::next(prevOther, phys.port2Valid, phys.port2Connected, phys.port2PartnerType);
++    __atomic_store_n(&otherPresenceWord, nextOther, __ATOMIC_RELEASE);
  }
  
 +#ifndef ELDEN_POWER_READONLY
  static void pumpPen(bool ready, uint64_t now) {
      IOLockLock(runtime.lock);
      const PenHboostBridge::Action act = penLink.bridge.nextAction(ready, now);
-@@ -928,6 +1181,7 @@ static void pumpPen(bool ready, uint64_t now) {
+@@ -928,6 +1194,7 @@ static void pumpPen(bool ready, uint64_t now) {
      }
      if (notify) wakePen();
  }
@@ -2655,7 +2675,7 @@ index 8c876e92..09d58ac9 100644
  
  static void worker(void *, wait_result_t) {
      IOLockLock(runtime.lock);
-@@ -967,27 +1221,59 @@ static void worker(void *, wait_result_t) {
+@@ -967,27 +1234,59 @@ static void worker(void *, wait_result_t) {
          }
          uint64_t now = uptimeMs();
          if (ready) pump(now);
@@ -2728,7 +2748,7 @@ index 8c876e92..09d58ac9 100644
          }
          if (notifyUsbc) {
              IOLockUnlock(runtime.lock);
-@@ -998,7 +1284,9 @@ static void worker(void *, wait_result_t) {
+@@ -998,7 +1297,9 @@ static void worker(void *, wait_result_t) {
          bool woke = false;
          if (!runtime.count && !runtime.wake) {
              uint64_t deadline;
@@ -2739,7 +2759,7 @@ index 8c876e92..09d58ac9 100644
              const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
              if (penWait && penWait < delay) delay = penWait;
              // A refresh comes on time, a pump session's without DarkWake timer coalescing (timer_call.c).
-@@ -1020,7 +1308,7 @@ static void worker(void *, wait_result_t) {
+@@ -1020,7 +1321,7 @@ static void worker(void *, wait_result_t) {
                  Sm8750ChargeContract &c = session.contract;
                  if (ready && c.quarantined) {
                      sm8750_contract_link(&c, true);
@@ -2748,7 +2768,7 @@ index 8c876e92..09d58ac9 100644
                  }
                  session.refresh = 0;
                  session.slowRefresh = 0;
-@@ -1032,13 +1320,18 @@ static void worker(void *, wait_result_t) {
+@@ -1032,13 +1333,18 @@ static void worker(void *, wait_result_t) {
          IOLockUnlock(runtime.lock);
          if (woke) erhaipower::wake();
          // A charger plugged in asleep woke the tablet, maybe with its cover closed: no sleep before charge() has decided about it.
@@ -2767,7 +2787,7 @@ index 8c876e92..09d58ac9 100644
      IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
      OSData *d = chosen ? OSDynamicCast(OSData, chosen->getProperty("erhai-battery-gauge")) : nullptr;
      uint32_t address = 0;
-@@ -1052,11 +1345,27 @@ static void gaugeStart() {
+@@ -1052,11 +1358,27 @@ static void gaugeStart() {
      if (gaugeReady) gaugeBus.take(sm8750tlmm::i2cTiming(sm8750i2c::kStandardModeNs, kGaugeStretchNs));
      else IOLog("ErhaiPower: battery gauge at %#x: the I2C pins do not map; the battery stays unknown\n", address);
      number("BatteryGaugeAddress", address);
@@ -2795,7 +2815,7 @@ index 8c876e92..09d58ac9 100644
      unsigned bootLimit = 0;
      PE_parse_boot_argn("erhai-charge-limit", &bootLimit, sizeof(bootLimit));
      chargeState = packSmcChargeState(validSmcChargeLimit(bootLimit) ? bootLimit : 0, 0);
-@@ -1087,6 +1396,13 @@ static bool start(IOService *service) {
+@@ -1087,6 +1409,13 @@ static bool start(IOService *service) {
      service->registerService();
      if (!erhai_smc_start(service))
          IOLog("ErhaiPower: AppleSMC endpoint not published; the Settings charge limit stays inactive\n");
@@ -2809,7 +2829,7 @@ index 8c876e92..09d58ac9 100644
      return true;
  }
  }
-@@ -1103,12 +1419,70 @@ class ErhaiPower : public IOService {
+@@ -1103,12 +1432,70 @@ class ErhaiPower : public IOService {
      OSDeclareDefaultStructors(ErhaiPower)
  public:
      void stop(IOService *provider) override {
@@ -2880,7 +2900,7 @@ index 8c876e92..09d58ac9 100644
          OSObject *limitObj = dict->getObject("erhai-charge-limit");
          OSObject *suspendObj = dict->getObject("erhai-input-suspend");
          OSNumber *limit = OSDynamicCast(OSNumber, limitObj), *suspend = OSDynamicCast(OSNumber, suspendObj);
-@@ -1124,6 +1498,7 @@ public:
+@@ -1124,6 +1511,7 @@ public:
          if (r.limit) erhaipower::storeChargeLimit(unsigned(r.limitValue));
          erhaipower::wakeWorker();
          return kIOReturnSuccess;
@@ -2889,7 +2909,7 @@ index 8c876e92..09d58ac9 100644
      bool start(IOService *provider) override {
          if (!IOService::start(provider) || !erhaipower::start(this)) return false;
 diff --git a/drivers/soc/power/PowerSource.cpp b/drivers/soc/power/PowerSource.cpp
-index 82884f47..3029ff1c 100644
+index 82884f4..3029ff1 100644
 --- a/drivers/soc/power/PowerSource.cpp
 +++ b/drivers/soc/power/PowerSource.cpp
 @@ -33,6 +33,7 @@ class AppleSmartBattery : public IOPMPowerSource {
@@ -2938,7 +2958,7 @@ index 82884f47..3029ff1c 100644
          powerTelemetry({});
          updateStatus();
 diff --git a/drivers/soc/power/PowerSourceMap.h b/drivers/soc/power/PowerSourceMap.h
-index ae6179d6..969942dd 100644
+index ae6179d..969942d 100644
 --- a/drivers/soc/power/PowerSourceMap.h
 +++ b/drivers/soc/power/PowerSourceMap.h
 @@ -58,8 +58,11 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
@@ -3044,7 +3064,7 @@ index ae6179d6..969942dd 100644
      p.systemLoadMw = loadMw > 0 ? uint64_t(loadMw) : 0;
      return p;
 diff --git a/drivers/soc/power/PowerValues.h b/drivers/soc/power/PowerValues.h
-index 91089152..6af5b212 100644
+index 9108915..6af5b21 100644
 --- a/drivers/soc/power/PowerValues.h
 +++ b/drivers/soc/power/PowerValues.h
 @@ -147,7 +147,7 @@ inline ReserveView reserve(Reserve &r, const PowerValues &p, uint64_t now) {
@@ -3141,7 +3161,7 @@ index 91089152..6af5b212 100644
 +};
  }
 diff --git a/drivers/soc/power/Sm8750Power/ChargeContract.h b/drivers/soc/power/Sm8750Power/ChargeContract.h
-index a38dbe86..8abf4730 100644
+index a38dbe8..8abf473 100644
 --- a/drivers/soc/power/Sm8750Power/ChargeContract.h
 +++ b/drivers/soc/power/Sm8750Power/ChargeContract.h
 @@ -105,7 +105,7 @@ enum {
@@ -3342,7 +3362,7 @@ index a38dbe86..8abf4730 100644
          if (payload < 9 || payload > (bytes == 48 ? 16u : 19u)) { sm8750_contract_fail(c, SM8750_CONTRACT_PAYLOAD, 0); return -1; }
          flags = sm8750_contract_u32(message); rdo = sm8750_contract_u32(message + 4);
 diff --git a/drivers/soc/power/Sm8750Power/UsbcObservation.h b/drivers/soc/power/Sm8750Power/UsbcObservation.h
-index 48d3faa2..a38e054e 100644
+index 48d3faa..a38e054 100644
 --- a/drivers/soc/power/Sm8750Power/UsbcObservation.h
 +++ b/drivers/soc/power/Sm8750Power/UsbcObservation.h
 @@ -23,3 +23,22 @@ static inline Sm8750UsbcObservation sm8750_usbc_observe(const Sm8750ChargeContra
@@ -3369,18 +3389,19 @@ index 48d3faa2..a38e054e 100644
 +    return s;
 +}
 diff --git a/drivers/soc/power/Sm8750Power/tests/contract_host.cpp b/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
-index 30033fdb..ea861047 100644
+index 30033fd..9b457eb 100644
 --- a/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
 +++ b/drivers/soc/power/Sm8750Power/tests/contract_host.cpp
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
  // SPDX-License-Identifier: BSD-2-Clause-Patent
  // Copyright (c) 2026 Leo Zhang.
  #include "ChargeContract.h"
 +#include "UsbcObservation.h"
++#include "../../UsbcWake.h"
  #include <cassert>
  #include <cstdio>
  #include <cstring>
-@@ -40,7 +41,7 @@ struct Ppm {
+@@ -40,7 +42,7 @@ struct Ppm {
      Sm8750ChargeContract c{};
      uint64_t now=10;
      uint64_t control=0;
@@ -3389,7 +3410,7 @@ index 30033fdb..ea861047 100644
      uint32_t rdo=fixedRdo(2,1600);
      uint32_t pdos[7]={fixed(5000,3000),fixed(9000,2000),pps(3300,11000,3000),fixed(12000,1500),fixed(15000,1500),0,0};
      unsigned count=5;
-@@ -91,8 +92,9 @@ struct Ppm {
+@@ -91,8 +93,9 @@ struct Ppm {
                  cci=1u<<31;
                  if(cmd==6) { cci|=16u<<8; msg[0]=4; msg[4]=uint8_t(connectorCount); msg[5]=missingPdoFeature?0:16; }
                  else if(cmd==0x12) {
@@ -3400,7 +3421,7 @@ index 30033fdb..ea861047 100644
                      sm8750_contract_put32(msg+4,changeOnVerify&&c.stage==Sm8750ContractVerify ? fixedRdo(1,500) : rdo);
                  } else if(cmd==0x10) {
                      unsigned offset=(control>>24)&255;
-@@ -319,4 +321,57 @@ static void asynchronousNonPd() {
+@@ -319,4 +322,84 @@ static void asynchronousNonPd() {
      uint8_t request[544]; assert(!sm8750_contract_next(&stuck.c,deadline,request));
      assert(stuck.c.quarantined && stuck.c.last_error==SM8750_CONTRACT_TIMEOUT && stuck.writes==writes && !stuck.c.status_valid);
  }
@@ -3457,13 +3478,115 @@ index 30033fdb..ea861047 100644
 +    assert(p.reads - readsBefore == 2);
 +}
 +
++static void presenceMappingAndResetInvalidation() {
++    using erhaipower::UsbcPresence;
++    // Default connector=1: primary (DFP/host=1) -> physical 1, sibling (empty) -> physical 2.
++    {
++        auto p = UsbcPresence::mapPhysical(1, true, true, 1, true, false, 0);
++        assert((UsbcPresence::next(UsbcPresence::kUnknown, p.port1Valid, p.port1Connected, p.port1PartnerType) & 3u) == UsbcPresence::kHost);
++        assert((UsbcPresence::next(UsbcPresence::kUnknown, p.port2Valid, p.port2Connected, p.port2PartnerType) & 3u) == UsbcPresence::kEmpty);
++    }
++    // Override erhai-ucsi-connector=2: primary (conn 2 UFP peripheral=2) -> physical 2, sibling (conn 1 empty) -> physical 1.
++    {
++        auto p = UsbcPresence::mapPhysical(2, true, true, 2, true, false, 0);
++        assert((UsbcPresence::next(UsbcPresence::kUnknown, p.port1Valid, p.port1Connected, p.port1PartnerType) & 3u) == UsbcPresence::kEmpty);
++        assert((UsbcPresence::next(UsbcPresence::kUnknown, p.port2Valid, p.port2Connected, p.port2PartnerType) & 3u) == UsbcPresence::kPeripheral);
++    }
++    // Transport reset clears cap_connectors/status_valid/other_valid -> existing port2 must transition Empty -> Unknown.
++    {
++        uint32_t port1 = UsbcPresence::kHost;
++        uint32_t port2 = UsbcPresence::next(UsbcPresence::kHost, true, false, 0);  // kEmpty with detach count=1
++        assert(UsbcPresence::empty(port2));
++        auto p = UsbcPresence::mapPhysical(1, false, false, 0, false, false, 0);
++        port1 = UsbcPresence::next(port1, p.port1Valid, p.port1Connected, p.port1PartnerType);
++        port2 = UsbcPresence::next(port2, p.port2Valid, p.port2Connected, p.port2PartnerType);
++        assert((port1 & 3u) == UsbcPresence::kUnknown);
++        assert((port2 & 3u) == UsbcPresence::kUnknown && !UsbcPresence::empty(port2));
++    }
++}
++
 +int main() {
-+    dualConnectorDrain(); pdWithoutPdosRefreshSkipsProbe(); decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
++    presenceMappingAndResetInvalidation(); dualConnectorDrain(); pdWithoutPdosRefreshSkipsProbe(); decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
 diff --git a/drivers/soc/power/UsbcWake.h b/drivers/soc/power/UsbcWake.h
-index 4251735b..6109c474 100644
+index 4251735..60b157a 100644
 --- a/drivers/soc/power/UsbcWake.h
 +++ b/drivers/soc/power/UsbcWake.h
-@@ -121,6 +121,25 @@ struct UsbcWakeTracker {
+@@ -16,16 +16,37 @@ namespace erhaipower {
+ // stands (no failure, link change or change indication since). A refresh or a repeated status changes nothing.
+ struct UsbcPresence {
+     static constexpr const char *kResource = "ErhaiUsbcPresence";
++    static constexpr const char *kResource2 = "ErhaiUsbcPresence2";
+     static constexpr uint32_t kUnknown = 0, kEmpty = 1, kHost = 2, kPeripheral = 3;   // kHost: a computer or a charger
+ 
+     // UCSI's connector partner type: 2 a UFP, 4 a powered cable and a UFP.
+     static bool peripheral(unsigned partnerType) { return partnerType == 2 || partnerType == 4; }
+-    static uint32_t next(uint32_t word, bool known, bool connected, unsigned partnerType)
++    static uint32_t next(uint32_t word, bool known, bool connected, unsigned partnerType = 0)
+     {
+         const uint32_t state = !known ? kUnknown : !connected ? kEmpty : peripheral(partnerType) ? kPeripheral : kHost;
+         return ((word & ~3u) + (state == kEmpty && (word & 3u) != kEmpty ? 4u : 0u)) | state;
+     }
+     static uint32_t detaches(uint32_t word) { return word >> 2; }
++    static bool empty(uint32_t word) { return (word & 3u) == kEmpty; }
++
++    struct PhysicalPair {
++        bool port1Valid = false, port1Connected = false;
++        unsigned port1PartnerType = 0;
++        bool port2Valid = false, port2Connected = false;
++        unsigned port2PartnerType = 0;
++    };
++
++    // Map primary (c.connector) and sibling snapshots to physical connector 1 (ErhaiUsbcPresence)
++    // and physical connector 2 (ErhaiUsbcPresence2), preserving connector=1 default and swapping
++    // when erhai-ucsi-connector=2 is configured.
++    static PhysicalPair mapPhysical(uint8_t primaryConnector,
++                                    bool primaryValid, bool primaryConnected, unsigned primaryPartnerType,
++                                    bool otherValid, bool otherConnected, unsigned otherPartnerType)
++    {
++        if (primaryConnector == 2)
++            return {otherValid, otherConnected, otherPartnerType, primaryValid, primaryConnected, primaryPartnerType};
++        return {primaryValid, primaryConnected, primaryPartnerType, otherValid, otherConnected, otherPartnerType};
++    }
+ };
+ 
+ // Sm8750Dwc3's VBUS/session override: on for a computer or a charger only. On an empty port the D+ pull-up it enables feeds an
+@@ -60,15 +81,30 @@ struct UsbcPort {
+ 
+ #ifdef KERNEL
+     // Published once ErhaiPower's worker runs, for the rest of the boot; null until then, and without ErhaiPower.
+-    static UsbcPort *find()
++    static UsbcPort *findPort(uint8_t connector = 1)
+     {
++        if (connector == 2) {
++            static UsbcPort *published2;
++            UsbcPort *p = __atomic_load_n(&published2, __ATOMIC_ACQUIRE);
++            if (!p)
++                if (OSData *d = OSDynamicCast(OSData, IOService::getResourceService()->getProperty(UsbcPresence::kResource2)))
++                    if (d->getLength() == sizeof(UsbcPort)) {
++                        p = static_cast<UsbcPort *>(const_cast<void *>(d->getBytesNoCopy()));
++                        __atomic_store_n(&published2, p, __ATOMIC_RELEASE);
++                    }
++            return p;
++        }
+         static UsbcPort *published;
+-        if (!published)
++        UsbcPort *p = __atomic_load_n(&published, __ATOMIC_ACQUIRE);
++        if (!p)
+             if (OSData *d = OSDynamicCast(OSData, IOService::getResourceService()->getProperty(UsbcPresence::kResource)))
+-                if (d->getLength() == sizeof(UsbcPort))
+-                    published = static_cast<UsbcPort *>(const_cast<void *>(d->getBytesNoCopy()));
+-        return published;
++                if (d->getLength() == sizeof(UsbcPort)) {
++                    p = static_cast<UsbcPort *>(const_cast<void *>(d->getBytesNoCopy()));
++                    __atomic_store_n(&published, p, __ATOMIC_RELEASE);
++                }
++        return p;
+     }
++    static UsbcPort *find() { return findPort(1); }
+     uint32_t read() const { return __atomic_load_n(&word, __ATOMIC_ACQUIRE); }
+     // The reader that sleeps: with its word registered before it reads, no change goes unseen.
+     void follow(volatile uint32_t *wake) { __atomic_store_n(&waiter, wake, __ATOMIC_SEQ_CST); }
+@@ -121,6 +157,25 @@ struct UsbcWakeTracker {
      }
  };
  
@@ -3490,7 +3613,7 @@ index 4251735b..6109c474 100644
      uint32_t claimed = 0;
      void (*wake)(void *) = nullptr;
 diff --git a/drivers/soc/power/compile.py b/drivers/soc/power/compile.py
-index ec182269..b064ac55 100644
+index ec18226..b064ac5 100644
 --- a/drivers/soc/power/compile.py
 +++ b/drivers/soc/power/compile.py
 @@ -26,29 +26,43 @@ def constant(kind, name, table, fields):
@@ -3571,7 +3694,7 @@ index ec182269..b064ac55 100644
  
  if __name__ == '__main__':
 diff --git a/drivers/soc/power/protocol/BatteryBattmgr.c b/drivers/soc/power/protocol/BatteryBattmgr.c
-index 19f97781..6a8d1a43 100644
+index 19f9778..6a8d1a4 100644
 --- a/drivers/soc/power/protocol/BatteryBattmgr.c
 +++ b/drivers/soc/power/protocol/BatteryBattmgr.c
 @@ -11,6 +11,7 @@
@@ -3680,7 +3803,7 @@ index 19f97781..6a8d1a43 100644
      } else {
          b->value[b->cursor] = (int32_t)value;
 diff --git a/drivers/soc/power/protocol/BatteryBattmgr.h b/drivers/soc/power/protocol/BatteryBattmgr.h
-index d277319c..bfbece9d 100644
+index d277319..bfbece9 100644
 --- a/drivers/soc/power/protocol/BatteryBattmgr.h
 +++ b/drivers/soc/power/protocol/BatteryBattmgr.h
 @@ -33,6 +33,8 @@ extern "C" {
@@ -3722,7 +3845,7 @@ index d277319c..bfbece9d 100644
      /* writes: queued, then one in flight (fields wait meanwhile) */
 diff --git a/drivers/soc/power/tests/elden_charge_limit.cpp b/drivers/soc/power/tests/elden_charge_limit.cpp
 new file mode 100644
-index 00000000..80f0a37e
+index 0000000..80f0a37
 --- /dev/null
 +++ b/drivers/soc/power/tests/elden_charge_limit.cpp
 @@ -0,0 +1,530 @@
@@ -4257,7 +4380,7 @@ index 00000000..80f0a37e
 +    return 0;
 +}
 diff --git a/drivers/soc/power/tests/power-source/power_source.cpp b/drivers/soc/power/tests/power-source/power_source.cpp
-index fb26b488..9aade50c 100644
+index fb26b48..9aade50 100644
 --- a/drivers/soc/power/tests/power-source/power_source.cpp
 +++ b/drivers/soc/power/tests/power-source/power_source.cpp
 @@ -223,6 +223,54 @@ int main() {
@@ -4317,7 +4440,7 @@ index fb26b488..9aade50c 100644
      return 0;
  }
 diff --git a/drivers/soc/power/tests/reserve.cpp b/drivers/soc/power/tests/reserve.cpp
-index 942c4999..51a505c8 100644
+index 942c499..51a505c 100644
 --- a/drivers/soc/power/tests/reserve.cpp
 +++ b/drivers/soc/power/tests/reserve.cpp
 @@ -130,11 +130,11 @@ static void usbHvcMenu() {
@@ -4335,7 +4458,7 @@ index 942c4999..51a505c8 100644
      PackCycles c;
      assert(!c.known && c.count == 0);
 diff --git a/drivers/soc/power/tests/telemetry.cpp b/drivers/soc/power/tests/telemetry.cpp
-index 750618d2..4be76e89 100644
+index 750618d..4be76e8 100644
 --- a/drivers/soc/power/tests/telemetry.cpp
 +++ b/drivers/soc/power/tests/telemetry.cpp
 @@ -317,7 +317,137 @@ static void testLimitHeld() {
@@ -4477,7 +4600,7 @@ index 750618d2..4be76e89 100644
      testSupervoocPump();
      testPpsPump();
 diff --git a/drivers/soc/power/tests/wire.c b/drivers/soc/power/tests/wire.c
-index d67be223..c4d578ff 100644
+index d67be22..c4d578f 100644
 --- a/drivers/soc/power/tests/wire.c
 +++ b/drivers/soc/power/tests/wire.c
 @@ -54,5 +54,115 @@ int main(void)
@@ -4597,7 +4720,7 @@ index d67be223..c4d578ff 100644
      return 0;
  }
 diff --git a/drivers/soc/sensors/Sm8750Sensors/SensorsClient.c b/drivers/soc/sensors/Sm8750Sensors/SensorsClient.c
-index c3e8fc7e..f98004c4 100644
+index c3e8fc7..f98004c 100644
 --- a/drivers/soc/sensors/Sm8750Sensors/SensorsClient.c
 +++ b/drivers/soc/sensors/Sm8750Sensors/SensorsClient.c
 @@ -3,9 +3,13 @@
@@ -4617,7 +4740,7 @@ index c3e8fc7e..f98004c4 100644
  static uint64_t now(ScClient *c) {return c->ops->now_ms(c->ops->context);}
  
 diff --git a/drivers/soc/sensors/Sm8750Sensors/SensorsClient.h b/drivers/soc/sensors/Sm8750Sensors/SensorsClient.h
-index 7b44e630..ae472af2 100644
+index 7b44e63..ae472af 100644
 --- a/drivers/soc/sensors/Sm8750Sensors/SensorsClient.h
 +++ b/drivers/soc/sensors/Sm8750Sensors/SensorsClient.h
 @@ -14,17 +14,19 @@
@@ -4643,7 +4766,7 @@ index 7b44e630..ae472af2 100644
  typedef struct {
      void *context;
 diff --git a/drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c b/drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c
-index 79209c09..7aa4dcdc 100644
+index 79209c0..7aa4dcd 100644
 --- a/drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c
 +++ b/drivers/soc/sensors/Sm8750Sensors/SensorsLoad.c
 @@ -57,7 +57,7 @@ uint32_t sl_contents(const SspPack *pack)
@@ -4656,7 +4779,7 @@ index 79209c09..7aa4dcdc 100644
      if (ssp_find(pack, "/sys/devices/soc0/soc_id") >= 0) bits |= SL_HAS_SOC0;
      return bits;
 diff --git a/drivers/soc/sensors/Sm8750Sensors/tests/erhai_board.c b/drivers/soc/sensors/Sm8750Sensors/tests/erhai_board.c
-index ed949b4a..c32a8fdd 100644
+index ed949b4..c32a8fd 100644
 --- a/drivers/soc/sensors/Sm8750Sensors/tests/erhai_board.c
 +++ b/drivers/soc/sensors/Sm8750Sensors/tests/erhai_board.c
 @@ -659,6 +659,14 @@ static void client(void)
@@ -4688,7 +4811,7 @@ index ed949b4a..c32a8fdd 100644
      policy();
      qmi_sns();
 diff --git a/drivers/soc/sensors/board-header.py b/drivers/soc/sensors/board-header.py
-index 89d39d27..955f5727 100755
+index 89d39d2..955f572 100755
 --- a/drivers/soc/sensors/board-header.py
 +++ b/drivers/soc/sensors/board-header.py
 @@ -35,6 +35,7 @@ def main(board, output):
@@ -4700,7 +4823,7 @@ index 89d39d27..955f5727 100755
          f'#define SL_PATH {json.dumps(sensors["esp_path"])}',
          f'#define PS_CONTEXT_BANK {bank}u',
 diff --git a/drivers/soc/thermal/ErhaiThermalBoard.h b/drivers/soc/thermal/ErhaiThermalBoard.h
-index 5b42ea56..93080410 100644
+index 5b42ea5..9308041 100644
 --- a/drivers/soc/thermal/ErhaiThermalBoard.h
 +++ b/drivers/soc/thermal/ErhaiThermalBoard.h
 @@ -16,12 +16,24 @@ constexpr Controller tsens[] = {{0xc228000,15,12},{0xc229000,7,4},{0xc22a000,16,
@@ -4746,7 +4869,7 @@ index 5b42ea56..93080410 100644
  constexpr uint32_t kSettleUs[16] = {15, 100, 200, 300, 400, 500, 600, 700, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 128000};
  
 diff --git a/drivers/soc/thermal/Governor.h b/drivers/soc/thermal/Governor.h
-index a84ce5c6..303fe90f 100644
+index a84ce5c..303fe90 100644
 --- a/drivers/soc/thermal/Governor.h
 +++ b/drivers/soc/thermal/Governor.h
 @@ -330,6 +330,15 @@ class Tracker {
@@ -4852,7 +4975,7 @@ index a84ce5c6..303fe90f 100644
      __atomic_store_n(&lastUpdate, clock(), __ATOMIC_RELEASE);
      __atomic_store_n(&nextLevel, uint32_t(target), __ATOMIC_RELEASE);
 diff --git a/drivers/soc/thermal/SchedulerCallbacks.inc b/drivers/soc/thermal/SchedulerCallbacks.inc
-index dcae9c03..c50b4d4c 100644
+index dcae9c0..c50b4d4 100644
 --- a/drivers/soc/thermal/SchedulerCallbacks.inc
 +++ b/drivers/soc/thermal/SchedulerCallbacks.inc
 @@ -9,6 +9,7 @@ struct SchedState {
@@ -4921,7 +5044,7 @@ index dcae9c03..c50b4d4c 100644
              setFrequency(unsigned(d), schedState.domains[d].levels[appliedTarget].khz);
              __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
 diff --git a/drivers/soc/thermal/Sm8750Thermal.cpp b/drivers/soc/thermal/Sm8750Thermal.cpp
-index 17e44cbd..d0ec2989 100644
+index 17e44cb..d0ec298 100644
 --- a/drivers/soc/thermal/Sm8750Thermal.cpp
 +++ b/drivers/soc/thermal/Sm8750Thermal.cpp
 @@ -42,13 +42,15 @@ int reboot_kernel(int howto, char *message);
@@ -5182,7 +5305,7 @@ index 17e44cbd..d0ec2989 100644
      cleanup();
      IOService::stop(provider);
 diff --git a/drivers/soc/thermal/ThermalEnvelope.h b/drivers/soc/thermal/ThermalEnvelope.h
-index 48d74da5..65fb1fc2 100644
+index 48d74da..65fb1fc 100644
 --- a/drivers/soc/thermal/ThermalEnvelope.h
 +++ b/drivers/soc/thermal/ThermalEnvelope.h
 @@ -30,10 +30,23 @@ struct Instance {
@@ -5487,7 +5610,7 @@ index 48d74da5..65fb1fc2 100644
  }  // namespace sm8750thermal::envelope
 diff --git a/drivers/soc/thermal/tests/pressure_filter.cpp b/drivers/soc/thermal/tests/pressure_filter.cpp
 new file mode 100644
-index 00000000..a72211e7
+index 0000000..a72211e
 --- /dev/null
 +++ b/drivers/soc/thermal/tests/pressure_filter.cpp
 @@ -0,0 +1,189 @@
@@ -5681,7 +5804,7 @@ index 00000000..a72211e7
 +    return 0;
 +}
 diff --git a/drivers/soc/thermal/tests/registered_callbacks.inc b/drivers/soc/thermal/tests/registered_callbacks.inc
-index 36d1d4b7..729b627e 100644
+index 36d1d4b..729b627 100644
 --- a/drivers/soc/thermal/tests/registered_callbacks.inc
 +++ b/drivers/soc/thermal/tests/registered_callbacks.inc
 @@ -12,6 +12,7 @@ enum {
@@ -5702,7 +5825,7 @@ index 36d1d4b7..729b627e 100644
  #include "../SchedulerCallbacks.inc"
 diff --git a/drivers/soc/thermal/tests/thermal_tuning.cpp b/drivers/soc/thermal/tests/thermal_tuning.cpp
 new file mode 100644
-index 00000000..51832ccd
+index 0000000..51832cc
 --- /dev/null
 +++ b/drivers/soc/thermal/tests/thermal_tuning.cpp
 @@ -0,0 +1,605 @@

@@ -148,11 +148,13 @@ inline bool saveVault(const elden_unlock::VaultEnvelope &v) {
 inline std::string loadPrevHardwareUuid() {
     std::string raw;
     if (!readTextFile(kPrevHwUuidPath, raw)) return "";
-    while (!raw.empty() && (raw.back() == '\n' || raw.back() == '\r' || raw.back() == ' ' || raw.back() == '\t')) {
+    const size_t nl = raw.find_first_of("\r\n");
+    if (nl != std::string::npos) raw.resize(nl);
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) {
         raw.pop_back();
     }
     size_t start = 0;
-    while (start < raw.size() && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n')) {
+    while (start < raw.size() && (raw[start] == ' ' || raw[start] == '\t')) {
         ++start;
     }
     if (start > 0) raw.erase(0, start);
@@ -162,6 +164,32 @@ inline std::string loadPrevHardwareUuid() {
 
 inline void clearPrevHardwareUuid() {
     (void)unlink(kPrevHwUuidPath);
+}
+
+inline void markPrevHardwareUuidSlotMigrated(const std::string &prevUuid,
+                                             bool migratedPinSlot,
+                                             bool otherSlotEnabled) {
+    if (!otherSlotEnabled || prevUuid.empty()) {
+        clearPrevHardwareUuid();
+        return;
+    }
+    bool pinDone = migratedPinSlot;
+    bool patDone = !migratedPinSlot;
+    std::string raw;
+    if (readTextFile(kPrevHwUuidPath, raw)) {
+        const size_t nl = raw.find('\n');
+        if (nl != std::string::npos) {
+            const std::string meta = raw.substr(nl + 1);
+            if (meta.find("migrated:pin") != std::string::npos) pinDone = true;
+            if (meta.find("migrated:pattern") != std::string::npos) patDone = true;
+        }
+    }
+    if (pinDone && patDone) {
+        clearPrevHardwareUuid();
+        return;
+    }
+    std::string state = prevUuid + "\nmigrated:" + (pinDone ? "pin" : "pattern") + "\n";
+    (void)writeTextFileAtomic(kPrevHwUuidPath, state, 0600);
 }
 
 inline elden_unlock::LockoutState loadLockout() {

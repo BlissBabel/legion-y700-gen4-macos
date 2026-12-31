@@ -111,6 +111,9 @@ final class ToolboxViewModel: ObservableObject {
     @Published var bannerIsError = false
     @Published var identityRepairedPendingReboot = false
     @Published var repairingIdentity = false
+    @Published var confirmRepairIdentity = false
+    @Published var confirmRestoreLock = false
+    @Published var confirmEnsureIdentity = false
     @Published var selectedSection: ToolboxSection? = .overview
     @Published var permissionFilter: PermissionFilter = .ungrantedOnly
     @Published var package = ComponentPackage.bundled()
@@ -721,7 +724,6 @@ private struct ToolboxRootView: View {
 private struct OverviewPage: View {
     let snap: ToolboxSnapshot
     @ObservedObject var vm: ToolboxViewModel
-    @State private var confirmRepairIdentity = false
 
     var body: some View {
         ScrollView {
@@ -748,12 +750,12 @@ private struct OverviewPage: View {
                                 .buttonStyle(.bordered)
                         } else if let otaPath = snap.system.ensureIdentityOtaPath {
                             Button(vm.repairingIdentity ? "正在写入…" : "一键补齐身份…") {
-                                confirmRepairIdentity = true
+                                vm.confirmRepairIdentity = true
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(.orange)
                             .disabled(vm.repairingIdentity)
-                            .confirmationDialog("确认补齐本机独立设备身份（IDENTITY.BIN）？", isPresented: $confirmRepairIdentity) {
+                            .confirmationDialog("确认补齐本机独立设备身份（IDENTITY.BIN）？", isPresented: $vm.confirmRepairIdentity) {
                                 Button("生成并写入 ESP") { vm.repairDeviceIdentity(otaPath: otaPath) }
                                 Button("取消", role: .cancel) {}
                             } message: {
@@ -1440,8 +1442,6 @@ private struct ToolRowCard: View {
 private struct DiagnosticsPage: View {
     let snap: ToolboxSnapshot
     @ObservedObject var vm: ToolboxViewModel
-    @State private var confirmRestoreLock = false
-    @State private var confirmEnsureIdentity = false
 
     private var identityStatusLabel: String {
         if vm.identityRepairedPendingReboot { return "已补齐（重启后生效）" }
@@ -1494,14 +1494,14 @@ private struct DiagnosticsPage: View {
                         if snap.system.ensureIdentityOtaPath != nil {
                             if snap.system.deviceIdentity == .missing && !vm.identityRepairedPendingReboot {
                                 Button(vm.repairingIdentity ? "正在写入…" : "一键补齐…") {
-                                    confirmEnsureIdentity = true
+                                    vm.confirmEnsureIdentity = true
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .tint(.orange)
                                 .disabled(vm.repairingIdentity)
                             } else {
                                 Button(vm.repairingIdentity ? "核验中…" : "核验并备份…") {
-                                    confirmEnsureIdentity = true
+                                    vm.confirmEnsureIdentity = true
                                 }
                                 .disabled(vm.repairingIdentity)
                             }
@@ -1509,7 +1509,7 @@ private struct DiagnosticsPage: View {
                             Button("先更新 OTA 组件") { vm.selectedSection = .tools }
                         }
                     }
-                    .confirmationDialog("执行 elden-ota ensure-identity？", isPresented: $confirmEnsureIdentity) {
+                    .confirmationDialog("执行 elden-ota ensure-identity？", isPresented: $vm.confirmEnsureIdentity) {
                         if let otaPath = snap.system.ensureIdentityOtaPath {
                             Button("确认执行") { vm.repairDeviceIdentity(otaPath: otaPath) }
                         }
@@ -1525,9 +1525,9 @@ private struct DiagnosticsPage: View {
                             Text("遇到锁屏异常时，从原厂备份即时恢复 system.login.console。").font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("恢复原生锁屏…", role: .destructive) { confirmRestoreLock = true }
+                        Button("恢复原生锁屏…", role: .destructive) { vm.confirmRestoreLock = true }
                     }
-                    .confirmationDialog("确认恢复系统原生登录窗口？", isPresented: $confirmRestoreLock) {
+                    .confirmationDialog("确认恢复系统原生登录窗口？", isPresented: $vm.confirmRestoreLock) {
                         Button("恢复原生锁屏", role: .destructive) {
                             vm.runAdminCommand("bash '\(restore)'", successFallback: "已恢复系统原生登录窗口。")
                         }
