@@ -555,7 +555,9 @@ def init_self_update_state(
     return state
 
 
-def verified_prebuilt(state: WizardState, args: argparse.Namespace, live_disk: dict | None, *, writing: bool) -> Path:
+def verified_prebuilt(
+    state: WizardState, args: argparse.Namespace, live_disk: dict | None, *, writing: bool
+) -> tuple[Path, str | None]:
     prebuilt_dir = releases.ensure_prebuilt_archives(
         state,
         tag=args.release_tag,
@@ -564,14 +566,18 @@ def verified_prebuilt(state: WizardState, args: argparse.Namespace, live_disk: d
         expected_sums_sha256=args.expected_sums_sha256,
         dry_run=args.dry_run,
     )
-    if not args.dry_run and args.expected_sums_sha256:
+    if args.dry_run:
+        return prebuilt_dir, releases.prebuilt_release_tag({}, args.release_tag)
+    if args.expected_sums_sha256:
         if sha256_file(prebuilt_dir / "PREBUILT-SHA256SUMS") != args.expected_sums_sha256:
             raise RuntimeError("发布包在检查后发生变化，请重新检查系统更新。")
+    manifest = json.loads((prebuilt_dir / "prebuilt-manifest.json").read_bytes())
+    resolved_tag = releases.prebuilt_release_tag(manifest, args.release_tag)
     if writing and (args.repair_menu or args.expected_sums_sha256 or not (args.prebuilt_dir or args.release_tag)):
-        blocker = migration_blocker(json.loads((prebuilt_dir / "prebuilt-manifest.json").read_bytes()), live_disk)
+        blocker = migration_blocker(manifest, live_disk)
         if blocker:
             raise RuntimeError(blocker)
-    return prebuilt_dir
+    return prebuilt_dir, resolved_tag
 
 
 STAGED_APPLY_NAME = "staged-apply.json"
@@ -636,6 +642,11 @@ def run_apply_staged(state: WizardState, args: argparse.Namespace) -> int:
         emit_gui_event("done", mode="repair_menu", title="启动菜单已修复", detail="下次重启时生效。", percent=100)
         return 0
 
+    # Only the stage that generated this BOOT.BIN can identify its release.
+    # The wizard state and prebuilt/latest may have changed since then.
+    resolved_tag = releases.prebuilt_release_tag(staged)
+    if args.release_tag not in (None, "latest", resolved_tag):
+        raise ValueError("暂存系统与指定版本不符，请重新准备更新。")
     boot_bin = Path(str(staged["boot_bin"]))
     expected_boot_sha = str(staged["boot_sha256"])
     if not args.dry_run:
@@ -681,7 +692,6 @@ def run_apply_staged(state: WizardState, args: argparse.Namespace) -> int:
         apply_cmd.append("--force-battery")
     console.run_cmd(apply_cmd, dry_run=args.dry_run)
 
-    resolved_tag = str(staged.get("release_tag") or "") or (args.release_tag or state.prebuilt_tag or None)
     prebuilt_dir = Path(str(staged["prebuilt_dir"])) if staged.get("prebuilt_dir") else work_root / "prebuilt"
     if not skip_toolkit:
         emit_gui_event("step", step=5, total=5, stage="toolkit", title="同步配套软件", detail="正在检查并同步匹配版本的 EldenCenter 配套软件…", percent=95)
@@ -731,7 +741,7 @@ def repair_menu(state: WizardState, args: argparse.Namespace, *, writing: bool) 
     from multiboot.boot_hook_elden import load_prebuilt_boot_archive
     from verify_release import check_unixnu_efi
 
-    dist = verified_prebuilt(state, args, probe_live_tablet_root_disk(), writing=writing)
+    dist, _ = verified_prebuilt(state, args, probe_live_tablet_root_disk(), writing=writing)
     if args.dry_run:
         print("预演：核对当前系统版本后，只修复启动菜单程序。")
         return 0
@@ -890,17 +900,9 @@ def sync_release_toolkit(
         print(console.c_cyan("  [5b/5] 已按 --skip-toolkit 跳过配套软件联动更新。"))
         return False
 
-    # "latest" can advance while we assemble the system. Use the verified
-    # system manifest to pin the companion archive across the stage/apply split.
-    manifest = prebuilt_dir / "prebuilt-manifest.json"
-    if manifest.is_file():
-        installed = json.loads(manifest.read_bytes()).get("release_tag")
-        if installed:
-            if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)*-elden", installed):
-                raise ValueError("系统清单版本格式异常。")
-            if resolved_tag not in (None, "latest", installed):
-                raise ValueError("系统与配套工具版本不符。")
-            resolved_tag = installed
+    if not resolved_tag or resolved_tag == "latest":
+        print(console.c_yellow("  [5b/5] 系统清单未锁定具体版本，已跳过软件联动更新。"))
+        return False
 
     archive_path: Path | None = None
     explicit_archive = getattr(args, "toolkit_archive", None)
@@ -923,7 +925,7 @@ def sync_release_toolkit(
             if sha256_file(cand) != picked[1]:
                 raise RuntimeError(f"本地配套工具包 SHA-256 校验失败：{cand.name}")
             archive_path = cand
-    elif resolved_tag and state.mirror_mode != "offline":
+    if archive_path is None and state.mirror_mode != "offline":
         if dry_run:
             print(console.c_cyan(f"  [DRY-RUN] [5b/5] 将同步拉取并安装 {resolved_tag} 对应 EldenCenter 配套套件（本机封签保权限）"))
             return True
@@ -1054,7 +1056,7 @@ def run_self_update(args: argparse.Namespace) -> int:
             timeout_s=5.0,
         )
     emit_gui_event("step", step=3, total=5, stage="download", title="下载系统预编译包", detail=f"正在通过 {tablet_downloads.mirror_label(state.mirror_mode)} 拉取内核、驱动与图形预编译包（支持自动轮转兜底）…", percent=22)
-    prebuilt_dir = verified_prebuilt(state, args, live_disk, writing=writing)
+    prebuilt_dir, resolved_tag = verified_prebuilt(state, args, live_disk, writing=writing)
     emit_gui_event("step", step=3, total=5, stage="download", title="准备驱动补丁集", detail="正在校验并准备上游驱动补丁…", percent=52)
     if args.upstream_dir:
         state.upstream_dir = str(args.upstream_dir.expanduser().resolve())
@@ -1111,7 +1113,6 @@ def run_self_update(args: argparse.Namespace) -> int:
     print(console.c_green(f"  [4/5] 无盘组装并通过 verify_release + store-seed 硬门禁：{boot_bin}"))
 
     if args.stage_only:
-        resolved_tag = args.release_tag or (state.prebuilt_tag or None)
         touch_bin = fw_files.get("novatek_ts_csot_3k_fw.bin")
         boot_sha = "dryrun" if args.dry_run else sha256_file(boot_bin)
         write_staged_apply_manifest(
@@ -1172,7 +1173,6 @@ def run_self_update(args: argparse.Namespace) -> int:
         console.run_cmd(uefi_cmd, dry_run=args.dry_run)
 
     console.run_cmd(apply_cmd, dry_run=args.dry_run)
-    resolved_tag = args.release_tag or (state.prebuilt_tag or None)
     try:
         sync_release_toolkit(
             state,

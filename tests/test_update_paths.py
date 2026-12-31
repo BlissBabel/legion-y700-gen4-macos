@@ -280,19 +280,78 @@ class UpdatePaths(unittest.TestCase):
             self.assertEqual(su.resolve_latest_prerelease_tag(state), ("v1.1.0-elden", True))
         self.assertEqual(opener.open.call_count, 2)
 
+    def test_local_prebuilt_replaces_cached_tag_but_respects_explicit_pin(self):
+        su = self.su
+        stable, preview = "v1.0.6-elden", "v1.1.0-elden"
+        state = su.WizardState(work_dir=str(self.work), mirror_mode="offline", prebuilt_tag=stable)
+        local = self.root / "local"
+        local.mkdir()
+        for name in su.releases.PREBUILT_REQUIRED_FILES:
+            (local / name).touch()
+        manifest = local / "prebuilt-manifest.json"
+        manifest.write_text(json.dumps({"release_tag": preview}))
+        archive = f"legion-y700-gen4-macos-toolkit-{preview}-macos-arm64.tar.gz"
+        (local / archive).write_bytes(b"toolkit")
+        (local / "SHA256SUMS.txt").write_text(f"{hashlib.sha256(b'toolkit').hexdigest()}  {archive}\n")
+        args = mock.Mock(skip_toolkit=False, toolkit_archive=None)
+        with (mock.patch.object(su.releases, "run_cmd"), contextlib.redirect_stdout(io.StringIO()),
+              mock.patch.object(su.tablet_downloads, "TabletDownloads") as transfers):
+            with self.assertRaisesRegex(ValueError, "版本不符"):
+                su.releases.ensure_prebuilt_archives(state, local_dir=local, tag=stable)
+            self.assertEqual(state.prebuilt_tag, stable)
+            self.assertFalse(self.work.exists())
+            directory = su.releases.ensure_prebuilt_archives(state, local_dir=local)
+            self.assertEqual(su.WizardState.load(self.work).prebuilt_tag, preview)
+            self.assertTrue(su.sync_release_toolkit(state, args, prebuilt_dir=directory,
+                                                   resolved_tag=state.prebuilt_tag, dry_run=True))
+            manifest.write_text("{}")
+            su.releases.ensure_prebuilt_archives(state)
+            self.assertEqual(su.WizardState.load(self.work).prebuilt_tag, "")
+            self.assertFalse(su.sync_release_toolkit(state, args, prebuilt_dir=directory,
+                                                    resolved_tag=state.prebuilt_tag, dry_run=True))
+            transfers.assert_not_called()
+
     def test_companion_uses_the_verified_system_version_across_staging(self):
         su = self.su
-        state = su.WizardState(work_dir=str(self.work), mirror_mode="official")
-        args = mock.Mock(skip_toolkit=False, toolkit_archive=None)
-        tag = "v1.1.0-elden"
-        (self.root / "prebuilt-manifest.json").write_text(json.dumps({"release_tag": tag}))
-        with mock.patch.object(su.tablet_downloads, "TabletDownloads") as transfers:
-            transfers.return_value.download.side_effect = TimeoutError("test")
-            with self.assertRaises(TimeoutError):
-                su.sync_release_toolkit(state, args, prebuilt_dir=self.root, resolved_tag="latest")
-            transfers.assert_called_once_with(tag)
-            with self.assertRaisesRegex(ValueError, "版本不符"):
-                su.sync_release_toolkit(state, args, prebuilt_dir=self.root, resolved_tag="v1.0.6-elden")
+        stable, preview = "v1.0.6-elden", "v1.1.0-elden"
+        cache = self.work / "prebuilt/latest"
+        cache.mkdir(parents=True)
+        manifest = cache / "prebuilt-manifest.json"
+        manifest.write_text(json.dumps({"release_tag": stable}))
+        boot = self.work / "assemble/release/BOOT.BIN"
+        boot.parent.mkdir(parents=True)
+        boot.write_bytes(b"boot-1.0.6")
+        args = ["--work-dir", str(self.work), "--mirror", "official", "--upstream-dir", str(self.root)]
+        with (mock.patch.object(su, "collect_local_tablet_firmware", return_value={}),
+              mock.patch.object(su, "resolve_scan_anchor_dir", return_value=self.root),
+              mock.patch.object(su, "probe_live_tablet_root_disk", return_value=None),
+              mock.patch.object(su, "ota_supports_ensure_identity", return_value=False),
+              mock.patch.object(su.releases, "ensure_prebuilt_archives", return_value=cache),
+              mock.patch.object(su.console, "run_cmd") as run,
+              mock.patch.object(su.tablet_downloads, "TabletDownloads") as transfers,
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(su.main(args + ["--stage-only", "--release-tag", preview]), 1)
+            run.assert_not_called()
+            self.assertEqual(su.main(args + ["--stage-only"]), 0)
+            staged = json.loads((self.work / su.STAGED_APPLY_NAME).read_text())
+            self.assertEqual(staged["release_tag"], stable)
+            self.assertEqual(staged["boot_sha256"], su.sha256_file(boot))
+            manifest.write_text(json.dumps({"release_tag": preview}))
+            (cache / "SHA256SUMS.txt").write_text("0" * 64 + f"  legion-y700-gen4-macos-toolkit-{preview}-macos-arm64.tar.gz\n")
+            state = su.WizardState.load(self.work)
+            state.prebuilt_tag = preview
+            state.save()
+            run.reset_mock()
+            transfers.reset_mock()
+            transfers.return_value.download.side_effect = TimeoutError("stop before installation")
+            self.assertEqual(su.main(args + ["--apply-staged", "--release-tag", preview]), 1)
+            run.assert_not_called()
+            self.assertEqual(su.main(args + ["--apply-staged"]), 0)
+            run.assert_called_once()
+            self.assertIn("apply", run.call_args.args[0])
+            transfers.assert_called_once_with(stable)
+            transfers.return_value.download.assert_called_once()
+            self.assertIn(f"/download/{stable}/SHA256SUMS.txt", transfers.return_value.download.call_args.args[0])
 
     def test_official_mirror_rejects_invalid_assets(self):
         net = self.su.network
@@ -392,6 +451,7 @@ class UpdatePaths(unittest.TestCase):
         dist.mkdir()
         for name in su.releases.PREBUILT_REQUIRED_FILES:
             (dist / name).touch()
+        (dist / "prebuilt-manifest.json").write_bytes(self.manifest)
         args = ["--work-dir", str(self.work), "--mirror", "official", "--no-save-mirror", "--repair-menu"]
         for previous in (None, "wget_la"):
             if previous:

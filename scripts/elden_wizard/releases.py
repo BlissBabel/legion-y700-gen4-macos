@@ -53,6 +53,20 @@ def _parse_prebuilt_sha256sums(sums_path: Path) -> dict[str, str]:
     return parse_prebuilt_sums(sums_path.read_text(encoding="utf-8"))
 
 
+def prebuilt_release_tag(manifest: dict, requested: str | None = None) -> str | None:
+    """Bind the current verified payload, never a previous cache or a moving alias."""
+    tag = manifest.get("release_tag")
+    if tag in (None, "", "latest"):
+        tag = requested
+    if tag in (None, "", "latest"):
+        return None
+    if not isinstance(tag, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", tag):
+        raise ValueError("系统清单版本格式异常。")
+    if requested not in (None, "latest", tag):
+        raise ValueError("系统清单与指定版本不符。")
+    return tag
+
+
 def select_prebuilt_release_assets(release_json: dict[str, Any]) -> dict[str, str]:
     """Pick the 5 required Plan A prebuilt archive URLs from a GitHub Release API payload."""
     assets = {a["name"]: a["browser_download_url"] for a in release_json.get("assets", []) if "name" in a and "browser_download_url" in a}
@@ -79,6 +93,8 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
             dry_run=dry_run,
         )
         if not dry_run:
+            manifest = json.loads((target_dir / "prebuilt-manifest.json").read_bytes())
+            state.prebuilt_tag = prebuilt_release_tag(manifest, tag) or ""
             state.prebuilt_dir = str(target_dir)
             state.save()
         return target_dir
@@ -147,8 +163,9 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
         [sys.executable, str(SCRIPTS_DIR / "builder/elden-pack-prebuilt.py"), "verify", "--dist", str(dest_dir)],
         dry_run=False,
     )
+    manifest = json.loads((dest_dir / "prebuilt-manifest.json").read_bytes())
+    state.prebuilt_tag = prebuilt_release_tag(manifest, rel_tag) or rel_tag
     state.prebuilt_dir = str(dest_dir)
-    state.prebuilt_tag = rel_tag
     state.save()
     print(c_green(f"  PASS 预编译包 {rel_tag} 已校验就绪（零苹果/零专有固件合规）"))
     return dest_dir
