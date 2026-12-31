@@ -17,7 +17,8 @@ import time
 # so daemon-only fixes are visible even when the app's Info.plist is unchanged.
 PAYLOADS = {
     "status": ("EldenStatus", "EldenStatus.app/Contents/MacOS/EldenStatus",
-               "EldenStatus.app/Contents/PlugIns/EldenPad.app/Contents/MacOS/EldenPad",
+               "EldenStatus.app/Contents/Helpers/elden-pad-worker",
+               "EldenStatus.app/Contents/Helpers/elden-kbd-worker",
                "elden-refreshd", "elden-npud", "elden-shader-warmup",
                "org.elden.refreshd.plist", "org.elden.npud.plist"),
     "keyboard": ("EldenKeyboard", "EldenKeyboard.app/Contents/MacOS/EldenKeyboard",
