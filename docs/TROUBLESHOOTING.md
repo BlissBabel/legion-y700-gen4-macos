@@ -346,6 +346,11 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
      ```
   3. **方式 C（新版 3K 触控安装器）**：使用包含 Pitfall #158 修复的新版 `elden-installer-gki-v4.img` 执行一次「更新 macOS」，会自动检测并补生成 `EFI/DARWIN/IDENTITY.BIN`（同时保留已有身份绝不轮换）。
 - **防轮换提醒**：一旦设备已经生成并登录过 Apple ID，**绝不要删除或替换有效的 `IDENTITY.BIN`**（更换 ECID 会使 `IOPlatformUUID`、数据保护钥匙串与蓝牙配对键失效）；建议将该 64 字节文件做个人离线备份，切勿提交到公开仓库。
+- **补齐 `IDENTITY.BIN` 后的 Apple 生态实测边界（TB322FC macOS 27.3）**：
+  - **✅ 已实证正常**：Apple ID 登录与双重认证、账户设备列表、App Store 浏览与下载、**iCloud 核心服务**（iCloud 云盘、邮件、日历、通讯录、备忘录、提醒事项、iCloud 钥匙串同步、查找 `Find My` HTTP 200、照片推送引擎）、APNs 推送、**隔空投送 AirDrop**（接收范围设为「所有人」时与 iPhone/Mac 双向互传，不依赖 IDS 注册）。
+  - **⚠️ 部分受限**：Game Center 面板登录与配置包缓存正常，但好友/联机等依赖 IDS 批量查询的功能受限。
+  - **❌ 平台级硬件限制（无 Apple SEP → 服务端 BAA 拒签 IDS）**：macOS 26.7+/27 对 Apple 芯片机型（`Mac17,11`）的 **IDS 服务注册**强制要求安全隔区（SEP）出具出厂硬件引用密钥证明（BAA）。由于高通平台无 SEP，`identityservicesd` 报 `IDSBAASignerErrorDomain Code=4` / `x-apple-baa-error`，Apple 服务器拒绝注册全部 IDS 服务（`ErrorCode=20 / InternalErrorCode=31`，iMessage 报 `FTErrorDomain Code=6001`）。因此 **iMessage、FaceTime、接力（Handoff）、通用剪贴板、连续互通相机、iPhone 镜像、Apple Pay / 钱包** 均属硬件平台边界，无法通过本机设置绕过。
+  - **防账号风控提醒**：**请勿在已确认上述现象后高频反复重试登录 iMessage / FaceTime**，以免触发 Apple 服务器风控限制。
 
 ---
 
