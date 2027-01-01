@@ -3138,21 +3138,63 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private var settings: NSWindow?
     private var lastEditor: AXUIElement?
     private var shortcutPress: ShortcutPress { model.shortcutPress }
+    private lazy var systemDictation: SystemDictationController = {
+        let backend = LiveSystemDictationBackend(focusSampler: { [weak self] pid, bundleURL in
+            self?.sampleDictationFocus(pid: pid, bundleURL: bundleURL) ?? .unavailable
+        })
+        let controller = SystemDictationController(backend: backend)
+        controller.onStateChanged = { [weak self] state in
+            self?.model.systemDictationActive = state.isActive
+        }
+        controller.onNotice = { [weak self] text in
+            self?.shortcutNotice(text, duration: .seconds(3.5))
+        }
+        return controller
+    }()
+
+    // Reuse a local copy of the delegate's already-warmed FocusProbe and pass auto: false so Spotlight
+    // never hijacks focus to an underlying app PID and self.probe is never overwritten on main.
+    private func sampleDictationFocus(pid: pid_t, bundleURL: URL?) -> SystemDictationFocusState {
+        guard AXIsProcessTrusted(), pid != getpid() else { return .unavailable }
+        var localProbe = target?.processIdentifier == pid ? probe : FocusProbe()
+        switch localProbe.sample(pid, bundle: bundleURL, auto: false) {
+        case .editor(_, true): return .secureField
+        case .editor(_, false): return .editable
+        case .outside: return .nonEditable
+        case .unavailable: return .unavailable
+        }
+    }
+
+    /// Fire-and-forget stop when hiding the keyboard / changing voice engine; the controller
+    /// keeps its state truthful if every stop path fails.
+    private func cancelSystemDictationIfSafe(frontmostPID: pid_t? = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                                             modelSecure: Bool? = nil) {
+        let controller = systemDictation
+        let secure = modelSecure ?? model.secure
+        Task { @MainActor in
+            await controller.cancelIfActive(stopIfSafe: true, frontmostPID: frontmostPID, modelSecure: secure)
+        }
+    }
+
     private var noticeTask: Task<Void, Never>?
 
-    private func shortcutNotice(_ text: String) {
+    private func shortcutNotice(_ text: String, duration: Duration = .seconds(2)) {
         noticeTask?.cancel()
         model.shortcutNotice = text
         noticeTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.sleep(for: duration)
             if !Task.isCancelled { self?.model.shortcutNotice = nil }
         }
     }
 
     private func runShortcut(_ item: Shortcut, owner: ShortcutPress.Owner?) {
-        guard !model.secure, model.raw.isEmpty, let code = model.keys[item.key] else { return }
+        guard !model.secure, model.raw.isEmpty else { return }
         if model.previewText != nil {
-            shortcutNotice((item.isVoice ? "仅预览 " : "试打 ") + item.description)
+            if item.isVoice && model.prefs.resolvedVoiceEngine == .systemDictation {
+                shortcutNotice("仅预览 系统听写")
+            } else {
+                shortcutNotice((item.isVoice ? "仅预览 " : "试打 ") + item.description)
+            }
             return
         }
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return }
@@ -3167,7 +3209,22 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             shortcutNotice("已触发语音插件")
             return
         }
-        if item.isVoice && model.prefs.localVoice == true, let owner {
+        if item.isVoice && model.prefs.resolvedVoiceEngine == .systemDictation {
+            shortcutPress.stop()
+            let pid = app.processIdentifier
+            let bundle = app.bundleURL
+            let controller = systemDictation
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await controller.toggle(
+                    frontmostPID: pid,
+                    frontmostBundleURL: bundle,
+                    modelSecure: self.model.secure
+                )
+            }
+            return
+        }
+        if item.isVoice && model.prefs.resolvedVoiceEngine == .tinyASR, let owner {
             shortcutPress.speech.changed = { [weak self] state in
                 guard let self else { return }
                 noticeTask?.cancel()
@@ -3182,10 +3239,11 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             shortcutPress.beginSpeech(owner: owner, language: model.prefs.speechLanguage ?? "auto") { [weak self] in
                 guard let self else { return false }
                 return panel.isVisible && !sleeping && !screenLocked && !model.secure && model.raw.isEmpty
-                    && model.prefs.localVoice == true && NSWorkspace.shared.frontmostApplication == app
+                    && model.prefs.resolvedVoiceEngine == .tinyASR && NSWorkspace.shared.frontmostApplication == app
             }
             return
         }
+        guard let code = model.keys[item.key] else { return }
         let voiceTarget = item.isVoice ? SpeechTarget() : nil
         if item.isVoice && !AXIsProcessTrusted() { shortcutNotice("请开启系统与App保护覆盖"); return }
         if voiceTarget?.valid() == false {
@@ -3472,6 +3530,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
 
     private func resetFocus() {
         shortcutPress.stop()
+        systemDictation.cancelIfActiveWithoutStopping()
         epoch &+= 1
         cancelClickFollowUp(clearRetap: true)
         lastEditor = nil
@@ -3591,18 +3650,23 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         // Keep AX secure-input sampling active even while an external keyboard is connected;
         // automatic display is suppressed below so manual show in password fields stays secure.
         guard allowed, !Self.isLoginWindowOrLockedSession(),
-              let app = NSWorkspace.shared.frontmostApplication else { return }
+              let app = NSWorkspace.shared.frontmostApplication else {
+            systemDictation.cancelIfActiveWithoutStopping()
+            return
+        }
         if target != app {
             cancelClickFollowUp(clearRetap: true)
             target = app
             probe = FocusProbe()
             lastEditor = nil
+            systemDictation.cancelIfActiveWithoutStopping()
             model.focusChanged(to: app.processIdentifier, attaching: true)
         }
         let pid = app.processIdentifier
         let bundle = app.bundleURL
         let auto = autoEnabled
         let currentProbe = probe
+        let dictationMenuProbeToken = systemDictation.shouldProbeExternalMenu(for: pid)
         let ticket = epoch
         let retapCandidate = retap.activeCandidate(now: ProcessInfo.processInfo.systemUptime)
         checking = true
@@ -3618,7 +3682,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 }
                 outside = frame != nil && !hitRetap
             }
-            DispatchQueue.main.async { [weak self, nextProbe, hitRetap, outside, retapCandidate] in
+            let sampledMenuState: SystemDictationMenuState? = dictationMenuProbeToken != nil
+                ? SystemDictationMenuProbe.probeState(pid: pid)
+                : nil
+            DispatchQueue.main.async { [weak self, nextProbe, hitRetap, outside, retapCandidate, sampledMenuState] in
                 guard let self else { return }
                 self.checking = false
                 guard self.epoch == ticket, !self.sleeping, !self.screenLocked,
@@ -3626,7 +3693,9 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                       NSWorkspace.shared.frontmostApplication == self.target else { return }
                 self.probe = nextProbe
                 self.applyFocus(result, pid: pid, retapCandidate: retapCandidate,
-                                hitRetap: hitRetap, outside: outside)
+                                hitRetap: hitRetap, outside: outside,
+                                sampledMenuState: sampledMenuState,
+                                menuSampleToken: dictationMenuProbeToken)
             }
         }
     }
@@ -3634,20 +3703,43 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     // Only apply a sample after checking the foreground app and probe generation.
     private func applyFocus(_ result: InputFocus<AXUIElement>, pid: pid_t,
                             retapCandidate: RetapTracker<AXUIElement>.Candidate? = nil,
-                            hitRetap: Bool = false, outside: Bool = false) {
+                            hitRetap: Bool = false, outside: Bool = false,
+                            sampledMenuState: SystemDictationMenuState? = nil,
+                            menuSampleToken: UInt64? = nil) {
         // Keep the keyboard out of the way of settings, except when naming a shortcut.
         if let settings, settings.isVisible, !settings.isMiniaturized,
            settings.isKeyWindow || NSApp.isActive, model.editing == nil { return }
         var editor: AXUIElement?
+        let dictationFocus: SystemDictationFocusState
         switch result {
         case .unavailable:
+            if systemDictation.isActive {
+                systemDictation.syncExternalState(
+                    frontmostPID: pid,
+                    modelSecure: model.secure,
+                    focus: .unavailable,
+                    sampledMenuState: sampledMenuState,
+                    menuSampleToken: menuSampleToken
+                )
+            }
             if focus.unavailable() == .hide { hidePanel() }
             return
         case .outside:
+            dictationFocus = .nonEditable
             setSecure(false)
-        case .editor(let item,let secure):
+        case .editor(let item, let secure):
             editor = item
+            dictationFocus = secure ? .secureField : .editable
             setSecure(secure)
+        }
+        if systemDictation.isActive {
+            systemDictation.syncExternalState(
+                frontmostPID: pid,
+                modelSecure: model.secure,
+                focus: dictationFocus,
+                sampledMenuState: sampledMenuState,
+                menuSampleToken: menuSampleToken
+            )
         }
         let retained = editor != nil && editor == lastEditor
         if editor != lastEditor {
@@ -3842,6 +3934,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private func setSecure(_ value:Bool) {
         guard model.secure != value else { return }
         shortcutPress.stop()
+        if value { systemDictation.cancelIfActiveWithoutStopping() }
         model.secure = value
         model.panel = ""
         canvas.switchPage()
@@ -3880,6 +3973,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
 
     func applicationWillTerminate(_ notification: Notification) {
         shortcutPress.stop()
+        systemDictation.cancelIfActiveWithoutStopping()
         if model.previewText != nil { return }
         cancelClickFollowUp(clearRetap: true)
         if let monitor = clickMonitor {
@@ -4138,6 +4232,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             case "快捷栏设置": self?.presentSettings(tab: 3)
             case "重启输入法": self?.restartKeyboard()
             case "授权": self?.openAccessibilitySettings()
+            case "听写设置": self?.openSystemDictationSettings()
             case "尺寸": self?.cycleSize()
             case "切换全拼尺寸": self?.toggleTouchCompactSize()
             case "输入源提示":
@@ -4165,6 +4260,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 if prefs.auto && !self.screenLocked { self.hidePanel() }
                 hb?.refreshTrustState()
                 self.updateIcon()
+            }
+            if prefs.resolvedVoiceEngine != previous.resolvedVoiceEngine {
+                self.shortcutPress.stop()
+                self.cancelSystemDictationIfSafe()
             }
             if prefs.activeBoard != previous.activeBoard { self.model.panel = "" }
             if prefs.activeBoard != previous.activeBoard || prefs.numberRow != previous.numberRow
@@ -4220,8 +4319,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         model.showPad = { [weak self, weak pad, weak cv, weak rightPad] visible in
             cv?.rightView?.isHidden = visible
             rightPad?.isHidden = !visible
-            self?.shortcutPress.stop()
-            self?.model.shortcutNotice = nil
+            guard let self else { return }
+            self.shortcutPress.stop()
+            self.cancelSystemDictationIfSafe()
+            self.model.shortcutNotice = nil
             cv?.isHidden = visible
             pad?.isHidden = !visible
         }
@@ -4456,6 +4557,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
 
     private func hidePanel() {
         shortcutPress.stop()
+        cancelSystemDictationIfSafe()
         lockPanel.hide()
         trustPollTimer?.invalidate()
         trustPollTimer = nil
@@ -4503,6 +4605,11 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    private func openSystemDictationSettings() {
+        hidePanel()
+        _ = SystemDictationSettings.open()
     }
 
     @objc private func statusClicked(_ sender: NSStatusBarButton) {
