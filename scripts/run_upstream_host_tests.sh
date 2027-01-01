@@ -234,7 +234,7 @@ import sys
 import tomllib
 
 sys.path.insert(0, sys.argv[1])
-from tools.EldenMetalNPU.native import stage
+from tools.EldenMetalNPU.native import graphics, stage
 from tools.EldenMetalNPU.runtime import air, driver
 
 source, out = map(Path, sys.argv[2:])
@@ -243,6 +243,8 @@ if not pin == stage.METAL == driver.PIN:
     sys.exit("TurnipMetal board, kernel and driver pins disagree")
 if hashlib.sha256((source / "tools/metal_driver.py").read_bytes()).hexdigest() != driver.BUILDER:
     sys.exit("unexpected TurnipMetal driver build helper")
+if driver.tree_digest(source / "kernel") != graphics.KERNEL:
+    sys.exit("unexpected TurnipMetal kernel sources")
 driver.stage(source, out / "driver-stage", isolated=False, trial=True)
 air.stage(source, out / "air-stage")
 print(f"  TurnipMetal {pin[:8]} driver and AIR patches applied cleanly.")
