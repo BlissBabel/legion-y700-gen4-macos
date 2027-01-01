@@ -107,6 +107,7 @@
 已装 macOS 的用户从 [最新发布页](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest) 下载 **EldenCenter** 独立压缩包并点首页「一键安装并合并至系统」（旧版工具箱也可点「一键对齐」自动迁入），再点首页「系统更新」原生图形升级。新装用户直接打开内置 `EldenCenter` 即可。
 
 - **EldenCenter**（[tools/EldenCenter](tools/EldenCenter)）：全新统一单应用，整合菜单栏控制中心（60–165Hz、电池/插电独立休眠、触控板、80%/旁路充、手电筒、旋转锁、双口功率与实验性 NPU 开关）、设置与插件中心、6 行/双拇指分体软键盘、锁屏人脸设置及内置离线语音（[TinyASR](tools/TinyASR)）与旋转 HUD 插件；系统设置仅需授权一次并自动封签保权。
+- 可选源码工具：[桌面增强](tools/EldenDesktopExtras)（手势、内屏缩放、外接显示与色彩）和[横屏双系统菜单](tools/EldenLandscapePicker)（动画与图标，供开发者单独构建）。
 - **EldenOta**（[tools/EldenOta](tools/EldenOta)）：原生图形界面机内更新，5 源自动测速回退、联动同步配套软件，失败自动回滚。
 - **EldenPowerKeySleep**（[tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)）、**EldenUnlock**（[tools/EldenUnlock](tools/EldenUnlock)）& **EldenHaptics**（[tools/EldenHaptics](tools/EldenHaptics)）：电源键瞬时锁屏守护、触控 PIN/手势/离线人脸锁屏与双线性马达震动 CLI。
 
