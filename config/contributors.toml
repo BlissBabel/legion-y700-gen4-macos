@@ -73,6 +73,7 @@ highlights = [
   { summary = "外接实体键盘时暂停触控键盘自动弹出", ref = "#22" },
   { summary = "feat(keyboard): 支持双拇指分体布局，统一布局切换并改进焦点显隐", ref = "#102" },
   { summary = "feat(touch): opt in to NT36536 double-tap display wake on stable Elden", ref = "#115" },
+  { summary = "fix(keyboard): 按布局和横竖屏独立记忆键盘位置与大小", ref = "#116" },
 ]
 
 [[contributors]]
