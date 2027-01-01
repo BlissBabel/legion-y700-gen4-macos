@@ -1019,7 +1019,18 @@ def inject_toolbox_prebuilt(
             raise FileNotFoundError(f"Invalid EldenToolbox.app bundle: {selected}")
     toolbox = toolbox_metadata(selected, cfg, is_center=is_center)
 
-    base_violations = verify_prebuilt_dist(base_dist, cfg)
+    # The existing bundled toolbox/center inside base_dist is deleted and replaced below,
+    # so ignore violations solely on that outgoing toolbox payload while keeping full
+    # strict verification on boot, kernel, userland, and on the output dist afterward.
+    base_violations = [
+        v
+        for v in verify_prebuilt_dist(base_dist, cfg)
+        if not v.startswith((
+            "Incomplete toolbox component payload:",
+            "Incomplete toolbox OTA payload",
+            "Toolbox component catalog digest mismatch",
+        ))
+    ]
     if base_violations:
         raise ValueError("Refusing to inject toolbox into non-compliant base prebuilt:\n  - " + "\n  - ".join(base_violations))
 

@@ -1318,7 +1318,9 @@ class UpdatePaths(unittest.TestCase):
         builder.embed(cstage, "v1.1.1-elden")
 
         dist = fixture_root / "dist"
-        (center / "Contents/Resources/Toolkit/tools/elden-airplay-fix.sh").unlink()
+        airplay_tool = center / "Contents/Resources/Toolkit/tools/elden-airplay-fix.sh"
+        saved_airplay = airplay_tool.read_bytes()
+        airplay_tool.unlink()
         with self.assertRaisesRegex(ValueError, "elden-airplay-fix.sh"):
             pack.check_toolbox_payload(center)
         # Simulate a historically published archive packed before the OTA-manifest gate existed.
@@ -1342,3 +1344,8 @@ class UpdatePaths(unittest.TestCase):
             violations,
         )
         self.assertEqual(pack.verify_prebuilt_dist(dist, cfg, for_install=True), [])
+
+        airplay_tool.write_bytes(saved_airplay)
+        upgraded = fixture_root / "dist-upgraded"
+        pack.inject_toolbox_prebuilt(base_dist=dist, center_app=center, dist=upgraded, cfg=cfg)
+        self.assertEqual(pack.verify_prebuilt_dist(upgraded, cfg, for_install=False), [])
