@@ -850,6 +850,7 @@ final class ToolboxViewModel: ObservableObject {
                 cfg.timeoutIntervalForRequest = 15
                 cfg.timeoutIntervalForResource = 60
                 let session = URLSession(configuration: cfg)
+                var checksumFailure: String?
                 for cand in candidates {
                     if let (tmpURL, resp) = try? await session.download(from: cand),
                        let http = resp as? HTTPURLResponse,
@@ -866,14 +867,17 @@ final class ToolboxViewModel: ObservableObject {
                         switch EldenPackInstaller.install(packURL: localPack, expectedSHA256: expected.isEmpty ? nil : expected) {
                         case .success(let res):
                             return (res, nil)
-                        case .failure(.sha256Mismatch) where cand != candidates.last:
-                            continue
                         case .failure(let err):
-                            return (nil, Self.describePackError(err))
+                            let message = Self.describePackError(err)
+                            if case .sha256Mismatch = err {
+                                checksumFailure = message
+                                continue
+                            }
+                            return (nil, [checksumFailure, message].compactMap { $0 }.joined(separator: "；"))
                         }
                     }
                 }
-                return (nil, "全部镜像均下载失败，请检查网络或手动拖入 .eldenpack")
+                return (nil, checksumFailure ?? "全部镜像均下载失败，请检查网络或手动拖入 .eldenpack")
             }.value
             self.installingStoreItemId = nil
             if let res = installed {
