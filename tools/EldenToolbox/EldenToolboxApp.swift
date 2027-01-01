@@ -125,9 +125,7 @@ final class ToolboxViewModel: ObservableObject {
     @Published var bannerIsError = false
     @Published var identityRepairedPendingReboot = false
     @Published var repairingIdentity = false
-    @Published var confirmRepairIdentity = false
     @Published var confirmRestoreLock = false
-    @Published var confirmEnsureIdentity = false
     @Published var selectedSection: ToolboxSection? = .overview
     @Published var selectedInlinePluginId: String? = nil
     @Published var permissionFilter: PermissionFilter = .ungrantedOnly
@@ -1287,39 +1285,34 @@ private struct OverviewPage: View {
                     )
                 }
 
-                if snap.system.deviceIdentity == .missing || vm.identityRepairedPendingReboot {
+                let identityPendingReboot = vm.identityRepairedPendingReboot || snap.system.identityAutoHealedPendingReboot
+                if snap.system.deviceIdentity == .missing || identityPendingReboot {
                     HStack(alignment: .center, spacing: 14) {
-                        Image(systemName: vm.identityRepairedPendingReboot ? "checkmark.circle.fill" : "person.crop.circle.badge.exclamationmark")
+                        Image(systemName: identityPendingReboot ? "checkmark.circle.fill" : "person.crop.circle.badge.exclamationmark")
                             .font(.system(size: 32))
-                            .foregroundStyle(vm.identityRepairedPendingReboot ? Color.green : Color.orange)
+                            .foregroundStyle(identityPendingReboot ? Color.green : Color.orange)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(vm.identityRepairedPendingReboot
-                                 ? "Apple ID 设备身份已补齐，请重启生效"
+                            Text(identityPendingReboot
+                                 ? (vm.identityRepairedPendingReboot ? "设备身份已补齐，请重启生效" : "设备身份已自动补齐，请重启生效")
                                  : "检测到设备身份文件（IDENTITY.BIN）缺失")
                                 .font(.headline)
-                            Text(vm.identityRepairedPendingReboot
-                                 ? "已为本机安全写入独立 DRID v2 身份并留存备份；重启后序列号与 Apple ID 登录即恢复正常。"
-                                 : "这会导致序列号显示不可用，且登录 Apple ID 时报「验证失败 发生未知错误」。点击右侧按钮可在本机随机生成独立身份并写入 ESP（不动系统盘数据）。")
+                            Text(identityPendingReboot
+                                 ? "设备身份已写入并备份。重启后可在系统设置中检查序列号和 Apple ID 登录状态。"
+                                 : "后台尚未补齐设备身份。请接通电源或将电量充至 50% 后，点「立即补齐身份」。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if vm.identityRepairedPendingReboot {
+                        if identityPendingReboot {
                             Button("查看排障页") { vm.selectedSection = .diagnostics }
                                 .buttonStyle(.bordered)
                         } else if let otaPath = snap.system.ensureIdentityOtaPath {
-                            Button(vm.repairingIdentity ? "正在写入…" : "一键补齐身份…") {
-                                vm.confirmRepairIdentity = true
+                            Button(vm.repairingIdentity ? "正在写入…" : "立即补齐身份") {
+                                vm.repairDeviceIdentity(otaPath: otaPath)
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(.orange)
                             .disabled(vm.repairingIdentity)
-                            .confirmationDialog("确认补齐本机独立设备身份（IDENTITY.BIN）？", isPresented: $vm.confirmRepairIdentity) {
-                                Button("生成并写入 ESP") { vm.repairDeviceIdentity(otaPath: otaPath) }
-                                Button("取消", role: .cancel) {}
-                            } message: {
-                                Text("将在本机现场随机生成 64 字节独立硬件身份（ECID / 序列号 / MLB / Wi-Fi MAC）并安全写入 macos_esp。若已存在有效身份则会原样保留绝不覆盖，全程不触碰系统盘数据。")
-                            }
                         } else {
                             Button("先更新工具箱组件") { vm.selectedSection = .tools }
                                 .buttonStyle(.borderedProminent)
@@ -1330,7 +1323,7 @@ private struct OverviewPage: View {
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke((vm.identityRepairedPendingReboot ? Color.green : Color.orange).opacity(0.45), lineWidth: 1)
+                            .stroke((identityPendingReboot ? Color.green : Color.orange).opacity(0.45), lineWidth: 1)
                     )
                 }
 
@@ -2036,6 +2029,7 @@ private struct DiagnosticsPage: View {
 
     private var identityStatusLabel: String {
         if vm.identityRepairedPendingReboot { return "已补齐（重启后生效）" }
+        if snap.system.identityAutoHealedPendingReboot { return "已自动补齐（重启后生效）" }
         switch snap.system.deviceIdentity {
         case .present: return "已就绪"
         case .missing: return "缺失（将导致 Apple ID 登录失败）"
@@ -2108,41 +2102,34 @@ private struct DiagnosticsPage: View {
 
             Section("救援与诊断工具") {
                 if snap.system.espLeaseReady {
+                    let identityPendingReboot = vm.identityRepairedPendingReboot || snap.system.identityAutoHealedPendingReboot
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Apple ID 设备身份检测与补齐（IDENTITY.BIN）").font(.headline)
-                            Text(snap.system.deviceIdentity == .missing && !vm.identityRepairedPendingReboot
-                                 ? "缺失该文件会导致序列号不可用及 Apple ID 报「验证失败 发生未知错误」；一键生成本机独立身份并安全写入 ESP。"
-                                 : "核验 EFI/DARWIN/IDENTITY.BIN 并同步备份；已有有效身份时严格原样保留，绝不轮换 ECID。")
+                            Text(snap.system.deviceIdentity == .missing && !identityPendingReboot
+                                 ? "缺少设备身份会影响序列号显示和 Apple ID 登录。可等待开机后自动补齐，或点「立即补齐」。"
+                                 : "核验设备身份并同步备份，保留已有的有效身份。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if snap.system.ensureIdentityOtaPath != nil {
-                            if snap.system.deviceIdentity == .missing && !vm.identityRepairedPendingReboot {
-                                Button(vm.repairingIdentity ? "正在写入…" : "一键补齐…") {
-                                    vm.confirmEnsureIdentity = true
+                        if let otaPath = snap.system.ensureIdentityOtaPath {
+                            if snap.system.deviceIdentity == .missing && !identityPendingReboot {
+                                Button(vm.repairingIdentity ? "正在写入…" : "立即补齐") {
+                                    vm.repairDeviceIdentity(otaPath: otaPath)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .tint(.orange)
                                 .disabled(vm.repairingIdentity)
                             } else {
-                                Button(vm.repairingIdentity ? "核验中…" : "核验并备份…") {
-                                    vm.confirmEnsureIdentity = true
+                                Button(vm.repairingIdentity ? "核验中…" : "核验并备份") {
+                                    vm.repairDeviceIdentity(otaPath: otaPath)
                                 }
                                 .disabled(vm.repairingIdentity)
                             }
                         } else {
                             Button("先更新 OTA 组件") { vm.selectedSection = .tools }
                         }
-                    }
-                    .confirmationDialog("执行 elden-ota ensure-identity？", isPresented: $vm.confirmEnsureIdentity) {
-                        if let otaPath = snap.system.ensureIdentityOtaPath {
-                            Button("确认执行") { vm.repairDeviceIdentity(otaPath: otaPath) }
-                        }
-                        Button("取消", role: .cancel) {}
-                    } message: {
-                        Text("通过 EldenEspDisk 读写租约安全检查 EFI/DARWIN/IDENTITY.BIN：若缺失则本机随机生成 64 字节独立身份并写入；若已存在有效身份则原样保留不轮换。")
                     }
                 }
                 if let restore = snap.system.restoreAuthDbPath {

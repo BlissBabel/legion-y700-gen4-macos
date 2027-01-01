@@ -363,10 +363,45 @@ class TestEldenOtaVerifyCli(unittest.TestCase):
             self.assertNotEqual(r_mac.returncode, 0)
             self.assertIn("MAC", r_mac.stderr)
 
-            # Help output advertises ensure-identity and verify-identity
+            # Help output advertises ensure-identity, heal-secure-token and verify-identity
             r_help = subprocess.run([str(self._bin), "--help"], capture_output=True, text=True)
             self.assertIn("ensure-identity", r_help.stdout + r_help.stderr)
+            self.assertIn("heal-secure-token", r_help.stdout + r_help.stderr)
             self.assertIn("verify-identity", r_help.stdout + r_help.stderr)
+
+    def test_pitfall168_secure_token_hmac_heal_and_boot_auto_heal(self):
+        """Pitfall #168: verify EFT1/EFV1 HMAC self-test, FileVault redline, and boot auto-heal wiring."""
+        ota_src = OTA_SWIFT.read_text(encoding="utf-8")
+        for token in (
+            "func deriveKeyStoreDeviceKey(",
+            "func verifyFvDeviceMac(",
+            "func cmdHealSecureToken(",
+            "APFSVolumeGetUnlockRecord",
+            "APFSVolumeRemoveUnlockRecord",
+            "FileVault is Off",
+            "Refusing to modify SecureToken on encrypted/FileVault volume",
+            "writeIdentityAutoHealedMarker(",
+        ):
+            self.assertIn(token, ota_src, f"elden-ota.swift missing Pitfall #168 token: {token}")
+
+        refreshd_src = (REPO_ROOT / "tools/EldenStatus/elden-refreshd.swift").read_text(encoding="utf-8")
+        for token in (
+            "func scheduleBootSelfHealIfNeeded()",
+            'runBootHealOta(["ensure-identity"])',
+            'runBootHealOta(["heal-secure-token"])',
+        ):
+            self.assertIn(token, refreshd_src, f"elden-refreshd.swift missing Pitfall #168 token: {token}")
+
+        scanner_src = (REPO_ROOT / "tools/EldenToolbox/ToolboxScanner.swift").read_text(encoding="utf-8")
+        self.assertIn("func isIdentityAutoHealedThisBoot(", scanner_src)
+
+        r = subprocess.run([str(self._bin), "--self-test-secure-token"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, f"--self-test-secure-token failed: {r.stderr}")
+        self.assertIn("HMAC self-test OK", r.stdout)
+        self.assertIn("Inspection and backup guards OK", r.stdout)
+        bad = subprocess.run([str(self._bin), "heal-secure-token", "--dryrun"], capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("heal-secure-token [--dry-run]", bad.stderr)
 
 
 if __name__ == "__main__":

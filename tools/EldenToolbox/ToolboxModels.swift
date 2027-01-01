@@ -323,6 +323,7 @@ struct SystemHealthSnapshot: Sendable {
     let blackboxScriptPath: String?
     let restoreAuthDbPath: String?
     var deviceIdentity: DeviceIdentityStatus = .notApplicable
+    var identityAutoHealedPendingReboot: Bool = false
     var ensureIdentityOtaPath: String? = nil
     var runningBundlePath: String = "/Applications/EldenCenter.app"
     var centerInstallIssue: CenterInstallIssue? = nil

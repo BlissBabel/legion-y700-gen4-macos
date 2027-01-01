@@ -2305,3 +2305,19 @@ guards = [
   "scripts/builder/elden-ui/ui.c::token:jstr(cur, \"connecting\")",
   "test_on_device_installer.py::test_pitfall167_installer_wifi_ath12k_retune_dhcp_and_scan_serialization",
 ]
+
+[[pitfalls]]
+id = 168
+workspace_ids = []
+severity = "P1"
+subsystem = "secure_token_ecid_mismatch_and_boot_auto_heal"
+enforcement = "automated_guard"
+summary = "When /chosen/unique-chip-id (EFI/DARWIN/IDENTITY.BIN) changes after a software SecureToken was issued, Preboot secureaccesstoken.plist (EFT1) and the APFS unlock record (EFV1) fail KeyStoreStandIn fvValidateBlob outer device HMAC with 0xe00002bc (kAksError). LocalAuthentication then loses Volume Owner status so Privacy & Security 'Open Anyway' rejects the user's valid password even though ShadowHash succeeds (ODNoError) and relogin alone cannot re-grant while stale records remain. Fix: add FileVault-off-guarded `elden-ota heal-secure-token` verifying EFT1/EFV1 outer FV-DMAC HMACs against /chosen/unique-chip-id and clearing mismatched records via APFSVolumeRemoveUnlockRecord + dscl + opendirectoryd restart, plus one-shot boot auto-heal in elden-refreshd (both missing IDENTITY.BIN ensure-identity and heal-secure-token) with pending-reboot state awareness in EldenToolbox."
+guards = [
+  "tools/EldenOta/elden-ota.swift::token:func verifyFvDeviceMac(",
+  "tools/EldenOta/elden-ota.swift::token:func cmdHealSecureToken(",
+  "tools/EldenOta/elden-ota.swift::token:APFSVolumeRemoveUnlockRecord",
+  "tools/EldenStatus/elden-refreshd.swift::token:func scheduleBootSelfHealIfNeeded()",
+  "tools/EldenToolbox/ToolboxScanner.swift::token:func isIdentityAutoHealedThisBoot(",
+  "test_elden_ota.py::test_pitfall168_secure_token_hmac_heal_and_boot_auto_heal",
+]

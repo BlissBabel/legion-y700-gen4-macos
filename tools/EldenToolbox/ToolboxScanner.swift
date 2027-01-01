@@ -399,11 +399,14 @@ enum ToolboxScanner {
         let (_, espOut) = runCapture("/usr/sbin/ioreg", ["-rc", "EldenEspDisk", "-d", "1"], timeoutSec: 1.5)
         let espReady = espOut.contains("EldenEspDisk")
         let deviceIdentity: DeviceIdentityStatus
+        let identityAutoHealedPendingReboot: Bool
         if espReady {
             let (_, peOut) = runCapture("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], timeoutSec: 1.5)
             deviceIdentity = DeviceIdentityInspector.evaluate(espLeaseReady: espReady, platformExpertOutput: peOut)
+            identityAutoHealedPendingReboot = (deviceIdentity == .missing) && isIdentityAutoHealedThisBoot()
         } else {
             deviceIdentity = .notApplicable
+            identityAutoHealedPendingReboot = false
         }
         let appBundleURL = EldenAppBundle.url
         let runningBundlePath = appBundleURL.standardizedFileURL.path
@@ -432,6 +435,7 @@ enum ToolboxScanner {
             blackboxScriptPath: blackboxPath,
             restoreAuthDbPath: restorePath,
             deviceIdentity: deviceIdentity,
+            identityAutoHealedPendingReboot: identityAutoHealedPendingReboot,
             ensureIdentityOtaPath: ensureOtaPath,
             runningBundlePath: runningBundlePath,
             centerInstallIssue: centerInstallIssue
@@ -1058,6 +1062,21 @@ enum ToolboxScanner {
         }
         let detail = admOut.isEmpty ? out.trimmingCharacters(in: .whitespacesAndNewlines) : admOut
         return (false, detail.isEmpty ? "重置旧授权记录失败。" : detail)
+    }
+
+    static func isIdentityAutoHealedThisBoot(markerPath: String = "/Users/Shared/elden-identity-autohealed.json") -> Bool {
+        guard let raw = try? Data(contentsOf: URL(fileURLWithPath: markerPath)),
+              let obj = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+              (obj["pending_reboot"] as? Bool) == true,
+              let markerBoot = obj["boot_session_uuid"] as? String, !markerBoot.isEmpty else {
+            return false
+        }
+        var size: Int = 0
+        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 else { return false }
+        var buf = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("kern.bootsessionuuid", &buf, &size, nil, 0) == 0 else { return false }
+        let curBoot = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+        return !curBoot.isEmpty && curBoot == markerBoot
     }
 
     static func resolveEnsureIdentityOtaPath(appBundleURL: URL = EldenAppBundle.url) -> String? {

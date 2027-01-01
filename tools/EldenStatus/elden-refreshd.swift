@@ -1433,6 +1433,97 @@ func recomputeIsGame(_ cfg: RefreshConfig, _ hint: RefreshHint) -> Bool {
 }
 cachedIsGame = recomputeIsGame(cfg, hint)
 
+private let kIdentityAutoHealedMarkerPath = "/Users/Shared/elden-identity-autohealed.json"
+
+private func readBootSessionUUID() -> String? {
+    var size: Int = 0
+    guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1 else { return nil }
+    var buf = [CChar](repeating: 0, count: size)
+    guard sysctlbyname("kern.bootsessionuuid", &buf, &size, nil, 0) == 0 else { return nil }
+    let s = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+    return s.isEmpty ? nil : s
+}
+
+private func readIODeviceTreeProperty(path: String, key: String) -> Data? {
+    let entry = IORegistryEntryFromPath(kIOMainPortDefault, path)
+    guard entry != 0 else { return nil }
+    defer { IOObjectRelease(entry) }
+    guard let prop = IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else {
+        return nil
+    }
+    if let d = prop as? Data { return d }
+    if let n = prop as? NSNumber {
+        var v = n.uint32Value.littleEndian
+        return Data(bytes: &v, count: 4)
+    }
+    return nil
+}
+
+private func isEldenEspDiskPresent() -> Bool {
+    guard let matching = IOServiceMatching("EldenEspDisk") else { return false }
+    let svc = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+    guard svc != 0 else { return false }
+    IOObjectRelease(svc)
+    return true
+}
+
+private func runBootHealOta(_ args: [String]) {
+    let otaPath = "/usr/local/bin/elden-ota"
+    guard FileManager.default.isExecutableFile(atPath: otaPath) else { return }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: otaPath)
+    p.arguments = args
+    p.standardOutput = FileHandle.nullDevice
+    do {
+        try p.run()
+        p.waitUntilExit()
+        if p.terminationStatus != 0 {
+            fputs("[refreshd] elden-ota \(args[0]) exited \(p.terminationStatus)\n", stderr)
+        }
+    } catch {
+        fputs("[refreshd] Failed to start elden-ota: \(error)\n", stderr)
+    }
+}
+
+/// One-shot non-blocking boot self-heal (runs off the refresh hot path, root only):
+///   1. If EldenEspDisk is present and /chosen/unique-chip-id is absent (legacy missing IDENTITY.BIN),
+///      silently run `elden-ota ensure-identity` once per boot so Apple ID / Serial / MLB self-heal
+///      without requiring manual user confirmation clicks.
+///   2. If /chosen/unique-chip-id is present and /defaults/no-effaceable-storage == 1, clear any stale
+///      pending-reboot marker and run `elden-ota heal-secure-token` once per boot so mismatched EFT1/EFV1
+///      software SecureToken blobs (which break Privacy & Security "Open Anyway") self-heal automatically.
+private func scheduleBootSelfHealIfNeeded() {
+    guard geteuid() == 0 else { return }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
+        guard isEldenEspDiskPresent() else { return }
+        let chipId = readIODeviceTreeProperty(path: "IODeviceTree:/chosen", key: "unique-chip-id")
+        let hasChipId = (chipId?.count ?? 0) >= 8 && (chipId?.contains(where: { $0 != 0 }) ?? false)
+        if !hasChipId {
+            // Skip if already auto-healed during this boot session.
+            if let raw = try? Data(contentsOf: URL(fileURLWithPath: kIdentityAutoHealedMarkerPath)),
+               let obj = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+               obj["pending_reboot"] as? Bool == true,
+               let markerBoot = obj["boot_session_uuid"] as? String,
+               let curBoot = readBootSessionUUID(),
+               markerBoot == curBoot {
+                return
+            }
+            runBootHealOta(["ensure-identity"])
+            return
+        }
+        unlink(kIdentityAutoHealedMarkerPath)
+        if let noEff = readIODeviceTreeProperty(path: "IODeviceTree:/defaults", key: "no-effaceable-storage"),
+           noEff.count >= 4 {
+            let v = UInt32(noEff[0]) | (UInt32(noEff[1]) << 8) | (UInt32(noEff[2]) << 16) | (UInt32(noEff[3]) << 24)
+            if v == 1 {
+                runBootHealOta(["heal-secure-token"])
+            }
+        }
+    }
+}
+
+scheduleBootSelfHealIfNeeded()
+
 while gTerminateRequested == 0 {
     let now = Date().timeIntervalSince1970
     let uptime = ProcessInfo.processInfo.systemUptime

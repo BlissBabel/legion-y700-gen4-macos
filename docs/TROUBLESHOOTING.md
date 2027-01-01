@@ -5,7 +5,7 @@
 <!-- AUTO-INDEX:START -->
 ## 快速排障索引（症状 / 报错签名速查）
 
-> **命令行检索**覆盖本文、全部 167 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
+> **命令行检索**覆盖本文、全部 168 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
 > `python3 scripts/elden_kb.py search "<报错码或症状>" --json` · `python3 scripts/elden_kb.py diagnose <黑匣子日志.txt>`
 
 | 章节 | 症状 / 排障主题 | 关联 Pitfall | 跳转 |
@@ -24,7 +24,7 @@
 | §7.1 | 内核串口报 `NativeRamBlock: persistent store refused: the macos partition is sma`… | `#74`, `#118` | L240 |
 | §7.2 | 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75） | `#75` | L253 |
 | §7.3 | 进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfa… | `#76`, `#130` | L260 |
-| §7.4 | 登录后修改密码失败，日志报 `Access token exists and is already bound` / `Failed to add/u`… | `#79` | L268 |
+| §7.4 | 登录后无法修改密码，或「仍要打开」拒绝正确密码（Issue #13 / Pitfall #79 / #168） | `#79`, `#168` | L268 |
 | §7.5 | 新装机后自动旋转与自动亮度不工作（`sm8750-sensors-pack = no pack`，Pitfall #82） | `#82` | [直达](#fresh-install-sensors-pack) |
 | §7.6 | 多系统切回原厂安卓触发 `188101c.remoteproc-spss` CrashDump（Issue #31 / Pitfall #115） | `#115` | [直达](#multiboot-spss-0700) |
 | §7.6.1 | 双系统缩容后卡拯救者安卓动画、或进 Recovery 被弹回双系统菜单怎么办？（Pitfall #156） | `#156` | [直达](#android-recovery-via-fastboot) |
@@ -265,12 +265,16 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
   - 旧版安装器（如早期 `v1.0.2-elden`）里的 Linux 触控驱动 `novatek-nvt36xxx-spi.ko` 硬编码了单一 `PID 0x6097`，在较新批次的 ZUXOS（如 `.251` 固件 `PID 0x609f`）上会返回 `-19`（`-ENODEV`）拒载。
   - **解决**：从 Releases 下载包含多批次 PID 修复的最新 `elden-installer-gki-v4.img`（按 SHA-256 核对，勿仅看旧版本号）重刷 6 秒安装器即可；临时也可通过长边口外接 USB 鼠标完成安装，或通过安装器 USB CDC ACM 诊断串口只读拉取 `dmesg` 与 `/run/erhai/setup.log` 确认报错。
 
-### 7.4 登录后修改密码失败，日志报 `Access token exists and is already bound` / `Failed to add/update SEP credential`（Issue #13 / Pitfall #79）
-- **症状**：预置本地管理员账号已进入桌面、旧密码可正常解锁，但系统设置与 `passwd`/`dscl`/`sysadminctl` 改密全部失败；`sysadminctl -secureTokenStatus` 为 `DISABLED`，`diskutil apfs listUsers` 显示 `No cryptographic users`，`opendirectoryd` 报错 `Ownership not supported on this device.` → `Failed to create or bind access token: Access token exists and is already bound` → `Failed to add/update SEP credential` → `ODErrorCredentialsOperationFailed`。
-- **根因**：旧版 `boards/elden/board.toml` 的 `[adt.defaults.u32]` 漏写了 `no-effaceable-storage = 1`（导致 `ioreg -p IODeviceTree -n defaults` 缺失该属性）。在无硬件 SEP / Effaceable Storage 的设备上，首次尝试创建解锁记录时 `opendirectoryd` 会先通过软件 `KeyStoreStandIn` 生成并向 `/System/Volumes/Preboot/<VolumeGroupUUID>/var/db/secureaccesstoken.plist` 写入一个已绑定（bound）的访问令牌，随后调用 `APFSVolumeSetUnlockRecord` 时因 `apfs.kext` 未启用内置占位包装密钥而失败（`ENXIO`），但 `PlistFile` 失败路径不会删掉已落盘的 `secureaccesstoken.plist`；此后每次改密都会读到这份孤儿 bound token 并直接报错拦停。
-- **无损恢复（保留现有用户、登录钥匙串与系统盘数据）**：
-  1. **根本修复（推荐）**：用包含 `no-effaceable-storage = 1` 的最新 `boards/elden/board.toml` 重编或更新 `BOOT.BIN` 并仅更新 `macos_esp`（不动 `sda19`）。开机验证 `ioreg -p IODeviceTree -n defaults | grep no-effaceable-storage` 存在后，先确认 `diskutil apfs listUsers /System/Volumes/Data` 仍为 `No cryptographic users`，再备份并移走残留的 `/System/Volumes/Preboot/<VolumeGroupUUID>/var/db/secureaccesstoken.plist`，执行 `sudo killall opendirectoryd`，即可在「系统设置 → 用户与群组 → 更改密码」直接无损改密（同时同步 `login.keychain-db`、自动登录 `/etc/kcpassword` 并签发软件 SecureToken）。
-  2. **暂不重编 `BOOT.BIN` 的临时无损改密**：若希望立刻改密且暂不启用软件 SecureToken，可先给账号补回禁用标记（不修改密码哈希和数据）：`sudo dscl . -append /Users/<用户名> AuthenticationAuthority ";DisabledTags;SecureToken" && sudo killall opendirectoryd`，再到「系统设置 → 用户与群组 → 更改密码」改密；日后换上含 `no-effaceable-storage = 1` 的 `BOOT.BIN` 后，再删掉该标记并移走残留 `secureaccesstoken.plist` 即可恢复软件 SecureToken。
+### 7.4 登录后无法修改密码，或「仍要打开」拒绝正确密码（Issue #13 / Pitfall #79 / #168）
+
+- 旧版系统缺少 `no-effaceable-storage = 1` 时，用户可以解锁桌面，却无法修改登录密码。日志中常见 `Access token exists and is already bound` 或 `Failed to add/update SEP credential`。先更新到包含该属性的系统版本。
+- 补齐或更换设备身份后，如果「隐私与安全 → 仍要打开」拒绝正确密码，旧 SecureToken 可能仍绑定之前的设备身份。此时 `opendirectoryd` 可能报告 `Failed getting verifier state` 和 `0xe00002bc`。
+
+更新机内 OTA 工具和刷新服务后重启。系统会尝试补齐缺失的设备身份。如果工具箱显示「已自动补齐，请重启生效」，再重启一次，让新身份生效。
+
+设备身份生效后，后台会检查 Preboot 中的 `secureaccesstoken.plist` 和 APFS 解锁记录。只有确认 FileVault 已关闭、数据卷未加密、设备支持软件令牌时，才会处理已识别的失配记录。读取状态失败、令牌格式未知或旧令牌备份失败时会停止。完成后用原密码重新登录，再试一次原来的操作。
+
+可在平板终端运行 `sudo /usr/local/bin/elden-ota heal-secure-token --dry-run` 预检。输出 `WOULD_HEAL` 时可执行 `sudo /usr/local/bin/elden-ota heal-secure-token`，重新登录后用 `diskutil apfs listUsers /System/Volumes/Data` 核对当前用户的 `Volume Owner: Yes`。
 
 ### 7.5 新装机后自动旋转与自动亮度不工作（`sm8750-sensors-pack = no pack`，Pitfall #82） {#fresh-install-sensors-pack}
 - **症状**：新装机可正常进桌面，系统设置里手动切换旋转正常，但物理旋转平板不会自动横竖屏，环境光自动亮度也无效。
