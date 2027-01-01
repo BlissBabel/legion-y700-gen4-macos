@@ -1002,7 +1002,7 @@ static void on_show(lv_event_t *e) { (void)e; psk_shown ^= 1; redraw(); }
 static void on_connect(lv_event_t *e)
 {
     (void)e;
-    if (!sel_ssid[0]) return;
+    if (!sel_ssid[0] || (cur && jstr(cur, "connecting"))) return;
     snprintf(tried_ssid, sizeof tried_ssid, "%s", sel_ssid);
     cJSON *m = cJSON_CreateObject();
     cJSON_AddStringToObject(m, "action", "wifi_connect");

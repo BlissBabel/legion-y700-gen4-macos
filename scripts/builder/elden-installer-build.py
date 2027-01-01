@@ -242,6 +242,19 @@ def stage_public_aosp_testkey(root: Path, elden_repo: Path, aosp_testkey: Path |
     return key_dst
 
 
+def audit_ath12k_assoc_retune_guard(ko_path: Path) -> list[str]:
+    """Fail closed if ELF ath12k.ko lacks the post-authorization off-channel retune fix (Pitfall #167)."""
+    data = ko_path.read_bytes()
+    if not data.startswith(b"\x7fELF"):
+        return []
+    if b"assoc retune: off-channel" not in data:
+        return [
+            f"DRIVER_GUARD: {ko_path.name} missing post-authorization off-channel retune workaround (Pitfall #167); "
+            "apply 0001-ath12k-retune-channel-after-station-authorization.patch and rebuild ath12k.ko + ath12k_wifi7.ko"
+        ]
+    return []
+
+
 def audit_initramfs_compliance(root: Path, *, require_public_aosp_testkey: bool = False) -> list[str]:
     """Fail-closed compliance & privacy audit over the staged initramfs tree."""
     errors: list[str] = []
@@ -255,6 +268,9 @@ def audit_initramfs_compliance(root: Path, *, require_public_aosp_testkey: bool 
     nvt_ko = root / "lib/modules/novatek-nvt36xxx-spi.ko"
     if nvt_ko.is_file():
         errors.extend(audit_novatek_module_pid_guard(nvt_ko))
+    ath_ko = root / "lib/modules/ath12k.ko"
+    if ath_ko.is_file():
+        errors.extend(audit_ath12k_assoc_retune_guard(ath_ko))
     for p in sorted(root.rglob("*")):
         if p.is_symlink() or not p.is_file():
             continue
@@ -373,6 +389,15 @@ def audit_installer_ui_and_parity(
             errors.append("PREBUILT_PARITY: missing opt/erhai/prebuilt.sha256 in initramfs")
         elif sums_dst.read_text(encoding="utf-8", errors="replace").strip() != sums_src.read_text(encoding="utf-8", errors="replace").strip():
             errors.append("PREBUILT_PARITY: opt/erhai/prebuilt.sha256 does not match expected PREBUILT-SHA256SUMS")
+
+    erhai_net_p = root / "bin/erhai-net"
+    if erhai_net_p.is_file():
+        net_txt = erhai_net_p.read_text(encoding="utf-8", errors="replace")
+        if "sae_pwe=2" not in net_txt or "'-B'" not in net_txt:
+            errors.append(
+                "WIFI_PARITY: bin/erhai-net missing hardened Wi-Fi/DHCP resilience patch "
+                "(sae_pwe=2 / udhcpc '-B' broadcast fallback, Pitfall #167)"
+            )
 
     return errors
 
@@ -980,6 +1005,130 @@ def patch_erhai_net_clock_sync(erhai_net_path: Path) -> None:
     erhai_net_path.write_text(patched, encoding="utf-8")
 
 
+def patch_erhai_net_wifi_resilience(erhai_net_path: Path) -> None:
+    """Harden upstream erhai-net with sae_pwe=2, legacy WPA2 fallback, retune settle, DHCP -B retry, off-channel nudge & redacted /run/erhai/net.log (Pitfall #167)."""
+    txt = erhai_net_path.read_text(encoding="utf-8")
+
+    # 1. Enable H2E (sae_pwe=2) in wpa_supplicant.conf (idempotent)
+    if "sae_pwe=2" not in txt:
+        old_conf = "CONF.write_text(f'ctrl_interface={CTRL}\\nupdate_config=0\\n')"
+        new_conf = "CONF.write_text(f'ctrl_interface={CTRL}\\nupdate_config=0\\nsae_pwe=2\\n')"
+        if old_conf not in txt:
+            raise RuntimeError(f"Failed to patch wpa_supplicant.conf sae_pwe=2 in {erhai_net_path}")
+        txt = txt.replace(old_conf, new_conf, 1)
+
+    # 2. Replace connect() block with resilient association + DHCP retry helper (idempotent)
+    replacement = (
+        "NET_LOG = Path('/run/erhai/net.log')\n\n\n"
+        "def _net_log(msg):\n"
+        "    try:\n"
+        "        NET_LOG.parent.mkdir(parents=True, exist_ok=True)\n"
+        "        stamp = time.strftime('%H:%M:%S')\n"
+        "        with NET_LOG.open('a', encoding='utf-8') as fh:\n"
+        "            fh.write(f'[{stamp}] {msg}\\n')\n"
+        "    except OSError:\n"
+        "        pass\n\n\n"
+        "def _wait_completed(wpa, timeout_s):\n"
+        "    deadline = time.monotonic() + timeout_s\n"
+        "    while time.monotonic() < deadline:\n"
+        "        if wpa.status().get('wpa_state') == 'COMPLETED':\n"
+        "            return True\n"
+        "        time.sleep(0.5)\n"
+        "    return wpa.status().get('wpa_state') == 'COMPLETED'\n\n\n"
+        "def _associate(wpa, ssid, psk, *, legacy_wpa2=False):\n"
+        "    wpa.sock.settimeout(10)\n"
+        "    wpa.request('REMOVE_NETWORK all')\n"
+        "    network = wpa.request('ADD_NETWORK')\n"
+        "    settings = [('ssid', ssid.encode().hex()), ('scan_ssid', '1')]\n"
+        "    if psk:\n"
+        "        quoted = f'\"{psk}\"'\n"
+        "        if legacy_wpa2:\n"
+        "            settings += [('key_mgmt', 'WPA-PSK'), ('ieee80211w', '0'), ('psk', quoted)]\n"
+        "        else:\n"
+        "            settings += [('key_mgmt', 'WPA-PSK WPA-PSK-SHA256 SAE'), ('ieee80211w', '1'), ('psk', quoted),\n"
+        "                         ('sae_password', quoted)]\n"
+        "    else:\n"
+        "        settings += [('key_mgmt', 'NONE')]\n"
+        "    for key, value in settings:\n"
+        "        if wpa.request(f'SET_NETWORK {network} {key} {value}') != 'OK':\n"
+        "            _net_log(f'SET_NETWORK {key} rejected (legacy_wpa2={legacy_wpa2})')\n"
+        "            return 'auth'\n"
+        "    if not getattr(wpa, '_attached', False):\n"
+        "        wpa.request('ATTACH')\n"
+        "        wpa._attached = True\n"
+        "    wpa.events.clear()\n"
+        "    wpa.request(f'SELECT_NETWORK {network}')\n"
+        "    deadline = time.monotonic() + (15 if legacy_wpa2 else 18)\n"
+        "    wpa.sock.settimeout(2)\n"
+        "    while wpa.status().get('wpa_state') != 'COMPLETED':\n"
+        "        if time.monotonic() > deadline:\n"
+        "            _net_log(f'assoc timeout (legacy_wpa2={legacy_wpa2})')\n"
+        "            return 'retry_legacy' if (psk and not legacy_wpa2) else 'timeout'\n"
+        "        event = wpa.event() or ''\n"
+        "        if 'reason=WRONG_KEY' in event:\n"
+        "            wpa.request(f'DISABLE_NETWORK {network}')\n"
+        "            _net_log(f'assoc WRONG_KEY (legacy_wpa2={legacy_wpa2})')\n"
+        "            return 'auth'\n"
+        "        if 'CTRL-EVENT-AUTH-REJECT' in event or 'CTRL-EVENT-ASSOC-REJECT' in event:\n"
+        "            wpa.request(f'DISABLE_NETWORK {network}')\n"
+        "            _net_log(f'assoc reject (legacy_wpa2={legacy_wpa2}): {event[:120]}')\n"
+        "            return 'retry_legacy' if (psk and not legacy_wpa2) else 'auth'\n"
+        "    return 'ok'\n\n\n"
+        "def _run_udhcpc(ifname, *, broadcast=False, tries=4, timeout_s=2):\n"
+        "    cmd = [\n"
+        "        'udhcpc', '-i', ifname, '-n', '-q', '-f',\n"
+        "        '-t', str(tries), '-T', str(timeout_s),\n"
+        "        '-x', 'hostname:elden', '-s', '/etc/udhcpc.script',\n"
+        "    ]\n"
+        "    if broadcast:\n"
+        "        cmd.append('-B')\n"
+        "    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)\n"
+        "    tail = ' '.join((res.stdout or '').split())[-200:]\n"
+        "    _net_log(f'udhcpc broadcast={broadcast} rc={res.returncode} out={tail}')\n"
+        "    return res.returncode == 0\n\n\n"
+        "def connect(wpa, ssid, psk):\n"
+        "    used_legacy = False\n"
+        "    res = _associate(wpa, ssid, psk, legacy_wpa2=False)\n"
+        "    if res == 'retry_legacy':\n"
+        "        _net_log('retrying association with legacy WPA-PSK / ieee80211w=0')\n"
+        "        used_legacy = True\n"
+        "        res = _associate(wpa, ssid, psk, legacy_wpa2=True)\n"
+        "    if res != 'ok':\n"
+        "        sys.exit(res)\n"
+        "    st = wpa.status()\n"
+        "    _net_log(f\"associated state={st.get('wpa_state')} freq={st.get('freq', '')} legacy_wpa2={used_legacy}\")\n"
+        "    # Allow kernel ath12k 200 ms post-authorization off-channel retune to settle before DHCP Discover.\n"
+        "    time.sleep(0.4)\n"
+        "    if not _run_udhcpc(wpa.ifname, broadcast=False, tries=4, timeout_s=2):\n"
+        "        st = wpa.status()\n"
+        "        if st.get('wpa_state') != 'COMPLETED':\n"
+        "            _net_log(f\"link dropped after dhcp1 state={st.get('wpa_state')}, waiting\")\n"
+        "            if not _wait_completed(wpa, 8) and psk and not used_legacy:\n"
+        "                used_legacy = True\n"
+        "                if _associate(wpa, ssid, psk, legacy_wpa2=True) != 'ok':\n"
+        "                    sys.exit('dhcp')\n"
+        "        if not _run_udhcpc(wpa.ifname, broadcast=True, tries=5, timeout_s=2):\n"
+        "            cur_freq = wpa.status().get('freq', '')\n"
+        "            off_freq = '2412' if cur_freq != '2412' else '2437'\n"
+        "            _net_log(f'dhcp2 failed (freq={cur_freq}), nudging off-channel SCAN freq={off_freq}')\n"
+        "            wpa.request(f'SCAN freq={off_freq}')\n"
+        "            time.sleep(1.5)\n"
+        "            _wait_completed(wpa, 6)\n"
+        "            if not _run_udhcpc(wpa.ifname, broadcast=True, tries=4, timeout_s=2):\n"
+        "                sys.exit('dhcp')\n"
+        "    check_names()\n"
+        "    set_clock()\n\n"
+    )
+    if "def _run_udhcpc(" in txt:
+        patched, count = re.subn(r"NET_LOG = Path\('/run/erhai/net\.log'\)[\s\S]*?(?=\ndef by_address\()", lambda _m: replacement, txt, count=1)
+    else:
+        patched, count = re.subn(r"def connect\(wpa, ssid, psk\):[\s\S]*?(?=\ndef by_address\()", lambda _m: replacement, txt, count=1)
+    if count != 1:
+        raise RuntimeError(f"Failed to patch connect() in {erhai_net_path}")
+    compile(patched, str(erhai_net_path), "exec")
+    erhai_net_path.write_text(patched, encoding="utf-8")
+
+
 def write_newc_cpio(root: Path, out_cpio: Path) -> None:
     """Deterministic POSIX SVR4 newc cpio writer (uid=0, gid=0, mtime=0)."""
     inode = 1
@@ -1427,6 +1576,7 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
         shutil.copy2(up_repo / "boot/installer" / src_name, dst)
         if src_name == "erhai-net":
             patch_erhai_net_clock_sync(dst)
+            patch_erhai_net_wifi_resilience(dst)
         os.chmod(dst, 0o755)
 
     # 7. Copy kernel modules (.ko) built in B3

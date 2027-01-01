@@ -3632,6 +3632,217 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             self.assertFalse(rep_v4_stale["ok"])
             self.assertTrue(any("diagnostics" in e for e in rep_v4_stale["errors"]), rep_v4_stale["errors"])
 
+    def test_pitfall167_installer_wifi_ath12k_retune_dhcp_and_scan_serialization(self) -> None:
+        """Pitfall #167: guard ath12k retune, harden erhai-net Wi-Fi/DHCP retries, serialize scan/connect & ignore double-taps."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            mod_dir = td_p / "lib/modules"
+            mod_dir.mkdir(parents=True)
+            ath_ko = mod_dir / "ath12k.ko"
+
+            # 1. ELF ath12k.ko without retune string must fail both guard and compliance audit
+            ath_ko.write_bytes(b"\x7fELF" + b"\x00" * 64 + b"ath12k_core_init\x00")
+            errs_bad = BLD.audit_ath12k_assoc_retune_guard(ath_ko)
+            self.assertEqual(len(errs_bad), 1)
+            self.assertIn("Pitfall #167", errs_bad[0])
+            comp_errs = BLD.audit_initramfs_compliance(td_p)
+            self.assertTrue(any("Pitfall #167" in e for e in comp_errs), comp_errs)
+
+            # 2. ELF ath12k.ko with retune marker passes; tiny non-ELF mock is skipped
+            ath_ko.write_bytes(b"\x7fELF" + b"\x00" * 64 + b"assoc retune: off-channel %u MHz for %u ms\x00")
+            self.assertEqual(BLD.audit_ath12k_assoc_retune_guard(ath_ko), [])
+            ath_ko.write_bytes(b"MOCK")
+            self.assertEqual(BLD.audit_ath12k_assoc_retune_guard(ath_ko), [])
+
+            # 3. patch_erhai_net_wifi_resilience is syntax-valid, idempotent, and satisfies parity gate
+            upstream_net = (
+                "#!/usr/bin/env python3\n"
+                "import ipaddress, json, os, re, socket, subprocess, sys, time, urllib.parse, urllib.request\n"
+                "from pathlib import Path\n"
+                "CTRL = Path('/run/wpa_supplicant')\n"
+                "CONF = Path('/run/erhai/wpa_supplicant.conf')\n"
+                "RESOLV = Path('/run/resolv.conf')\n"
+                "class Supplicant:\n"
+                "    def __init__(self, ifname):\n"
+                "        CONF.write_text(f'ctrl_interface={CTRL}\\nupdate_config=0\\n')\n"
+                "def connect(wpa, ssid, psk):\n"
+                "    pass\n"
+                "def by_address(url):\n"
+                "    return False\n"
+                "def set_clock():\n"
+                "    pass\n"
+                "def main():\n"
+                "    pass\n"
+            )
+            net_p = td_p / "erhai-net"
+            net_p.write_text(upstream_net, encoding="utf-8")
+            BLD.patch_erhai_net_clock_sync(net_p)
+            BLD.patch_erhai_net_wifi_resilience(net_p)
+            once_txt = net_p.read_text(encoding="utf-8")
+            # Idempotent second pass
+            BLD.patch_erhai_net_wifi_resilience(net_p)
+            twice_txt = net_p.read_text(encoding="utf-8")
+            self.assertEqual(once_txt, twice_txt)
+            compile(twice_txt, str(net_p), "exec")
+            for tok in ("sae_pwe=2", "'-B'", "hostname:elden", "SCAN freq=", "ieee80211w", "/run/erhai/net.log", "time.sleep(0.4)", "wpa.events.clear()"):
+                self.assertIn(tok, twice_txt, f"Patched erhai-net missing {tok!r}")
+
+            # 3b. Behavioral check on patched erhai-net: stale wpa.events do not poison legacy WPA2 retry,
+            # ATTACH is issued once, and 3rd DHCP attempt after off-channel nudge uses broadcast '-B'.
+            ns: dict = {}
+            exec(compile(twice_txt, str(net_p), "exec"), ns)
+
+            class _FakeSock:
+                def __init__(self) -> None:
+                    self.timeouts: list[float] = []
+
+                def settimeout(self, t: float) -> None:
+                    self.timeouts.append(t)
+
+            class _FakeWpa:
+                def __init__(self) -> None:
+                    self.ifname = "wlan0"
+                    self.sock = _FakeSock()
+                    self.events: list[str] = []
+                    self.cmds: list[str] = []
+                    self.attempt = 0
+                    self.state = "SCANNING"
+
+                def request(self, cmd: str) -> str:
+                    self.cmds.append(cmd)
+                    if cmd == "ADD_NETWORK":
+                        self.attempt += 1
+                        return str(self.attempt - 1)
+                    if cmd.startswith("SELECT_NETWORK"):
+                        if self.attempt == 1:
+                            # Inject TWO reject events so one remains stale after attempt 1 returns retry_legacy
+                            self.events.extend(["CTRL-EVENT-AUTH-REJECT status=1", "CTRL-EVENT-AUTH-REJECT stale"])
+                        else:
+                            self.state = "COMPLETED"
+                    return "OK"
+
+                def status(self) -> dict:
+                    return {"wpa_state": self.state, "freq": "5180"}
+
+                def event(self):
+                    return self.events.pop(0) if self.events else None
+
+            fake_wpa = _FakeWpa()
+            udhcpc_cmds: list[list[str]] = []
+
+            def _fake_subproc_run(cmd, **kwargs):
+                udhcpc_cmds.append(list(cmd))
+                # Fail attempts 1 & 2, succeed on attempt 3 after off-channel SCAN nudge
+                rc = 0 if len(udhcpc_cmds) >= 3 else 1
+                return subprocess.CompletedProcess(cmd, rc, stdout="lease ok" if rc == 0 else "no lease")
+
+            with (
+                mock.patch.object(ns["subprocess"], "run", side_effect=_fake_subproc_run),
+                mock.patch.object(ns["time"], "sleep", return_value=None),
+                mock.patch.dict(ns, {"check_names": lambda: None, "set_clock": lambda: None, "NET_LOG": td_p / "net.log"}),
+            ):
+                ns["connect"](fake_wpa, "HomeWiFi", "secret123")
+            self.assertEqual(fake_wpa.cmds.count("ATTACH"), 1)
+            self.assertTrue(any(c.startswith("SCAN freq=2412") for c in fake_wpa.cmds), fake_wpa.cmds)
+            self.assertEqual(len(udhcpc_cmds), 3)
+            self.assertNotIn("-B", udhcpc_cmds[0])
+            self.assertIn("-B", udhcpc_cmds[1])
+            self.assertIn("-B", udhcpc_cmds[2])
+
+            # 4. audit_installer_ui_and_parity catches unpatched bin/erhai-net and accepts patched one
+            ui_dir = REPO_ROOT / "scripts/builder/elden-ui"
+            src_sha = BLD.compute_elden_ui_source_sha256(ui_dir)
+            srv_src = (REPO_ROOT / "scripts/installer/elden_setup_server.py").read_text(encoding="utf-8")
+            screens = BLD.extract_setup_server_screens(srv_src)
+            ui_dst = td_p / "opt/erhai/ui/erhai-installer-ui"
+            ui_dst.parent.mkdir(parents=True, exist_ok=True)
+            ui_dst.write_bytes(
+                b"\x7fELF\x00"
+                + b"".join(s.encode("ascii") + b"\x00" for s in sorted(screens))
+                + f"ELDEN_UI_SRC_SHA256={src_sha}\x00".encode("ascii")
+            )
+            BLD.stage_installer_modules(td_p, REPO_ROOT)
+            bin_net = td_p / "bin/erhai-net"
+            bin_net.parent.mkdir(parents=True, exist_ok=True)
+            bin_net.write_text(upstream_net, encoding="utf-8")
+            errs_unpatched = BLD.audit_installer_ui_and_parity(td_p, elden_repo=REPO_ROOT)
+            self.assertTrue(any("WIFI_PARITY" in e for e in errs_unpatched), errs_unpatched)
+            bin_net.write_text(twice_txt, encoding="utf-8")
+            self.assertEqual(BLD.audit_installer_ui_and_parity(td_p, elden_repo=REPO_ROOT), [])
+
+        # 5. EldenSetupServer serializes scan/connect, cancels in-flight scan, ignores duplicate connect, uses timeout=65.0
+        setup_mod = _load("elden_setup_server_p167", "scripts/installer/elden_setup_server.py")
+        msgs: list[dict] = []
+        srv = setup_mod.EldenSetupServer(
+            lambda line: msgs.append(json.loads(line)),
+            async_net=False,
+            clock_sync_fn=lambda force=False: {"ok": True},
+            device_probe_fn=lambda: {
+                "model": "TB322FC", "ram_gb": 16, "disk_gb": 512, "systems": ["android"],
+                "battery": 85, "charging": True, "unlocked": False, "fw_ok": True, "fw_count": 14, "installed": None,
+            },
+        )
+        srv.wifi_networks = [{"ssid": "CachedAP", "signal": 4, "secure": False}]
+        srv.send({"screen": "wifi", "networks": srv.wifi_networks})
+
+        # _do_scan skips while _connecting_ssid is active
+        srv._connecting_ssid = "HomeWiFi"
+        with mock.patch.object(srv, "_erhai_net") as m_net:
+            srv._do_scan()
+            m_net.assert_not_called()
+            srv._start_scan_async()
+            m_net.assert_not_called()
+        srv._connecting_ssid = None
+
+        # _start_connect_async cancels active scan proc and passes timeout=90.0
+        fake_proc = mock.MagicMock()
+        srv._scan_proc = fake_proc
+        observed_timeouts: list[float] = []
+
+        def _fake_erhai_net(*args, timeout=45.0):
+            if args and args[0] == "connect":
+                observed_timeouts.append(timeout)
+            return ""
+
+        with (
+            mock.patch.object(srv, "_erhai_net", side_effect=_fake_erhai_net),
+            mock.patch.object(srv, "_refresh_net_status_quick", return_value=True),
+        ):
+            srv._start_connect_async("HomeWiFi", "pw123456", "")
+        fake_proc.terminate.assert_called_once()
+        self.assertIsNone(srv._scan_proc)
+        self.assertEqual(observed_timeouts, [90.0])
+        self.assertIsNone(srv._connecting_ssid)
+
+        # Duplicate connect for same SSID while async net_worker is alive is ignored
+        srv.async_net = True
+        gate = threading.Event()
+        started = threading.Event()
+        calls: list[str] = []
+
+        def _slow_connect(*args, timeout=45.0):
+            if args and args[0] == "connect":
+                calls.append(args[1])
+                started.set()
+                gate.wait(2.0)
+            return ""
+
+        with (
+            mock.patch.object(srv, "_erhai_net", side_effect=_slow_connect),
+            mock.patch.object(srv, "_refresh_net_status_quick", return_value=True),
+        ):
+            srv._start_connect_async("HomeWiFi", "pw123456", "")
+            self.assertTrue(started.wait(1.0))
+            srv._start_connect_async("HomeWiFi", "pw123456", "")
+            gate.set()
+            assert srv.net_worker is not None
+            srv.net_worker.join(timeout=2.0)
+        self.assertEqual(calls, ["HomeWiFi"])
+        self.assertIsNone(srv._connecting_ssid)
+
+        # ui.c guards duplicate Connect taps while connecting
+        self.assertIn('jstr(cur, "connecting")', (REPO_ROOT / "scripts/builder/elden-ui/ui.c").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
