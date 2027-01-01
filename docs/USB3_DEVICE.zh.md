@@ -8,11 +8,19 @@
 
 当前 `dev` 使用上游 v1.1.0（`7e6ee045`）和[对应补丁集](../patches/v1.1.0-elden/series)。旧版 v1.0.0（`4c19514f`）使用[旧版补丁集](../patches/v1.0.0-elden/series)。选择与上游匹配的一整套补丁，按 [README](../README.md) 的源码构建流程安装 `boards/elden` 并重新编译 `Sm8750Dwc3`（含 `Sm8750UsbNet.cpp`）和 `Sm8750UsbHost`。两个驱动共享新的交接请求，旧预构建包不能只改启动参数。
 
-以下步骤仅供驱动开发者在台架上验证。示例在构建机的仓库根目录生成自动模式（模式 1）的 TOML 副本，保留仓库内默认配置。若要复现实验 #226，请先确认使用长边口直连，再把示例中的 mode 设为 2。
+以下步骤仅供驱动开发者在台架上验证。先把 `ELDEN_REPO` 设为已应用对应补丁的上游源码绝对路径。在 Linux 构建机的本仓库根目录用同一个 Bash 会话操作。每次实验新建独立目录，保留原有构建、发行包和默认配置。示例使用自动模式。若要复现实验 #226，请先确认使用长边口直连，再把示例中的 mode 设为 2。
 
 ```bash
+set -euo pipefail
 mkdir -p .build
+run=$(mktemp -d "$PWD/.build/usb3.XXXXXXXX")
+export ELDEN_OUT="$run/out"
+export ELDEN_REL="$run/release"
+export ELDEN_CONFIG="$run/usb3.toml"
+export ELDEN_REPO="${ELDEN_REPO:?请先指定已打补丁的上游源码目录}"
+mkdir -p "$ELDEN_OUT" "$ELDEN_REL"
 python3 - <<'PY'
+import os
 from pathlib import Path
 import tomllib
 profile = "gpu_touch_wifi_usb_v017_dpuflip"
@@ -22,16 +30,21 @@ arg = f"elden-usb3-device={mode}"
 text = text.replace('# "elden-usb3-device=1",', f'"{arg}",', 1)
 args = tomllib.loads(text)["profiles"][profile]["extra_boot_args"]
 assert [a for a in args if a.startswith("elden-usb3-device=")] == [arg]
-Path(".build/usb3.toml").write_text(text)
+Path(os.environ["ELDEN_CONFIG"]).write_text(text)
 PY
 ```
 
-完成上述驱动编译后，沿用已有构建环境和系统镜像，在独立输出目录打包。使用同一配置验证实验镜像，`BOOT_BIN` 为新包的实际路径。
+先按源码构建流程在 `$ELDEN_OUT` 中生成完整的板级构建产物，包括上述两个驱动、内核、固件、系统卷和项目卷。打包脚本会重新链接内核集合，空目录或只有两个目标文件的目录无法打包。确认系统卷 UUID 与目标平板一致后，回到本仓库根目录执行以下步骤。
 
 ```bash
 profile=gpu_touch_wifi_usb_v017_dpuflip
-ERHAI_BOARD=elden scripts/builder/elden-pack-boot.sh --profile "$profile" --config "$PWD/.build/usb3.toml"
-python3 scripts/verify_release.py --profile "$profile" --config "$PWD/.build/usb3.toml" --boot-bin "$BOOT_BIN" --xml templates/qdl/flash_esp.xml
+test -f "$ELDEN_OUT/builder/out/k27/kernel.macho"
+test -s "$ELDEN_OUT/desktop/volumes/scratch-project.img"
+ERHAI_BOARD=elden scripts/builder/elden-pack-boot.sh --profile "$profile" --config "$ELDEN_CONFIG"
+BOOT_BIN="$ELDEN_REL/BOOT.BIN"
+python3 scripts/verify_release.py --profile "$profile" --config "$ELDEN_CONFIG" \
+    --boot-bin "$BOOT_BIN" --xml templates/qdl/flash_esp.xml
+sha256sum "$BOOT_BIN" "$ELDEN_CONFIG" > "$run/verified.sha256"
 ```
 
 | elden-usb3-device | 行为 |
@@ -53,6 +66,17 @@ python3 scripts/verify_release.py --profile "$profile" --config "$PWD/.build/usb
 ## 实机验收与回退
 
 1. 先按 [SECURITY.md](../SECURITY.md) 确认机型、备份、电量、分区保护和预刷检查，保留可恢复的原始启动包与独立的 Wi-Fi 管理通道。实验不需要改动 Android 启动分区。
+
+   **下列操作会写入并重启平板。** 仅适用于已安装匹配版本 `elden-ota` 的普通系统。已启用 Gunyah 的机器必须使用配套的 EFI 和 BOOT.BIN 更新流程，禁止单独执行此命令。先设置并核对 `ELDEN_OTA_HOST` 为目标平板的 Wi-Fi SSH 别名，确认允许写入后再继续。
+
+```bash
+sha256sum -c "$run/verified.sha256"
+ELDEN_CONFIG="$ELDEN_CONFIG" scripts/ota_push.sh --profile "$profile" \
+    --host "${ELDEN_OTA_HOST:?请先核对平板 SSH 别名}" --boot-bin "$BOOT_BIN" --reboot
+```
+
+   等待桌面启动，核对平板启动参数（`sysctl -n kern.bootargs`）中的 `elden-usb3-device` 与本次模式一致。若参数缺失、发生回滚或引导守卫未通过，停止验收。
+
 2. 用已验证支持 5 Gbit/s 的线直连长边口。在 Mac 上运行 `system_profiler SPUSBHostDataType`，分别记录两种插头方向下 `erhai macOS debug` 的 Link Speed。平板日志须同时出现 `connected: super speed`。PHY ready 只说明物理层已启动。
 3. 确认调试串口和 CDC-NCM 网卡均可用。通过 USB 网卡的链路本地地址双向传送测试文件，比对 SHA-256，并单独记录持续吞吐量。NCM 的 32 位速率通知采用 8b/10b 编码后的 4 Gbit/s 标称值，实际传输速度以测试为准。
 4. 用 USB 2.0 线复测 480 Mbit/s，再检查拔插、睡眠唤醒、短边外设、长边 DP 和充电。出现断连或显示异常时停止试验，通过独立通道恢复原始启动包，或用未设置实验参数的原配置重新打包并执行完整门禁。
