@@ -2,13 +2,13 @@
 
 # Y700 四代通过长边 USB-C 直连 Mac
 
-**实验功能，默认关闭。** 实验 #226 记录了旧版启动包在模式 2 下协商到 5 Gbit/s 的结果。当前版本已做主机回归，仍待真机复验。 Mac 作为主机，平板运行 macOS 并提供 CDC-NCM 网卡及 CDC-ACM 调试端口。短边口维持 USB 2.0。
+**实验功能，默认关闭。** 实验 #226 记录了旧版启动包在模式 2 下协商到 5 Gbit/s 的结果。当前版本已做主机回归，仍待真机复验。Mac 作为主机，平板运行 macOS 并提供 CDC-NCM 网卡及 CDC-ACM 调试端口。短边口维持 USB 2.0。
 
 ## 启用范围
 
-当前 `dev` 使用上游 v1.1.0（`7e6ee045`）和[对应补丁集](../patches/v1.1.0-elden/series)。旧版 v1.0.0（`4c19514f`）使用[旧版补丁集](../patches/v1.0.0-elden/series)。选择与上游匹配的一整套补丁，按 [README](../README.md) 的源码构建流程安装 `boards/elden` 并重新编译 `Sm8750Dwc3`（含 `Sm8750UsbNet.cpp`）和 `Sm8750UsbHost`。两个驱动共享新的交接请求，旧预构建包不能只改启动参数。
+当前 `dev` 使用上游 v1.1.0（`7e6ee045`）和[对应补丁集](../patches/v1.1.0-elden/series)。旧版 v1.0.0（`4c19514f`）使用[旧版补丁集](../patches/v1.0.0-elden/series)。旧版仅保留补丁回归。下文的打包命令要求 v1.1.0，不能混用两个版本的源码和输出。按 [README](../README.md) 的源码构建流程安装 `boards/elden` 并重新编译 `Sm8750Dwc3`（含 `Sm8750UsbNet.cpp`）和 `Sm8750UsbHost`。两个驱动共享新的交接请求，旧预构建包不能只改启动参数。
 
-以下步骤仅供驱动开发者在台架上验证。先把 `ELDEN_REPO` 设为已应用对应补丁的上游源码绝对路径。在 Linux 构建机的本仓库根目录用同一个 Bash 会话操作。每次实验新建独立目录，保留原有构建、发行包和默认配置。示例使用自动模式。若要复现实验 #226，请先确认使用长边口直连，再把示例中的 mode 设为 2。
+以下步骤仅供驱动开发者在台架上验证。先把 `ELDEN_REPO` 设为已应用整套补丁的上游源码绝对路径。使用安装向导准备的源码树，或保留上游 Git 历史及可反向校验的补丁。不要手工创建或修改 `.elden-wizard-stamp`。在 Linux 构建机的本仓库根目录用同一个 Bash 会话操作。每次实验新建独立目录，保留原有构建、发行包和默认配置。示例使用自动模式。若要复现实验 #226，请先确认使用长边口直连，再把示例中的 mode 设为 2。
 
 ```bash
 set -euo pipefail
@@ -43,11 +43,11 @@ PY
 ```bash
 : "${INPUTS:?请指定 Apple 构建输入目录}" "${RECIPE:?请指定账户配置}" "${DISK_SIZE_MIB:?请指定目标系统卷大小}"
 [[ "$INPUTS" == /* && -d "$INPUTS" && "$RECIPE" == /* && -f "$RECIPE" ]]
-export OUT="$ELDEN_OUT"
+export OUT="$ELDEN_OUT" ELDEN_INP="$INPUTS"
 export ERHAI_BOARD=elden ELDEN_AUDIO_AW88461=1
 export BOARD_DIR="$ELDEN_REPO/boards/elden"
 unset ELDEN_ALLOW_HAZARD ELDEN_ROOT_IMAGE ELDEN_ROOT_UUID ELDEN_ENV_SCRIPT
-cmp boards/elden/modules.toml "$BOARD_DIR/modules.toml"
+python3 scripts/builder/elden_build.py --config "$ELDEN_CONFIG" --check-version --source-only >/dev/null
 ELDEN_MODULES=$(python3 -c 'import tomllib; print(",".join(tomllib.load(open("boards/elden/modules.toml","rb"))["modules"]))')
 export ELDEN_MODULES
 (
@@ -72,7 +72,8 @@ ERHAI_BOARD=elden scripts/builder/elden-pack-boot.sh --profile "$profile" --conf
 BOOT_BIN="$ELDEN_REL/BOOT.BIN"
 python3 scripts/verify_release.py --profile "$profile" --config "$ELDEN_CONFIG" \
     --boot-bin "$BOOT_BIN" --xml templates/qdl/flash_esp.xml
-sha256sum "$BOOT_BIN" "$ELDEN_CONFIG" > "$run/verified.sha256"
+python3 scripts/builder/elden_build.py --config "$ELDEN_CONFIG" --profile "$profile" --check-boot "$BOOT_BIN"
+sha256sum "$BOOT_BIN" "$BOOT_BIN.manifest.json" "$ELDEN_CONFIG" > "$run/verified.sha256"
 ```
 
 | elden-usb3-device | 行为 |
@@ -100,6 +101,7 @@ sha256sum "$BOOT_BIN" "$ELDEN_CONFIG" > "$run/verified.sha256"
 ```bash
 [[ "$BOOT_BIN" == "$run/release/BOOT.BIN" && "$ELDEN_CONFIG" == "$run/usb3.toml" ]]
 sha256sum -c "$run/verified.sha256"
+python3 scripts/builder/elden_build.py --config "$ELDEN_CONFIG" --profile "$profile" --check-boot "$BOOT_BIN"
 ELDEN_CONFIG="$ELDEN_CONFIG" scripts/ota_push.sh --profile "$profile" \
     --host "${ELDEN_OTA_HOST:?请先核对平板 SSH 别名}" --boot-bin "$BOOT_BIN" --reboot
 ```
