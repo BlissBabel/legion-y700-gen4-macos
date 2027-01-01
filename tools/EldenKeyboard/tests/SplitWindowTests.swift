@@ -81,7 +81,28 @@ private extension EldenKeyboardAppDelegate {
         precondition(panel.screen == display)
         precondition(rightPanel == nil && panel.isVisible && gripPanel.isVisible)
         let initialSize = panel.frame.size
+        let limit = display.visibleFrame.insetBy(dx: 8, dy: 8)
+        let savedFrame = panel.frame
+        let up = limit.maxY - savedFrame.maxY
+        let down = savedFrame.minY - limit.minY
+        let shifted = savedFrame.offsetBy(dx: 0, dy: up >= down ? min(18, up) : -min(18, down))
+        precondition(shifted != savedFrame && limit.contains(shifted))
+        grip.onCommit?(shifted, limit, false, nil)
+        model.prefs.board = .touch
+        let touchFrame = panel.frame
+        model.prefs.board = .full
+        precondition(panel.frame == shifted)
+        hidePanel()
+        showPanel()
+        precondition(panel.frame == shifted)
+        grip.onCommit?(savedFrame, limit, false, nil)
+        model.prefs.board = .touch
+        precondition(panel.frame == touchFrame)
+        model.prefs.board = .full
+        precondition(panel.frame == savedFrame)
+        print("PASS move-only placement across same-size layout changes and hide/show")
         let saved = UserDefaults.standard.object(forKey: KeyboardTransparency.key) as? Double
+        // The default glass theme clamps panel opacity at 18% even at 85% transparency.
         func checkAlpha(_ expected: CGFloat) {
             precondition(abs(panel.alphaValue - expected) < 0.001)
             if let rightPanel {
@@ -96,10 +117,10 @@ private extension EldenKeyboardAppDelegate {
             model.prefs.board = layout
             checkAlpha(0.35)
             model.transparency = 85
-            checkAlpha(0.15)
+            checkAlpha(0.18)
             hidePanel()
             showPanel()
-            checkAlpha(0.15)
+            checkAlpha(0.18)
             model.transparency = 5
             checkAlpha(0.95)
             model.transparency = 65
@@ -119,7 +140,7 @@ private extension EldenKeyboardAppDelegate {
             let gap = CGPoint(x: (panel.frame.maxX + rightPanel!.frame.minX)/2, y: panel.frame.midY)
             precondition(!isPointInsideOwnPanels(gap))
             model.transparency = 85
-            precondition(abs(panel.alphaValue - 0.15) < 0.001 && abs(rightPanel!.alphaValue - 0.15) < 0.001)
+            precondition(abs(panel.alphaValue - 0.18) < 0.001 && abs(rightPanel!.alphaValue - 0.18) < 0.001)
             precondition(handles.allSatisfy { $0.bar.alphaValue == 1 })
             hidePanel()
             precondition(!panel.isVisible && !rightPanel!.isVisible && handles.allSatisfy { !$0.bar.isVisible })
@@ -128,7 +149,7 @@ private extension EldenKeyboardAppDelegate {
             showPanel()
             precondition(panel.screen == display)
             precondition(panel.frame.size == initialSize && gripPanel.isVisible)
-            checkAlpha(0.15)
+            checkAlpha(0.18)
             model.transparency = 65
         }
         hidePanel()
@@ -329,7 +350,12 @@ private extension FullKeyboardCanvasView {
             func checkDelete() {
                 let d=keyRects.first{$0.0.id=="bs"}!.1
                 let ret=keyRects.first{$0.0.id=="ret"}!.1
-                precondition(abs(d.maxX-ret.maxX)<2 && d.maxY<ret.minY && ret.minY-d.maxY<10)
+                if model.board == .symbols {
+                    // The symbol footer places delete immediately left of return.
+                    precondition(d.midY == ret.midY && d.maxX < ret.minX && ret.minX - d.maxX < 10)
+                } else {
+                    precondition(abs(d.maxX-ret.maxX)<2 && d.maxY<ret.minY && ret.minY-d.maxY<10)
+                }
             }
             checkDelete()
             tap("bs")

@@ -646,7 +646,7 @@ NPU_SOCKET = b"/var/run/elden-npu-v1.sock"
 def pack_npu(args, cfg):
     """Rebuild only the paired kernel/Metal components of a verified v1 release."""
     sys.path.insert(0, str(REPO_ROOT / "tools/EldenMetalNPU"))
-    from native import stage, relink
+    from native import stage, relink, graphics
     from runtime import air, driver
 
     dest = args.dist.resolve()
@@ -665,6 +665,7 @@ def pack_npu(args, cfg):
         objects.mkdir()
         relink.compile_objects(tree, args.hid.resolve(), objects)
         relink.install_objects(out, objects)
+        graphics.rebuild(tree, args.turnip.resolve(), out, work / "gpu")
         build = work / "driver"
         driver.build(args.turnip.resolve(), build, args.vulkan.resolve(), args.backend.resolve(),
                      isolated=False, release_npu=True)

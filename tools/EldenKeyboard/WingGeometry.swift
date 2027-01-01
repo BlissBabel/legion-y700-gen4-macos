@@ -6,8 +6,10 @@ import Foundation
 struct WingGeometry {
     let screen: CGRect
     let right: Bool
-    var portrait: Bool { screen.height > screen.width }
-    var prefix: String { (portrait ? "Portrait" : "Landscape") + (right ? "Right" : "Left") }
+    var scope = ""
+    var portraitOverride: Bool? = nil
+    var portrait: Bool { portraitOverride ?? (screen.height > screen.width) }
+    var prefix: String { scope + (portrait ? "Portrait" : "Landscape") + (right ? "Right" : "Left") }
     var span: CGFloat { screen.width - 8 }
     var minWidth: CGFloat { ceil(span * (portrait ? 0.36 : 0.27)) }
     var maxWidth: CGFloat { floor(span * 0.49) }
@@ -28,16 +30,31 @@ struct WingGeometry {
         return CGRect(origin:CGPoint(x:x,y:y),size:frame.size)
     }
 
-    func restored(_ prefs: UserDefaults = .standard) -> CGRect {
+    static func value(in prefs: UserDefaults, scope: String, sideKey: String,
+                      commonKey: String, legacyPrefs: UserDefaults = .standard) -> Double? {
+        if let value = prefs.object(forKey: scope + sideKey) as? Double { return value }
+        for page in [Board.digits.rawValue + ".", Board.symbols.rawValue + "."] where scope.hasSuffix("." + page) {
+            let base = String(scope.dropLast(page.count))
+            if let value = prefs.object(forKey: base + sideKey) as? Double { return value }
+        }
+        for key in [sideKey, commonKey] {
+            if let value = prefs.object(forKey: key) as? Double { return value }
+            if let value = legacyPrefs.object(forKey: key) as? Double { return value }
+        }
+        return nil
+    }
+
+    func restored(_ prefs: UserDefaults = .standard, legacyPrefs: UserDefaults = .standard) -> CGRect {
         let old = portrait ? "Portrait" : "Landscape"
+        let legacy = old + (right ? "Right" : "Left")
         func read(_ key: String, _ fallback: Double) -> Double {
-            (prefs.object(forKey: prefix+key) as? Double)
-                ?? (prefs.object(forKey: old+key) as? Double) ?? fallback
+            Self.value(in: prefs, scope: scope, sideKey: legacy + key,
+                       commonKey: old + key, legacyPrefs: legacyPrefs) ?? fallback
         }
         let w = min(maxWidth,max(minWidth,(read("Width",portrait ? 46 : 36)*span/100).rounded()))
         let h = min(maxHeight,max(minHeight,(read("Height",portrait ? 31 : 43)*screen.height/100).rounded()))
-        let dx = max(0,min(maxWidth-w,prefs.double(forKey:prefix+"Inset")))
-        let dy = max(0,min(top-bottom-h,prefs.double(forKey:prefix+"Bottom")))
+        let dx = max(0,min(maxWidth-w,read("Inset",0)))
+        let dy = max(0,min(top-bottom-h,read("Bottom",0)))
         return CGRect(x:right ? edge-dx-w : edge+dx,y:bottom+dy,width:w,height:h)
     }
     func drag(_ frame: CGRect, _ corner: KeyboardGeometry.Corner, by delta: CGPoint) -> CGRect {
@@ -51,9 +68,9 @@ struct WingGeometry {
                       y:corner.top ? frame.minY : frame.maxY-h,width:w,height:h)
     }
     func save(_ frame: CGRect, to prefs: UserDefaults = .standard) {
-        prefs.set(100*frame.width/span,forKey:prefix+"Width")
-        prefs.set(100*frame.height/screen.height,forKey:prefix+"Height")
-        prefs.set(right ? edge-frame.maxX : frame.minX-edge,forKey:prefix+"Inset")
-        prefs.set(frame.minY-bottom,forKey:prefix+"Bottom")
+        prefs.set(Double(100*frame.width/span),forKey:prefix+"Width")
+        prefs.set(Double(100*frame.height/screen.height),forKey:prefix+"Height")
+        prefs.set(Double(right ? edge-frame.maxX : frame.minX-edge),forKey:prefix+"Inset")
+        prefs.set(Double(frame.minY-bottom),forKey:prefix+"Bottom")
     }
 }

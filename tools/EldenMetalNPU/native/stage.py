@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 # Start from the same clean Git commit as scripts/run_upstream_host_tests.sh.
 ELDEN = HERE.parents[2]
 BASE = "7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0"
-METAL = "39d81f482b9b9487c342f113470ca6cd59a47a90"
+METAL = "13d1782c909ceb9c2be45ab45d6e3fd8f5826193"
 # snwct, yzddmr6/onepluspad-2pro-macos#510, 53c686a6b673e1479d9b1296edbf9a1bf57986ce.
 UPSTREAM = "8f2c1ea8f94b10b6b0ba2e23e86227a986da725690dba858022eaef9a8864ef8"
 SUPPORT = "6fe4ccf7023ea537ea66ff22785fe0badea11fe16c5dd24c9376a050d79e73d5"
@@ -232,7 +232,7 @@ def stage(repo, patch, destination, caps, mix=False, hmx=False, shared_dma=False
 
     commit = oid("HEAD")
     if commit != BASE:
-        raise ValueError("need the unmodified upstream v1.0.0 checkout at " + BASE)
+        raise ValueError("need the unmodified upstream v1.1.0 checkout at " + BASE)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as td:
         root = Path(td) / "staged"

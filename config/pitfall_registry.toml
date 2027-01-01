@@ -2273,3 +2273,35 @@ guards = [
   "tools/install_elden_toolkit.sh::token:CENTER_SELF_UPDATE_UI",
   "tests/test_update_paths.py::token:test_verify_prebuilt_dist_checks_ota_manifest_and_self_update_guards",
 ]
+
+[[pitfalls]]
+id = 166
+workspace_ids = []
+severity = "P0"
+subsystem = "installer_ui_stale_binary_repack"
+enforcement = "automated_guard"
+summary = "Fast installer relinking reused a stale v1.0.5 erhai-installer-ui binary (f9c837775886, compiled before PR #75 diagnostics and c361dd3 done-screen fixes) alongside updated elden_setup_server.py (ask_diagnostics=True), leaving a blank content screen after Wi-Fi connect in v1.1.0-elden and v1.1.1-elden with no way forward. Fix: stamp ELDEN_UI_SRC_SHA256 into erhai-installer-ui (--version), add build_unknown_screen() fallback, enforce UI/server/script/prebuilt parity + non-blank 13-screen QEMU PPM checks + --audit-image unpacking of final v2/GKI-v4 images."
+guards = [
+  "scripts/builder/elden-installer-build.py::compute_elden_ui_source_sha256",
+  "scripts/builder/elden-installer-build.py::audit_installer_ui_and_parity",
+  "scripts/builder/elden-installer-build.py::verify_headless_ppm_nonblank",
+  "scripts/builder/elden-installer-build.py::audit_installer_image_file",
+  "scripts/builder/elden-ui/ui.c::token:build_unknown_screen",
+  "scripts/builder/elden-ui/main.c::token:ELDEN_UI_SRC_SHA256",
+  "test_on_device_installer.py::test_pitfall166_installer_ui_parity_source_stamp_and_nonblank_ppm",
+]
+
+[[pitfalls]]
+id = 167
+workspace_ids = []
+severity = "P0"
+subsystem = "installer_wifi_ath12k_dhcp_resilience"
+enforcement = "automated_guard"
+summary = "The on-device installer kernel (7.4.0-rc6-elden-inst) lacked the TB322FC-verified ath12k post-authorization 200 ms off-channel retune workaround (causing WMI_ROAM_REASON_BEACON_MISS / 6.3 s drops before DHCP completes on some APs), bin/erhai-net ran a single unicast udhcpc immediately with stderr suppressed and no sae_pwe=2 / legacy WPA2 / broadcast '-B' / off-channel nudge fallbacks, and elden_setup_server.py allowed background scans to race with connect on wpa_supplicant. Fix: rebuild ath12k.ko + ath12k_wifi7.ko with 0001-ath12k-retune-channel-after-station-authorization.patch, guard ath12k.ko and bin/erhai-net in elden-installer-build.py, add patch_erhai_net_wifi_resilience() with /run/erhai/net.log diagnostics, serialize scan/connect via _net_lock and _cancel_scan_proc() in elden_setup_server.py, and ignore duplicate Connect taps while connecting in ui.c."
+guards = [
+  "scripts/builder/elden-installer-build.py::audit_ath12k_assoc_retune_guard",
+  "scripts/builder/elden-installer-build.py::patch_erhai_net_wifi_resilience",
+  "scripts/installer/elden_setup_server.py::_cancel_scan_proc",
+  "scripts/builder/elden-ui/ui.c::token:jstr(cur, \"connecting\")",
+  "test_on_device_installer.py::test_pitfall167_installer_wifi_ath12k_retune_dhcp_and_scan_serialization",
+]
