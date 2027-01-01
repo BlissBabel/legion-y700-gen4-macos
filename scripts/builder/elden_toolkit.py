@@ -88,9 +88,14 @@ def helper_digests(payload: Path) -> dict[str, dict[str, str]]:
 
     wrapper = payload / "scripts/elden-self-update.sh"
     result["ota"] = {"usr/local/bin/elden-self-update": hashlib.sha256(wrapper.read_bytes()).hexdigest()}
-    for rel in (payload / "scripts/elden-ota-files.txt").read_text().splitlines():
+    for raw_rel in (payload / "scripts/elden-ota-files.txt").read_text().splitlines():
+        rel = raw_rel.strip()
+        if not rel or rel.startswith("#"):
+            continue
         src = payload / rel
-        for path in src.rglob("*") if src.is_dir() else [src]:
+        if not src.exists():
+            raise FileNotFoundError(f"ota manifest entry missing from embedded Toolkit: {rel}")
+        for path in sorted(src.rglob("*")) if src.is_dir() else [src]:
             if path.is_file():
                 target = "opt/elden/repo/" + path.relative_to(payload).as_posix()
                 result["ota"][target] = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -120,10 +125,17 @@ def embed(stage: Path, version: str) -> None:
         revisions[code] = fingerprint(src)
 
     files = "scripts/elden-ota-files.txt"
-    for rel in [files, "scripts/elden-install-runtime.sh", "scripts/elden-self-update.sh", *(stage / files).read_text().splitlines()]:
-        if rel.startswith("tools/"):
-            continue  # copied with EldenOta
+    ota_entries = [
+        line.strip()
+        for line in (stage / files).read_text().splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    for rel in [files, "scripts/elden-install-runtime.sh", "scripts/elden-self-update.sh", *ota_entries]:
         src, dst = stage / rel, payload / rel
+        if not src.exists():
+            raise FileNotFoundError(f"ota manifest entry missing in stage: {rel}")
+        if dst.exists():
+            continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         if src.is_dir():
             shutil.copytree(src, dst)
@@ -131,6 +143,13 @@ def embed(stage: Path, version: str) -> None:
             shutil.copy2(src, dst)
     ota_parts = [revisions["ota"], hashlib.sha256((payload / "elden.py").read_bytes()).hexdigest()]
     ota_parts.extend(fingerprint(payload / sub) for sub in ("scripts", "boards", "patches", "config"))
+    for rel in sorted(ota_entries):
+        if rel.startswith("tools/") and not rel.startswith("tools/EldenOta/"):
+            entry_path = payload / rel
+            if entry_path.is_dir():
+                ota_parts.append(fingerprint(entry_path))
+            else:
+                ota_parts.append(hashlib.sha256(entry_path.read_bytes()).hexdigest())
     revisions["ota"] = hashlib.sha256("".join(ota_parts).encode()).hexdigest()
     # Do this before adding the catalog and final signature to avoid self-reference.
     center_app = tools / "EldenCenter/EldenCenter.app"

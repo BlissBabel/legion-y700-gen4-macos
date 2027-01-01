@@ -743,11 +743,30 @@ TOOLBOX_REQUIRED = (
 )
 
 
+def _parse_ota_manifest_entries(text: str) -> list[str]:
+    return [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+
 def check_toolbox_payload(app: Path) -> str:
     kit = app / TOOLBOX_KIT
     missing = [name for name in TOOLBOX_REQUIRED if not (kit / name).is_file()]
     if missing:
         raise ValueError(f"Incomplete {app.name}, use the packaged toolkit build. Missing {missing}")
+    ota_manifest = kit / "scripts/elden-ota-files.txt"
+    ota_missing: list[str] = []
+    for rel in _parse_ota_manifest_entries(ota_manifest.read_text(encoding="utf-8")):
+        target = kit / rel
+        if target.is_file() and target.stat().st_size > 0:
+            continue
+        if target.is_dir() and any(p.is_file() for p in target.rglob("*")):
+            continue
+        ota_missing.append(rel)
+    if ota_missing:
+        raise ValueError(f"Incomplete {app.name} OTA payload (scripts/elden-ota-files.txt). Missing {ota_missing}")
     return sha256_file(kit / "tools/components.json")
 
 
@@ -1204,6 +1223,18 @@ def verify_prebuilt_dist(dist: Path, cfg: dict, *, require_current_drivers: bool
                         catalog = tar.extractfile(prefix + "tools/components.json")
                         if hashlib.sha256(catalog.read()).hexdigest() != manifest["toolbox_components_sha256"]:
                             violations.append("Toolbox component catalog digest mismatch")
+                        if not for_install:
+                            ota_file = tar.extractfile(prefix + "scripts/elden-ota-files.txt")
+                            ota_text = ota_file.read().decode("utf-8") if ota_file is not None else ""
+                            ota_missing = [
+                                rel for rel in _parse_ota_manifest_entries(ota_text)
+                                if (prefix + rel) not in members
+                                and not any(m.startswith(prefix + rel + "/") for m in members)
+                            ]
+                            if ota_missing:
+                                violations.append(
+                                    f"Incomplete toolbox OTA payload (scripts/elden-ota-files.txt): {ota_missing}"
+                                )
                 if role == "kernel" and require_current_drivers:
                     def read_object(path: str) -> bytes:
                         try:

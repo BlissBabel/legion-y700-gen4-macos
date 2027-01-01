@@ -30,6 +30,7 @@ CENTER_INSTALLED_IN_RUN=0
 CENTER_FIRST_INSTALL=0
 LEGACY_TOOLBOX_WAS_RUNNING=0
 EXTERNAL_CENTER_SRC=""
+CENTER_SELF_UPDATE_UI=0
 LEGACY_AUTOSTART_PRESENT=0
 STATUS_INSTALLED_IN_RUN=0
 UNLOCK_INSTALLED_IN_RUN=0
@@ -179,10 +180,31 @@ install_root_app_bundle() {
   local src="$1"
   local dst="$2"
   # Root-owned bundle (required by elden-unlockd strict lstat root:wheel non-group-writable verification).
-  run_root mkdir -p "$dst"
-  run_root rsync -ac --no-owner --no-group --delete "$src/" "$dst/"
-  run_root chown -R root:wheel "$dst"
-  run_root chmod -R u+rwX,go+rX,go-w "$dst"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    run_root mkdir -p "$dst"
+    run_root rsync -ac --no-owner --no-group --delete "$src/" "$dst/"
+    run_root chown -R root:wheel "$dst"
+    run_root chmod -R u+rwX,go+rX,go-w "$dst"
+    return 0
+  fi
+  local stage_dst="${dst}.stage.$$"
+  local old_dst="${dst}.old.$$"
+  run_root rm -rf "$stage_dst" "$old_dst"
+  run_root mkdir -p "$stage_dst"
+  run_root rsync -ac --no-owner --no-group "$src/" "$stage_dst/"
+  run_root chown -R root:wheel "$stage_dst"
+  run_root chmod -R u+rwX,go+rX,go-w "$stage_dst"
+  if [ -e "$dst" ]; then
+    run_root mv "$dst" "$old_dst"
+  fi
+  if ! run_root mv "$stage_dst" "$dst"; then
+    if [ -e "$old_dst" ]; then
+      run_root mv "$old_dst" "$dst" || true
+    fi
+    run_root rm -rf "$stage_dst"
+    return 1
+  fi
+  run_root rm -rf "$old_dst"
 }
 
 find_artifact() {
@@ -469,9 +491,17 @@ install_tool() {
 
       if [ "$app_src" != "$APPS_DIR/EldenCenter.app" ]; then
         if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ]; then
-          local escaped_dst
+          local escaped_dst escaped_src
           escaped_dst="$(escape_ere "$APPS_DIR/EldenCenter.app")"
-          run_as_user pkill -f "^${escaped_dst}/Contents/Helpers/(EldenCenter|EldenUnlock)( |$)" 2>/dev/null || true
+          escaped_src="$(escape_ere "$app_src")"
+          if [ "$ACTION" = update ] && \
+             run_as_user pgrep -f "^${escaped_dst}/Contents/Helpers/EldenCenter( |$)" >/dev/null 2>&1 && \
+             ! run_as_user pgrep -f "^${escaped_src}/Contents/(MacOS|Helpers)/" >/dev/null 2>&1; then
+            CENTER_SELF_UPDATE_UI=1
+            run_as_user pkill -f "^${escaped_dst}/Contents/Helpers/EldenUnlock( |$)" 2>/dev/null || true
+          else
+            run_as_user pkill -f "^${escaped_dst}/Contents/Helpers/(EldenCenter|EldenUnlock)( |$)" 2>/dev/null || true
+          fi
         fi
 
         install_root_app_bundle "$app_src" "$APPS_DIR/EldenCenter.app"
@@ -714,6 +744,23 @@ install_tool() {
         run_root install -o root -g wheel -m 755 "$mi_src" /usr/local/libexec/elden-macho-inventory
       fi
       local files="$REPO_ROOT/scripts/elden-ota-files.txt"
+      if [ ! -f "$files" ]; then
+        echo "ERROR: 找不到 OTA 文件清单: $files" >&2
+        return 1
+      fi
+      local missing_ota=() ota_rel
+      while IFS= read -r ota_rel || [ -n "$ota_rel" ]; do
+        ota_rel="${ota_rel#"${ota_rel%%[![:space:]]*}"}"
+        ota_rel="${ota_rel%"${ota_rel##*[![:space:]]}"}"
+        if [ -z "$ota_rel" ] || [[ "$ota_rel" == \#* ]]; then continue; fi
+        if [ ! -e "$REPO_ROOT/$ota_rel" ]; then
+          missing_ota+=("$ota_rel")
+        fi
+      done < "$files"
+      if [ "${#missing_ota[@]}" -gt 0 ]; then
+        echo "ERROR: 工具箱内置 OTA 清单缺少文件: ${missing_ota[*]}" >&2
+        return 1
+      fi
       run_root install -d -m 755 /opt/elden/repo
       run_root rsync -rltc --exclude=__pycache__ --exclude='*.pyc' --files-from="$files" "$REPO_ROOT/" /opt/elden/repo/
       run_root install -o root -g wheel -m 755 "$REPO_ROOT/scripts/elden-self-update.sh" /usr/local/bin/elden-self-update
@@ -1318,6 +1365,8 @@ if [ "$CENTER_INSTALLED_IN_RUN" -eq 1 ]; then
          [ -f "$USER_AGENTS_DIR/org.elden.EldenStatus.plist" ] || [ -f "$USER_AGENTS_DIR/org.elden.EldenKeyboard.plist" ]; }; then
       write_user_app_agent "org.elden.EldenCenter" "$APPS_DIR/EldenCenter.app/Contents/MacOS/EldenCenter" "--background"
       echo "    [提示] 已平滑迁移登录自启至 EldenCenter（后台驻留菜单栏）。"
+    elif [ "$CENTER_SELF_UPDATE_UI" -eq 1 ]; then
+      echo "    [就地更新] 保留当前 EldenCenter 管理窗口完成收尾，稍后重新打开应用即可加载新版进程。"
     elif [ -f "$USER_AGENTS_DIR/org.elden.EldenCenter.plist" ] && [ "$DRY_RUN" -eq 0 ]; then
       run_as_user launchctl kickstart -k "gui/${TARGET_UID}/org.elden.EldenCenter" 2>/dev/null || true
     fi
@@ -1326,7 +1375,7 @@ if [ "$CENTER_INSTALLED_IN_RUN" -eq 1 ]; then
     echo "    [窗口切换] 正在拉起全新的 EldenCenter 管理中心窗口..."
     run_as_user /usr/bin/open -a "$APPS_DIR/EldenCenter.app" >/dev/null 2>&1 || true
   fi
-  if [ -n "$EXTERNAL_CENTER_SRC" ] && [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -d "$APPS_DIR/EldenCenter.app" ]; then
+  if [ "$CENTER_SELF_UPDATE_UI" -eq 0 ] && [ -n "$EXTERNAL_CENTER_SRC" ] && [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -d "$APPS_DIR/EldenCenter.app" ]; then
     echo "    [防双开切换] 正在关闭临时目录旧进程并切到 /Applications/EldenCenter.app..."
     escaped_ext_src="$(escape_ere "$EXTERNAL_CENTER_SRC")"
     (

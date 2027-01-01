@@ -932,6 +932,14 @@ class UpdatePaths(unittest.TestCase):
         self.assertEqual(set(catalog["revisions"]), {"toolbox", *builder.PAYLOADS})
         self.assertIn("usr/local/bin/elden-refreshd", catalog["helpers"]["status"])
         self.assertIn("opt/elden/repo/scripts/elden_wizard/releases.py", catalog["helpers"]["ota"])
+        ota_entries = [
+            line.strip()
+            for line in (ROOT / "scripts/elden-ota-files.txt").read_text().splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        for rel in ota_entries:
+            self.assertTrue((embedded / rel).exists(), f"missing embedded OTA entry: {rel}")
+        self.assertIn("opt/elden/repo/tools/elden-airplay-fix.sh", catalog["helpers"]["ota"])
         self.assertFalse((embedded / "tools/EldenToolbox").exists())
         for choices, expected in (("3\nkeyboard\nn\n", "install: keyboard"), ("7\nstatus\n", "update: status")):
             result = subprocess.run(["bash", str(embedded / "tools/install_elden_toolkit.sh"), "--dry-run"],
@@ -947,6 +955,18 @@ class UpdatePaths(unittest.TestCase):
                 self.assertIn("elden-install-runtime.sh", result.stdout)
                 for command in ("launchctl enable", "launchctl disable", "launchctl bootstrap", "write LaunchAgent"):
                     self.assertNotIn(command, result.stdout)
+        airplay_tool = embedded / "tools/elden-airplay-fix.sh"
+        saved_airplay = airplay_tool.read_bytes()
+        airplay_tool.unlink()
+        with self.assertRaisesRegex(ValueError, "elden-airplay-fix.sh"):
+            pack.check_toolbox_payload(standalone)
+        missing_res = subprocess.run(
+            ["bash", str(embedded / "tools/install_elden_toolkit.sh"), "--dry-run", "--yes", "--update", "ota"],
+            text=True, capture_output=True,
+        )
+        self.assertNotEqual(missing_res.returncode, 0)
+        self.assertIn("elden-airplay-fix.sh", missing_res.stderr)
+        airplay_tool.write_bytes(saved_airplay)
         (embedded / "tools/EldenOta/elden-ota").unlink()
         with self.assertRaisesRegex(ValueError, "elden-ota"):
             pack.check_toolbox_payload(standalone)
@@ -1067,9 +1087,23 @@ class UpdatePaths(unittest.TestCase):
         self.assertFalse((tb_center / "Contents/Resources/Toolkit").exists())
         self.assertFalse((center / "Contents/Resources/Toolkit/tools/EldenCenter").exists())
         pack.check_toolbox_payload(center)
-        catalog = json.loads((center / "Contents/Resources/Toolkit/tools/components.json").read_text())
+        center_kit = center / "Contents/Resources/Toolkit"
+        ota_entries = [
+            line.strip()
+            for line in (ROOT / "scripts/elden-ota-files.txt").read_text().splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        for rel in ota_entries:
+            self.assertTrue((center_kit / rel).exists(), f"missing embedded center OTA entry: {rel}")
+        catalog = json.loads((center_kit / "tools/components.json").read_text())
         self.assertIn("center", catalog["revisions"])
         self.assertIn("center", catalog["executables"])
+        self.assertIn("opt/elden/repo/tools/elden-airplay-fix.sh", catalog["helpers"]["ota"])
+        saved_center_airplay = (center_kit / "tools/elden-airplay-fix.sh").read_bytes()
+        (center_kit / "tools/elden-airplay-fix.sh").unlink()
+        with self.assertRaisesRegex(ValueError, "elden-airplay-fix.sh"):
+            pack.check_toolbox_payload(center)
+        (center_kit / "tools/elden-airplay-fix.sh").write_bytes(saved_center_airplay)
 
         # Dry-run installing center-all from embedded EldenCenter.app succeeds
         res = subprocess.run(
@@ -1213,3 +1247,98 @@ class UpdatePaths(unittest.TestCase):
                 os.environ.pop("ELDEN_OTA_STATUS_FILE", None)
             else:
                 os.environ["ELDEN_OTA_STATUS_FILE"] = old_sf
+
+    def test_verify_prebuilt_dist_checks_ota_manifest_and_self_update_guards(self):
+        import tomllib
+
+        inst_path = ROOT / "tools/install_elden_toolkit.sh"
+        subprocess.run(["bash", "-n", str(inst_path)], check=True)
+        inst_text = inst_path.read_text(encoding="utf-8")
+        self.assertIn('stage_dst="${dst}.stage.$$"', inst_text)
+        self.assertIn('old_dst="${dst}.old.$$"', inst_text)
+        self.assertIn('CENTER_SELF_UPDATE_UI=1', inst_text)
+        self.assertIn('if [ "$CENTER_SELF_UPDATE_UI" -eq 0 ] && [ -n "$EXTERNAL_CENTER_SRC" ]', inst_text)
+        self.assertIn("工具箱内置 OTA 清单缺少文件", inst_text)
+
+        builder = load("pack_toolkit_missing_guard", "scripts/builder/elden_toolkit.py")
+        pack = load("pack_prebuilt_ota_guard", "scripts/builder/elden-pack-prebuilt.py")
+
+        stage = self.root / "missing-stage"
+        tools = stage / "tools"
+        (tools / "EldenToolbox/EldenToolbox.app").mkdir(parents=True)
+        shutil.copy2(inst_path, tools)
+        for directory, *files in builder.PAYLOADS.values():
+            for name in files:
+                dest = tools / directory / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b"fixture")
+        (stage / "scripts").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / "scripts/elden-ota-files.txt", stage / "scripts/elden-ota-files.txt")
+        shutil.copy2(ROOT / "scripts/elden-self-update.sh", stage / "scripts/elden-self-update.sh")
+        shutil.copy2(ROOT / "scripts/elden-install-runtime.sh", stage / "scripts/elden-install-runtime.sh")
+        with self.assertRaisesRegex(FileNotFoundError, "ota manifest entry missing in stage"):
+            builder.embed(stage, "v1.1.1-elden")
+
+        if not shutil.which("zstd") and pack._import_zstd_module() is None:
+            return
+
+        helper_mod = load("prebuilt_assembly_fixture", "tests/test_prebuilt_and_macos_assembly.py")
+        cfg = tomllib.loads((ROOT / "config/elden_config.toml").read_text(encoding="utf-8"))
+        profile = "gpu_touch_wifi_usb_v017_dpuflip"
+        fixture_root = self.root / "prebuilt-ota-fixture"
+        repo, out = helper_mod._make_clean_synthetic_out(fixture_root, cfg, profile)
+
+        cstage = fixture_root / "cstage"
+        ctools = cstage / "tools"
+        (ctools / "EldenToolbox/EldenToolbox.app").mkdir(parents=True)
+        center = ctools / "EldenCenter/EldenCenter.app"
+        (center / "Contents/MacOS").mkdir(parents=True)
+        (center / "Contents/MacOS/EldenCenter").write_bytes(b"CENTER_BIN")
+        shutil.copy2(inst_path, ctools)
+        for directory, *files in builder.PAYLOADS.values():
+            for name in files:
+                dest = ctools / directory / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b"fixture")
+        (ctools / "EldenOta/runtime.tar.gz").write_bytes(b"fixture")
+        (ctools / "EldenOta/runtime.sha256").write_bytes(b"fixture")
+        for path in ("scripts/elden-ota-files.txt", "scripts/elden-self-update.sh", "scripts/elden-install-runtime.sh"):
+            (cstage / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / path, cstage / path)
+        for path in (cstage / "scripts/elden-ota-files.txt").read_text().splitlines():
+            rel = path.strip()
+            if not rel or rel.startswith("#"):
+                continue
+            dest = cstage / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if (ROOT / rel).is_dir():
+                shutil.copytree(ROOT / rel, dest, ignore=shutil.ignore_patterns("__pycache__"))
+            else:
+                shutil.copy2(ROOT / rel, dest)
+        builder.embed(cstage, "v1.1.1-elden")
+
+        dist = fixture_root / "dist"
+        (center / "Contents/Resources/Toolkit/tools/elden-airplay-fix.sh").unlink()
+        with self.assertRaisesRegex(ValueError, "elden-airplay-fix.sh"):
+            pack.check_toolbox_payload(center)
+        # Simulate a historically published archive packed before the OTA-manifest gate existed.
+        saved_meta = pack.toolbox_metadata
+        with mock.patch.object(
+            pack,
+            "toolbox_metadata",
+            lambda app, c, is_center=False: {
+                "center_bundled": True,
+                "toolbox_components_sha256": pack.sha256_file(app / pack.TOOLBOX_KIT / "tools/components.json"),
+                "release_tag": "v1.1.1-elden",
+                "ota_revision": json.loads((app / pack.TOOLBOX_KIT / "tools/components.json").read_text())["revisions"]["ota"],
+                "macos_build": c["device"]["macos_build"],
+            },
+        ), mock.patch.object(pack, "verify_prebuilt_dist", return_value=[]):
+            pack.pack_prebuilt(repo=repo, out=out, dist=dist, cfg=cfg, profile_name=profile, center_app=center)
+        assert pack.toolbox_metadata is saved_meta
+        violations = pack.verify_prebuilt_dist(dist, cfg, for_install=False)
+        self.assertTrue(
+            any("Incomplete toolbox OTA payload" in v and "tools/elden-airplay-fix.sh" in v for v in violations),
+            violations,
+        )
+        self.assertEqual(pack.verify_prebuilt_dist(dist, cfg, for_install=True), [])

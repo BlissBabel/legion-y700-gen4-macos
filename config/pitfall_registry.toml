@@ -2259,3 +2259,17 @@ guards = [
   "scripts/run_upstream_host_tests.sh::suite:thermal_pressure_filter",
   "docs/TROUBLESHOOTING.md::token:thermal-emergency-sleep-black-screen",
 ]
+
+[[pitfalls]]
+id = 165
+workspace_ids = []
+severity = "P1"
+subsystem = "toolkit_ota_manifest_packaging"
+enforcement = "automated_guard"
+summary = "scripts/builder/elden_toolkit.py skipped every entry in scripts/elden-ota-files.txt starting with 'tools/' (intending only to skip tools/EldenOta/elden-self-update.py), silently omitting tools/elden-airplay-fix.sh from embedded EldenCenter.app/EldenToolbox.app Toolkit payloads and causing rsync RC=23 mid-way through 'ota' alignment; additionally, install_elden_toolkit.sh killed Helpers/EldenCenter and kickstarted org.elden.EldenCenter during in-place UI updates, aborting completion banners and leaving unpacked temp directories behind. Fix: copy missing non-PAYLOAD OTA entries explicitly and fail hard in elden_toolkit.py, validate every scripts/elden-ota-files.txt entry in check_toolbox_payload / verify_prebuilt_dist (when not for_install) / install_elden_toolkit.sh, and preserve the running UI via atomic sibling staging and CENTER_SELF_UPDATE_UI."
+guards = [
+  "scripts/builder/elden_toolkit.py::token:ota manifest entry missing",
+  "scripts/builder/elden-pack-prebuilt.py::token:Incomplete toolbox OTA payload",
+  "tools/install_elden_toolkit.sh::token:CENTER_SELF_UPDATE_UI",
+  "tests/test_update_paths.py::token:test_verify_prebuilt_dist_checks_ota_manifest_and_self_update_guards",
+]
