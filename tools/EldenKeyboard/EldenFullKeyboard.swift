@@ -1708,6 +1708,24 @@ private final class FullKeyboardCanvasView: NSView {
         markHeldModifiersAsChordUsed()
         spaceTrackpadToken = slot.token
         trackpadSelectTokens.removeAll()
+        // Reconcile pre-existing non-owner contacts so hidden keys cannot fire or repeat:
+        // preserve held modifiers, retire ordinary key slots, and transfer them to selection.
+        for (otherToken, otherSlot) in Array(activeSlots) where otherToken != slot.token {
+            if let key = otherSlot.key, case .modifier = key.action {
+                otherSlot.cancelHold()
+                continue
+            }
+            if let ownerID = otherSlot.holdShortcutOwner {
+                otherSlot.holdShortcutOwner = nil
+                if model.shortcutPress.owner == .gesture(ownerID) {
+                    model.shortcutPress.stop()
+                }
+            }
+            if otherSlot.holdReady { callout.hideNow() }
+            otherSlot.stopRepeat()
+            activeSlots.removeValue(forKey: otherToken)
+            trackpadSelectTokens.insert(otherToken)
+        }
         trackpadEngine.begin(at: point, time: CACurrentMediaTime())
         haptics.pulse()
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -1743,7 +1761,7 @@ private final class FullKeyboardCanvasView: NSView {
                 other.cancelHold()
             }
         }
-        if key.id == "space" && canUseTouchSpaceTrackpad() {
+        if key.id == "space" && slot.origin == "space" && canUseTouchSpaceTrackpad() {
             // Optional iOS-style long-press on Spacebar transforms the Touch layout into a 2D cursor trackpad.
             let timer = Timer(timeInterval: 0.26, repeats: false) { [weak self, weak slot] timer in
                 MainActor.assumeIsolated {
