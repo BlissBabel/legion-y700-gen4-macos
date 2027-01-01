@@ -5089,7 +5089,7 @@
       "section": "#176",
       "anchor": "",
       "start_line": 2463,
-      "end_line": 2474,
+      "end_line": 2475,
       "title": "Pitfall #176 [P1] plugin_store_lifecycle",
       "display_title": "plugin_store_lifecycle",
       "severity": "P1",
@@ -5101,7 +5101,7 @@
       "signatures": [
         "plugin_store_lifecycle"
       ],
-      "excerpt": "Pending plugins lacked an uninstall path. Bind GitHub listings to the publishing repository, check the package hash and capabilities, invalidate changed executable approvals and remove slot selections on uninstall."
+      "excerpt": "Bind listings to the publishing repository, validate downloads, invalidate changed approvals and allow uninstall before approval. Each desktop plugin must start independently. The app library uses the primary screen when the gesture panel…"
     },
     {
       "id": "playbook:playbook",

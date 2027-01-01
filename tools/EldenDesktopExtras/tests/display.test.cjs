@@ -53,6 +53,17 @@ function displayPanel() {
     return ctx
 }
 
+test('standalone library chooses a screen without a gesture panel', () => {
+    const ctx = environment()
+    const code = source('tablet')
+    ctx.panel = undefined
+    ctx.$.NSScreen = { screens: { firstObject: { name: 'tablet' } } }
+    vm.runInContext(code.slice(code.indexOf('function tabletScreen()'), code.indexOf('function switchHeight()')), ctx)
+    assert.equal(ctx.tabletScreen().name, 'tablet')
+    ctx.panel = { screen: { name: 'strip' } }
+    assert.equal(ctx.tabletScreen().name, 'strip')
+})
+
 test('display plugin reads bundled resources but stores rollback state outside the package', () => {
     const ctx = environment()
     ctx.eldenRole = "color"

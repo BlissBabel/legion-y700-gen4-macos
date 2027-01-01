@@ -29,7 +29,7 @@
       "slot": "center.page",
       "download_url": "https://github.com/chenyuhao0628/elden-desktop-gestures/releases/download/v1.0.0/plugin.eldenpack",
       "mirror_urls": [],
-      "sha256": "d6bc89a34fee1b913829af64514e9db39a939369d077a49db214297d8e55552f",
+      "sha256": "0c460b62fe30f1452d8a18a06d43575aa598d155fe72df2f9c65618823abfab0",
       "capabilities": [
         "ui.panel"
       ],
@@ -45,7 +45,7 @@
       "slot": "center.page",
       "download_url": "https://github.com/chenyuhao0628/elden-desktop-library/releases/download/v1.0.0/plugin.eldenpack",
       "mirror_urls": [],
-      "sha256": "6abc701862135db697c268fb3c3ea60a8007624fc3d6bbeb8d71ba31179e6134",
+      "sha256": "0c13447e9ac6df5637239136aa3c3d80f5b02e1c983c96b29bbc7e9f1cf8dcb3",
       "capabilities": [
         "ui.panel"
       ],

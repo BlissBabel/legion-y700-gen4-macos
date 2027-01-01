@@ -2465,10 +2465,11 @@ workspace_ids = []
 severity = "P1"
 subsystem = "plugin_store_lifecycle"
 enforcement = "automated_guard"
-summary = "Pending plugins lacked an uninstall path. Bind GitHub listings to the publishing repository, check the package hash and capabilities, invalidate changed executable approvals and remove slot selections on uninstall."
+summary = "Bind listings to the publishing repository, validate downloads, invalidate changed approvals and allow uninstall before approval. Each desktop plugin must start independently. The app library uses the primary screen when the gesture panel is absent."
 guards = [
   "tools/EldenToolbox/PluginStore.swift::token:static func matches(",
   "tools/EldenPluginContract.swift::token:static func uninstall(",
   "tools/EldenStatus/test_plugin_system.sh::token:desktop bridge, panel launch",
+  "test_desktop_extras.py::test_desktop_display_and_gestures",
   "test_pack_eldenpack.py::test_pitfall176_community_store_contract",
 ]

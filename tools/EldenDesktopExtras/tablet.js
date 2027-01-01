@@ -743,7 +743,8 @@ var dock = (function(){
 })()
 
 function tabletScreen(){
-    var screen=panel.screen
+    // The standalone library has no gesture strip panel.
+    var screen = panel && panel.screen
     return screen && (!screen.isNil || !screen.isNil()) ? screen : $.NSScreen.screens.firstObject
 }
 function switchHeight(){
