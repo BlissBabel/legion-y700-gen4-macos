@@ -4,7 +4,7 @@
 
 [发版流程](RELEASE_PROCESS.md) · [实机冒烟测试](SMOKE_TEST.md) · [贡献指南](../CONTRIBUTING.md) · [插件开发指南](plugin-development.md)
 
-Every pull request gets one of three verdicts: green (merge), yellow (changes requested), or red (declined).
+Every pull request gets one of three verdicts: green (merge), yellow (changes requested), or red (declined). New pull requests target `dev`; `main` only receives promoted `dev` snapshots and stable hotfixes.
 
 ## 1. 三色结论
 
@@ -32,7 +32,8 @@ CI、QEMU 或其他机型上的测试不能代替真机证据。作者没有设�
 
 ### 所有 PR
 
-- **CI 通过，且与 `main` 无冲突**：最新提交的 [Safety Gate & Compliance CI](../.github/workflows/ci.yml) 全部通过。Fork PR 需要维护者批准运行 CI 时，先看一眼 diff 和其中对工作流的改动，再批准。CI 只对目标分支为 `main` 的 PR 运行；目标是其他分支的 PR，合并前要确认 CI 结果。
+- **目标分支是 `dev`**：新 PR 合入 `dev`，不直接合入 `main`。目标为其他分支时，请作者改到 `dev`。
+- **CI 通过，且与目标分支无冲突**：最新提交的 [Safety Gate & Compliance CI](../.github/workflows/ci.yml) 全部通过。Fork PR 需要维护者批准运行 CI 时，先看一眼 diff 和其中对工作流的改动，再批准。CI 对目标分支为 `dev` 或 `main` 的 PR 运行；目标是其他分支的 PR，合并前要确认 CI 结果。
 - **不破坏数据**：日常更新、卸载和默认行为保留用户数据、现有分区和其他系统。首次安装这类需要分区的操作，必须先备份、明确告知用户并在执行前确认。
 - **默认行为**：真实的新功能和 Bug 修复可以直接合并。主观的界面、外观、动画、交互改动，以及有持续性能或功耗开销的功能（轮询、常驻进程、动画等），必须**默认关闭**，或者做成 v1.1 插件（见 [插件开发指南](plugin-development.md)），也可以拆成独立模块。键盘工具栏目前还没有开放给插件，这类改动可做成默认关闭的开关。
 - **不分发专有内容**：不接收 Apple 二进制，也不接收联想/高通原厂固件或 Firehose 引导文件，详见 [PREBUILT_AND_INSTALLER_SPEC.md](PREBUILT_AND_INSTALLER_SPEC.md)。
@@ -47,7 +48,7 @@ CI、QEMU 或其他机型上的测试不能代替真机证据。作者没有设�
 
 1. **查调用方**：找出改动的函数、配置项、boot-arg、sysctl 和共享文件还被谁使用（`rg '<名称>'`）。同一逻辑常同时存在于电脑向导、机内安装器、OTA 和多系统打包脚本中，几处都要看。
 2. **查跨状态场景**：改动会不会影响开机、休眠与唤醒、息屏与锁屏、触控与软键盘、外接显示器、双 USB-C 口、充电、多系统切换和 OTA？在 [pitfall_registry.toml](../config/pitfall_registry.toml) 中按相关子系统搜索历史问题。
-3. **查其他开放 PR**：有没有其他 PR 改了同一文件、同一功能或同一默认值？能自动合并也可能互相覆盖行为。有关联时约定合并顺序，后合并的那个基于新的 `main` 再测一次。
+3. **查其他开放 PR**：有没有其他 PR 改了同一文件、同一功能或同一默认值？能自动合并也可能互相覆盖行为。有关联时约定合并顺序，后合并的那个基于新的 `dev` 再测一次。
 4. **想好怎么关、怎么撤**：确认这个 PR 能单独 `git revert`，或能通过开关关闭。范围太大时请作者拆分。
 
 在审查记录里用一两句话写下结论即可，例如：「改了 Wi-Fi 轮询；调用方还有唤醒路径；与 #93 重叠，需先合 #93。」
@@ -56,7 +57,8 @@ CI、QEMU 或其他机型上的测试不能代替真机证据。作者没有设�
 
 - 一次合并一个 PR，合并前再确认一次最新提交的 CI。
 - 几个改动可以尽量单独合并，方便日后按 PR 撤销。
-- 合并后按 [发版流程](RELEASE_PROCESS.md) 进入测试版，并确认贡献者已登记到荣誉墙。
+- 合入 `dev` 的改动按 [发版流程](RELEASE_PROCESS.md) 进入测试版，试用通过后再随 `dev` 合入 `main` 成为正式版。
+- 合并后确认贡献者已登记到荣誉墙。
 
 ## 5. 回复模板
 

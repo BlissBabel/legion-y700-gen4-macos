@@ -4,23 +4,39 @@
 
 [PR 审查与合并标准](MAINTAINER_REVIEW.md) · [实机冒烟测试](SMOKE_TEST.md) · [贡献指南](../CONTRIBUTING.md) · [开发者指南](DEVELOPERS.zh.md)
 
-Changes go from `main` to a GitHub prerelease. After real-device testing, the same release and the same artifacts are promoted to Latest.
+New PRs land on `dev`. Prereleases are cut from `dev`. After the soak period and the smoke test, `dev` is merged into `main`, and the stable release is published from `main`.
 
-## 1. 渠道
+## 1. 分支与渠道
 
 ```text
-main 开发主线 → 测试版（GitHub Pre-release）→ 实机试用 + 完整冒烟测试 → 正式版（Latest）
+PR → dev（集成）→ 测试版（GitHub Pre-release，从 dev 发布）→ 实机试用 + 完整冒烟测试 → 合并 dev 到 main → 正式版（Latest，从 main 发布）
 ```
 
-| 渠道 | 内容 | 谁使用 |
+| 分支 / 渠道 | 内容 | 谁使用 |
 | --- | --- | --- |
-| `main` | 持续合并通过审查的 PR | 维护者和贡献者 |
-| 测试版 / Pre-release | `main` 在某个提交上的快照 | 维护者和愿意尝鲜的 TB322FC 用户 |
-| 正式版 / Latest | 通过试用和冒烟测试的那个快照 | 默认推荐给所有用户 |
+| `dev` | 默认分支，接收所有新 PR | 维护者和贡献者 |
+| 测试版 / Pre-release | `dev` 在某个提交上的快照 | 维护者和愿意尝鲜的 TB322FC 用户 |
+| `main` | 稳定分支，只接收已通过试用的 `dev`，以及正式版紧急修复 | 维护者 |
+| 正式版 / Latest | 合入 `main` 的稳定快照 | 默认推荐给所有用户 |
 
-正式版和测试版同时存在。测试版试用期间，`main` 可以继续合并新改动，这些改动留给下一批；转正的始终是已经测过的快照。同一时间只保留一个正在试用的测试版。
+- **贡献者的 PR 以 `dev` 为目标分支**。`dev` 是仓库默认分支，新建 PR 时会自动选中。
+- 测试版从 `dev` 发布。试用期间 `dev` 可以继续合并新 PR，这些改动留给下一个测试版。
+- 转正时把测试版对应的 `dev` 提交合并到 `main`，再从 `main` 发布正式版。
+- 正式版和测试版同时存在。同一时间只保留一个正在试用的测试版。
 
 渠道由 GitHub Release 的 **Pre-release** 标记决定，不由标签后缀决定。EldenCenter 的「接收测试版（Pre-release）」默认关闭，普通用户默认只收到 GitHub Latest。相关实现见 [`tools/EldenOta/elden-self-update.py`](../tools/EldenOta/elden-self-update.py) 和 [`tools/EldenToolbox/ToolboxUpdates.swift`](../tools/EldenToolbox/ToolboxUpdates.swift)。
+
+### 分支之间的合并方式
+
+`dev` 与 `main` 之间只用普通合并提交同步，**不对 `main` 或 `dev` 强制推送，也不在这两个分支上 squash 或 rebase 对方的提交**，否则两边历史分叉，下次合并会出现大量冲突。
+
+```bash
+git fetch origin
+git checkout main && git merge --no-ff origin/dev && git push origin main   # 转正
+git checkout dev  && git merge --no-ff origin/main && git push origin dev    # 把 main 上的修复同步回 dev
+```
+
+也可以开一个 `dev` → `main` 的 PR，用 **Create a merge commit** 合并。
 
 ## 2. 版本号与批次
 
@@ -53,13 +69,13 @@ main 开发主线 → 测试版（GitHub Pre-release）→ 实机试用 + 完整
 
 ## 5. 发布测试版
 
-1. **选定提交**：从 `main` 选一个已通过 [Safety Gate & Compliance CI](../.github/workflows/ci.yml) 的提交，用 `git log --oneline <上一个发布标签>..<提交>` 列出本批改动。
+1. **选定提交**：从 `dev` 选一个已通过 [Safety Gate & Compliance CI](../.github/workflows/ci.yml) 的提交，用 `git log --oneline <上一个发布标签>..<提交>` 列出本批改动。
 2. **核对版本号**：打包前检查以下位置，确保各组件指向同一版本：
    - `scripts/package_toolkit_release.sh` 的 `--version`（默认值 `VERSION`）；
    - `scripts/elden_wizard/network.py` 的 `DEFAULT_RELEASE_TAG`；
    - `scripts/builder/elden-installer-build.py` 的 `--version` 参数，以及 `--release-url`（默认值 `DEFAULT_RELEASE_URL`）。
 
-   需要修改代码中的默认值时，先通过 PR 合入，再确定最终提交。给普通用户的 README 下载入口保持指向 `releases/latest`。
+   需要修改代码中的默认值时，先通过 PR 合入 `dev`，再确定最终提交。给普通用户的 README 下载入口保持指向 `releases/latest`。
 3. **构建**：在同一提交上构建全部组件。先在 Mac 上打配套工具，取得其中的 EldenCenter.app，再在 Linux 构建机上把它打进预编译包，保证两个包内的配套工具完全一致。
 
    ```bash
@@ -101,27 +117,38 @@ main 开发主线 → 测试版（GitHub Pre-release）→ 实机试用 + 完整
 试用时间结束、完整冒烟测试通过，且没有未解决的严重回归（无法开机、数据丢失、无法唤醒、OTA 失败、多系统无法切回）时：
 
 1. 将冒烟测试记录附在对应测试 Issue 或发布说明中；按贡献指南把实机结论追加到 `config/experiments.jsonl`。
-2. **修改同一个 Release 的标记**，保留标签和全部附件：
+2. **把测试版对应的提交合入 `main`**。如果测试版发布后 `dev` 又合入了新 PR，只合入测试版标签指向的提交，或者等这些新 PR 进入下一个测试版并完成试用后再合并 `dev`：
 
    ```bash
-   gh release edit "$TAG" --prerelease=false --latest --title "$TAG — <简短标题>"
+   git fetch origin
+   git checkout main
+   git merge --no-ff <测试版标签>      # dev 没有新提交时也可以直接 git merge --no-ff origin/dev
+   git push origin main
    ```
 
-   同时编辑发布说明，把顶部的测试版说明改成正式版说明，保留校验值。在网页上编辑 Release、取消 Pre-release 并设为 Latest 也可以。
-3. 确认 `releases/latest` 指向该版本，并在平板默认渠道检查一次更新。官方镜像索引（`scripts/elden_wizard/network.py` 中的 `OFFICIAL_INDEX`）也保存渠道信息，转正后确认镜像显示的版本一致。
+3. **从 `main` 发布正式版**。预编译包内的 `release_tag`、配套工具清单和安装器都绑定版本标签，所以正式版使用新的版本号，在 `main` 上按第 5 节第 2～5 步重新构建和校验，然后创建正式 Release：
 
-转正时不要重建文件或另打新标签：预编译包内的 `release_tag`、配套工具清单和安装器都绑定原标签。
+   ```bash
+   STABLE=v1.1.2-elden
+   git tag "$STABLE" <main 上的合并提交>
+   git push origin "$STABLE"
+   gh release create "$STABLE" --verify-tag --latest --title "$STABLE — <简短标题>" --notes-file <发布说明.md> <发布目录中的各个文件>
+   ```
+
+   发布说明写明对应的测试版标签和本批 PR。已公开的测试版保持不变，不移动标签，不覆盖附件。
+4. 确认 `releases/latest` 指向该版本，并在平板默认渠道检查一次更新。官方镜像索引（`scripts/elden_wizard/network.py` 中的 `OFFICIAL_INDEX`）也保存渠道信息，转正后确认镜像显示的版本一致。
+5. 如果发布正式版时在 `main` 上提交了版本号等改动，把 `main` 合并回 `dev`。
 
 ## 7. 回滚
 
 1. **关闭功能**：默认关闭的功能或插件，先让受影响用户关闭功能或停用插件，无需发版。
-2. **撤销代码**：每个 PR 单独提交一个撤销 PR。先用 `git log` 找到该 PR 在 `main` 上的提交：
+2. **撤销代码**：每个 PR 单独提交一个撤销 PR，目标分支与原 PR 相同（通常是 `dev`；已转正的问题按下面的紧急修复处理）。先用 `git log` 找到该 PR 在对应分支上的提交：
    - 单个普通提交：`git revert <提交>`
-   - 合并提交：`git revert -m 1 <合并提交>`（第一父提交应是原来的 `main`）
+   - 合并提交：`git revert -m 1 <合并提交>`（第一父提交应是合并前的目标分支）
    - 一个合并提交包含多个 PR（例如 `d22eca0`）：只撤销其中有问题的提交；如果这些提交依赖其他提交，再处理依赖。
 
    有依赖关系时，先撤销依赖它的 PR。撤销 PR 通过 CI 后合入。
-3. **给用户发修复版**：用新的、更高的版本号发布修复版，并在出问题的发布说明顶部写明情况和修复版本。不覆盖旧附件，不强制推送 `main`。
+3. **给用户发修复版**：用新的、更高的版本号发布修复版，并在出问题的发布说明顶部写明情况和修复版本。不覆盖旧附件，不强制推送 `main` 或 `dev`。
 4. **已经出问题的平板**：
    - 新系统启动失败时，UEFI 会自动回滚到 `EFI/DARWIN/BOOT.PREV.BIN`（Pitfall #35、#151）。
    - 能进桌面但功能异常：关闭相关功能，或安装包含修复的新版本。机内更新默认不会降级到更旧的系统。
@@ -131,11 +158,17 @@ main 开发主线 → 测试版（GitHub Pre-release）→ 实机试用 + 完整
 
 ### 正式版紧急修复
 
-只修复正式版上的严重问题时，从当前正式版标签拉一个分支（例如 `release/v1.0.7`），只摘取修复提交，发布一个高于当前正式版、低于正在试用的测试版的版本。例如正式版 `v1.0.6-elden`、测试版 `v1.1.0-elden`，紧急修复用 `v1.0.7-elden`。更新工具仍会向测试版用户提供更新的测试版。紧急修复需在实机上测过相关项目、开机、唤醒和 OTA，可先做测试版试用 12～24 小时；遇到无法开机等严重问题，维护者可以在实机验证后直接转正，并在发布说明中注明。修复分支不是 `main`，推送该分支不会自动运行 CI，发布前需在本地运行[贡献指南](../CONTRIBUTING.md)中的全部检查。同一修复也要合入 `main`。
+只修复正式版上的严重问题时：
+
+1. 从 `main` 开修复分支，提交目标为 `main` 的 PR。针对 `main` 的 PR 同样会运行 CI。
+2. 在 `main` 上发布修复版，版本号高于当前正式版。修复版可以先作为测试版试用 12～24 小时；遇到无法开机等严重问题，维护者可以在实机验证后直接发布正式版，并在发布说明中注明。发布前在 TB322FC 上测过相关项目、开机、唤醒和 OTA。
+3. **把 `main` 合并回 `dev`**（`git checkout dev && git merge --no-ff origin/main && git push origin dev`），否则下一次 `dev` 转正时可能丢失或冲突这个修复。
+
+如果修复同时也适用于 `dev`，也可以先在 `dev` 修复，再把修复提交 cherry-pick 到从 `main` 开出的分支并提交到 `main`。
 
 ## 8. 合并后
 
-确认 [`credit-contributor.yml`](../.github/workflows/credit-contributor.yml) 已把贡献者写入 [CONTRIBUTORS.md](../CONTRIBUTORS.md)。自动登记只识别目标分支为 `main` 的 PR；通过其他分支进入 `main` 的 PR，用 `/credit @user code <说明>` 补登记，并合并生成的登记 PR。
+确认 [`credit-contributor.yml`](../.github/workflows/credit-contributor.yml) 已把贡献者写入 [CONTRIBUTORS.md](../CONTRIBUTORS.md)。推送到 `dev` 或 `main` 时，工作流会登记目标分支为 `dev` 或 `main`、且合并提交已在该分支上的外部 PR，并把登记提交推到被推送的分支。因此在 `dev` 上登记的贡献会随 `dev` → `main` 的合并进入 `main`；已登记的 PR 不会重复登记。目标为其他分支的 PR（例如 `feat/plugin-architecture`）不会自动登记，用 `/credit @user code <说明>` 补登记，并合并生成的登记 PR。`/credit` 生成的登记 PR 以默认分支（`dev`）为目标。
 
 ## 9. 后续改进（提案，尚未实现）
 

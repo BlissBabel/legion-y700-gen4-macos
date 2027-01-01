@@ -113,7 +113,7 @@ class ContributorsTests(unittest.TestCase):
     def test_merged_pr_workflow_uses_trusted_checkout(self) -> None:
         wf = (REPO_ROOT / '.github/workflows/credit-contributor.yml').read_text(encoding='utf-8')
         self.assertNotIn('pull_request_target:', wf)
-        self.assertIn('push:\n    branches: [main]', wf)
+        self.assertIn('push:\n    branches: [main, dev]', wf)
         self.assertIn('workflow_dispatch:', wf)
         self.assertIn("github.event_name == 'issue_comment'", wf)
         job = wf.split('  credit-merged-pr:', 1)[1]
@@ -125,7 +125,9 @@ class ContributorsTests(unittest.TestCase):
         self.assertIn('seenCommitPrNumbers', job)
         self.assertIn('repos.getContent', job)
         self.assertLess(job.index('repos.getContent'), job.index('pulls.listFiles'))
-        self.assertIn('ref: main', job)
+        self.assertIn('ref: ${{ github.ref_name }}', job)
+        self.assertIn('TARGET_BRANCH: ${{ github.ref_name }}', job)
+        self.assertIn('credit-contributors-${{ github.ref_name }}', job)
         self.assertNotIn('github.event.pull_request.head', job)
         run = job.split('        run: |', 1)[1]
         self.assertNotIn('$' + '{{', run)
@@ -144,7 +146,7 @@ class ContributorsTests(unittest.TestCase):
 
         wf = (REPO_ROOT / ".github/workflows/credit-contributor.yml").read_text(encoding="utf-8")
         job = wf.split("  credit-merged-pr:", 1)[1]
-        script_block = job.split("          script: |\n", 1)[1].split("\n      - name: Checkout trusted main branch", 1)[0]
+        script_block = job.split("          script: |\n", 1)[1].split("\n      - name: Checkout trusted pushed branch", 1)[0]
         discover_js = textwrap.dedent(script_block)
 
         sample_toml = textwrap.dedent(
@@ -193,9 +195,9 @@ class ContributorsTests(unittest.TestCase):
               user: { login, type: 'User' },
             });
 
-            async function execCase(name, { eventName, sha, commits, headMsg, assocBySha, recentPrs, prByNum, tomlB64 }) {
+            async function execCase(name, { eventName, sha, branchRef, containedOn, commits, headMsg, assocBySha, recentPrs, prByNum, tomlB64 }) {
               const outputs = {};
-              const calls = { getPr: [], listFiles: [], getContent: 0, assoc: [] };
+              const calls = { getPr: [], listFiles: [], getContent: 0, getContentRefs: [], compare: [], assoc: [] };
               const core = {
                 info: () => {},
                 warning: () => {},
@@ -210,9 +212,17 @@ class ContributorsTests(unittest.TestCase):
                       const list = assocBySha[commit_sha];
                       return { data: typeof list === 'function' ? list() : (list || []) };
                     },
-                    getContent: async () => {
+                    getContent: async ({ ref }) => {
                       calls.getContent += 1;
+                      calls.getContentRefs.push(ref);
                       return { data: { content: tomlB64 } };
+                    },
+                    compareCommitsWithBasehead: async ({ basehead }) => {
+                      calls.compare.push(basehead);
+                      const [mergeSha, branch] = basehead.split('...');
+                      const allowed = containedOn ? containedOn[branch] : null;
+                      if (allowed && !allowed.includes(mergeSha)) return { data: { status: 'diverged' } };
+                      return { data: { status: 'ahead' } };
                     },
                   },
                   pulls: {
@@ -234,6 +244,7 @@ class ContributorsTests(unittest.TestCase):
               const context = {
                 eventName,
                 sha,
+                ref: branchRef || 'refs/heads/main',
                 repo: { owner: 'chenyuhao0628', repo: 'legion-y700-gen4-macos' },
                 payload: {
                   inputs: {},
@@ -317,6 +328,59 @@ class ContributorsTests(unittest.TestCase):
               });
               assert.strictEqual(r4.outputs.has_candidates, 'true');
               assert.deepStrictEqual(r4.records.map((r) => r.number), [10]);
+
+              // 5) dev push: a PR merged into dev is credited, and the pre-filter reads dev's contributors.toml.
+              const prDev = { ...mkPr(120, 'carol', 8_000, 'sha-120'), base: { ref: 'dev' } };
+              const prFeature = { ...mkPr(121, 'dave', 7_000, 'sha-121'), base: { ref: 'feat/plugin-architecture' } };
+              const r5 = await execCase('dev-push-credits-dev-base', {
+                eventName: 'push',
+                sha: 'sha-120',
+                branchRef: 'refs/heads/dev',
+                commits: [{ id: 'sha-120' }],
+                headMsg: 'Merge pull request #120 from carol/feat',
+                assocBySha: { 'sha-120': [prDev] },
+                recentPrs: [prDev, prFeature],
+                prByNum: { 120: prDev, 121: prFeature },
+                tomlB64: sampleTomlB64,
+              });
+              assert.strictEqual(r5.outputs.has_candidates, 'true');
+              assert.deepStrictEqual(r5.records.map((r) => r.number), [120]);
+              assert.deepStrictEqual(r5.calls.getContentRefs, ['dev']);
+
+              // 6) Promotion dev -> main: #120 is now on main but already credited on dev, which the merge carried.
+              const creditedDevToml = Buffer.from(
+                Buffer.from(sampleTomlB64, 'base64').toString('utf8') +
+                '\\n[[contributors]]\\ngithub = "carol"\\nroles = ["code"]\\nhighlights = [\\n  { summary = "PR #120", ref = "#120" },\\n]\\n',
+                'utf8').toString('base64');
+              const r6 = await execCase('promotion-no-double-credit', {
+                eventName: 'push',
+                sha: 'sha-promote',
+                branchRef: 'refs/heads/main',
+                commits: [{ id: 'sha-120' }],
+                headMsg: "Merge branch 'dev'",
+                assocBySha: { 'sha-120': [prDev] },
+                recentPrs: [prDev],
+                prByNum: { 120: prDev },
+                tomlB64: creditedDevToml,
+              });
+              assert.strictEqual(r6.outputs.has_candidates, 'false');
+              assert.deepStrictEqual(r6.calls.getPr, []);
+
+              // 7) Push to main while #120 is merged into dev but not yet promoted: must not credit it on main.
+              const r7 = await execCase('main-push-skips-unpromoted-dev-pr', {
+                eventName: 'push',
+                sha: 'sha-main-2',
+                branchRef: 'refs/heads/main',
+                commits: [{ id: 'sha-main-2' }],
+                headMsg: 'docs: fix typo',
+                assocBySha: {},
+                recentPrs: [prDev],
+                prByNum: { 120: prDev },
+                containedOn: { main: [] },
+                tomlB64: sampleTomlB64,
+              });
+              assert.strictEqual(r7.outputs.has_candidates, 'false');
+              assert.deepStrictEqual(r7.calls.compare, ['sha-120...main']);
             })().catch((err) => {
               console.error(err);
               process.exit(1);
