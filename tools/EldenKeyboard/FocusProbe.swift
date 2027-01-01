@@ -214,6 +214,78 @@ extension AXUIElement: FocusElement {
         }
         return false
     }
+
+    /// Privacy-safe hit check for reopening a manually dismissed editor on retap.
+    /// Handles multi-line rich editors (sibling editable nodes), Spotlight/overlay application
+    /// targets, and padded composer wrappers near the editable leaf — without ever reading
+    /// text, value, or selection.
+    func matchesRetapHit(at pt: CGPoint, chromium: Bool, margin: CGFloat = 24) -> Bool {
+        var targetPid: pid_t = 0
+        guard AXUIElementGetPid(self, &targetPid) == .success, targetPid != 0 else { return false }
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.08)
+        var hitRef: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(systemWide, Float(pt.x), Float(pt.y), &hitRef) == .success,
+              let hit = hitRef else { return false }
+        var hitPid: pid_t = 0
+        guard AXUIElementGetPid(hit, &hitPid) == .success, hitPid == targetPid else { return false }
+        var cursor = hit
+        for _ in 0...8 {
+            if cursor == self { return true }
+            AXUIElementSetMessagingTimeout(cursor, 0.08)
+            if let rawAncestor = try? cursor.metadata("AXEditableAncestor"),
+               (rawAncestor as! AXUIElement) == self {
+                return true
+            }
+            if let role = try? cursor.metadata(kAXRoleAttribute) as? String {
+                if role == "AXWindow" || role == "AXWebArea" || role == "AXApplication" {
+                    break
+                }
+                let editable = try? cursor.metadata("AXEditable") as? Bool
+                let contentEditable = try? cursor.metadata("AXContentEditable") as? Bool
+                let isTextControl = ["AXTextField", "AXTextArea", "AXSearchField", "AXSecureTextField", "AXComboBox"].contains(role)
+                if (isTextControl || editable == true || contentEditable == true),
+                   editable != false,
+                   (try? cursor.metadata(kAXEnabledAttribute) as? Bool) != false,
+                   (try? cursor.metadata("AXReadOnly") as? Bool) != true {
+                    let secure = role == "AXSecureTextField"
+                        || (try? cursor.metadata(kAXSubroleAttribute) as? String) == "AXSecureTextField"
+                    if !(chromium && isTextControl && !secure && editable == nil
+                         && (try? cursor.isSettable(kAXValueAttribute)) == false) {
+                        return true
+                    }
+                }
+            }
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(cursor, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let p = parentRef, CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
+            let parent = p as! AXUIElement
+            if parent == cursor { break }
+            cursor = parent
+        }
+        let editorFrame = self.elementFrame()
+        var ancestor = self
+        for _ in 0..<3 {
+            AXUIElementSetMessagingTimeout(ancestor, 0.08)
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(ancestor, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let p = parentRef, CFGetTypeID(p) == AXUIElementGetTypeID() else { break }
+            let parent = p as! AXUIElement
+            if parent == ancestor { break }
+            ancestor = parent
+            if ancestor == hit {
+                let role = try? ancestor.metadata(kAXRoleAttribute) as? String
+                let ancestorFrame = ancestor.elementFrame()
+                if isCompactEditorContainer(role: role, frame: ancestorFrame),
+                   isPointNearEditorForCompactContainer(pt, editorFrame: editorFrame,
+                                                        containerFrame: ancestorFrame, margin: margin) {
+                    return true
+                }
+                break
+            }
+        }
+        return false
+    }
 }
 
 // On the tablet, Command-Space leaves the previous app frontmost. The search

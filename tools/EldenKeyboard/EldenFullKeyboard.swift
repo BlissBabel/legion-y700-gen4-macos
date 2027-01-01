@@ -2999,8 +2999,15 @@ private final class KeyboardGrip: NSView {
             arc.stroke()
             return
         }
-        let r = bounds.insetBy(dx: dragging ? 9 : 14, dy: 10)
-        let pill = NSBezierPath(roundedRect: r, xRadius: 5, yRadius: 5)
+        let insetX: CGFloat = dragging ? 9 : 14
+        let pillH = max(4.0, min(10.0, floor(bounds.height * 0.34)))
+        let r = CGRect(
+            x: bounds.minX + insetX,
+            y: round(bounds.midY - pillH / 2),
+            width: max(20, bounds.width - insetX * 2),
+            height: pillH
+        )
+        let pill = NSBezierPath(roundedRect: r, xRadius: pillH / 2, yRadius: pillH / 2)
         NSColor(white: 0.12, alpha: dragging ? 0.98 : 0.78).setFill()
         pill.fill()
         NSColor.white.withAlphaComponent(0.78).setStroke()
@@ -3281,13 +3288,34 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             }
         }
         NSApp.unhide(nil)
+        // macOS 14+ cooperative activation ignores NSApp.activate() from a background
+        // .accessory helper (like elden-kbd-worker), which would open a .normal window
+        // behind the frontmost app. Elevate to .floating until the user interacts with
+        // Settings (becoming active) or switches to another app; .floating stays strictly
+        // below the keyboard's assistiveTechHighWindow level.
+        settings.level = .floating
         NSApp.activate()
-        settings.makeKeyAndOrderFront(nil)
+        NSRunningApplication.current.activate(options: .activateAllWindows)
         settings.orderFrontRegardless()
+        settings.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.async { [weak settings] in
+            guard let settings, settings.isVisible else { return }
+            NSApp.activate()
+            settings.orderFrontRegardless()
+            settings.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === settings,
+              NSApp.isActive, window.level != .normal else { return }
+        window.level = .normal
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window === settings, model.previewText != nil else { return }
+        guard let window = notification.object as? NSWindow, window === settings else { return }
+        window.level = .normal
+        guard model.previewText != nil else { return }
         showPanel()
         canvas.performTool("快捷键")
     }
@@ -3386,7 +3414,13 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private var focus = FocusPolicy<AXUIElement>()
     private var focusTimer: Timer?
     private var clickMonitor: Any?
+    private var directTouchMonitor: Any?
+    private var caretObserver: AXObserver?
+    private var caretObserverTarget: (pid: pid_t, element: AXUIElement)?
+    private var lastTouchDown: (point: CGPoint, time: TimeInterval)?
     private var editorTap = EditorTap()
+    private var reopenTap = ReopenTap()
+    private var directReopenTap = ReopenTap()
     private var pendingClickFollowUp: DispatchWorkItem?
     private var retap = RetapTracker<AXUIElement>()
     private var checking = false
@@ -3413,11 +3447,86 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         return false
     }
 
+    private func removeCaretObserver() {
+        if let obs = caretObserver {
+            if let target = caretObserverTarget {
+                AXObserverRemoveNotification(obs, target.element, kAXSelectedTextChangedNotification as CFString)
+            }
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+            caretObserver = nil
+        }
+        caretObserverTarget = nil
+    }
+
+    private func installCaretObserver(pid: pid_t, element: AXUIElement) {
+        if let current = caretObserverTarget, current.pid == pid, current.element == element { return }
+        removeCaretObserver()
+        var obs: AXObserver?
+        let cb: AXObserverCallback = { _, _, _, refcon in
+            guard let refcon else { return }
+            let delegate = Unmanaged<EldenKeyboardAppDelegate>.fromOpaque(refcon).takeUnretainedValue()
+            MainActor.assumeIsolated {
+                delegate.handleDismissedCaretChanged()
+            }
+        }
+        guard AXObserverCreate(pid, cb, &obs) == .success, let obs else { return }
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let err = AXObserverAddNotification(obs, element, kAXSelectedTextChangedNotification as CFString, refcon)
+        guard err == .success || err == .notificationAlreadyRegistered else { return }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+        caretObserver = obs
+        caretObserverTarget = (pid, element)
+    }
+
+    private func handleDismissedCaretChanged() {
+        guard !sleeping, !screenLocked, autoEnabled, !externalConnected,
+              !panel.isVisible, let editor = lastEditor, focus.isDismissed(editor) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        // Require a recent tap/click whose actual screen coordinate hit the dismissed editor
+        // so programmatic caret updates and clicks on unrelated controls never reopen the panel.
+        let tapPoint: CGPoint?
+        if let candidate = retap.activeCandidate(now: now) {
+            tapPoint = candidate.point
+        } else if let down = lastTouchDown, now - down.time < 0.45 {
+            tapPoint = down.point
+        } else {
+            tapPoint = nil
+        }
+        guard let pt = tapPoint else { return }
+        let frame = editor.elementFrame()
+        let hitEditor = matchesRetapPoint(pt, frame: frame, margin: 24) {
+            editor.containsHitTestPoint(pt, maxParentHops: 8)
+        } || editor.matchesRetapHit(at: pt, chromium: probe.isChromium)
+        guard hitEditor else { return }
+        lastTouchDown = nil
+        retap.clear()
+        removeCaretObserver()
+        focus.clearDismissedForRetap()
+        if focus.update(editor, visible: false) == .show {
+            showPanel()
+        }
+    }
+
+    private func updateDismissedCaretObserver(editor: AXUIElement?, pid: pid_t) {
+        let settingsBlocking = settings.map { $0.isVisible && !$0.isMiniaturized } ?? false
+        guard model.previewText == nil,
+              !panel.isVisible, !sleeping, !screenLocked,
+              autoEnabled, !externalConnected, !settingsBlocking,
+              let editor, focus.isDismissed(editor) else {
+            removeCaretObserver()
+            return
+        }
+        installCaretObserver(pid: pid, element: editor)
+    }
+
     private func cancelClickFollowUp(clearRetap: Bool = false) {
         pendingClickFollowUp?.cancel()
         pendingClickFollowUp = nil
         if clearRetap {
             editorTap.cancel()
+            reopenTap.cancel()
+            directReopenTap.cancel()
+            lastTouchDown = nil
             retap.clear()
         }
     }
@@ -3463,6 +3572,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     @objc private func activeApplicationChanged(_ notification: Notification) {
+        let app = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+            ?? NSWorkspace.shared.frontmostApplication
+        if let app, app.processIdentifier != getpid(),
+           let settings, settings.isVisible, settings.level != .normal {
+            settings.level = .normal
+        }
         if screenLocked && !Self.isLoginWindowOrLockedSession() {
             onScreenUnlocked()
         }
@@ -3474,6 +3589,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         shortcutPress.stop()
         epoch &+= 1
         cancelClickFollowUp(clearRetap: true)
+        removeCaretObserver()
         lastEditor = nil
         model.clear()
         target = nil
@@ -3500,45 +3616,150 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         updateSessionUnlockTimer()
     }
 
+    private func eventScreenPoints(for event: NSEvent) -> (appKit: NSPoint, cg: CGPoint) {
+        let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? NSScreen.main?.frame.maxY ?? 0
+        let pts = resolveGlobalEventPoints(
+            cgLocation: event.cgEvent?.location,
+            eventLocation: event.locationInWindow,
+            mouseLocation: NSEvent.mouseLocation,
+            primaryMaxY: primaryMaxY
+        )
+        return (NSPoint(x: pts.appKit.x, y: pts.appKit.y), pts.cg)
+    }
+
+    private func directTouchScreenPoints(for event: NSEvent, touch: NSTouch) -> (appKit: NSPoint, cg: CGPoint) {
+        let primary = NSScreen.screens.first?.frame ?? NSScreen.main?.frame ?? .zero
+        let primaryMaxY = primary.maxY
+        if let cg = event.cgEvent?.location, cg != .zero {
+            return (NSPoint(x: cg.x, y: primaryMaxY - cg.y), cg)
+        }
+        let np = touch.normalizedPosition
+        if primary.width > 0, primary.height > 0,
+           np.x >= 0, np.x <= 1, np.y >= 0, np.y <= 1, (np.x > 0 || np.y > 0) {
+            let appKit = NSPoint(x: primary.minX + np.x * primary.width,
+                                 y: primary.minY + np.y * primary.height)
+            return (appKit, CGPoint(x: appKit.x, y: primaryMaxY - appKit.y))
+        }
+        return eventScreenPoints(for: event)
+    }
+
+    private func handleDirectTouchEvent(_ event: NSEvent) {
+        guard !sleeping, !screenLocked, !panel.isVisible,
+              autoEnabled, !externalConnected else { return }
+        let touches = event.touches(matching: .any, in: nil)
+        let active = touches.filter { $0.phase == .began || $0.phase == .moved || $0.phase == .stationary }
+        if active.count > 1 || touches.contains(where: { $0.phase == .cancelled }) {
+            directReopenTap.cancel()
+            lastTouchDown = nil
+            return
+        }
+        if let began = touches.first(where: { $0.phase == .began }), active.count == 1 {
+            let pts = directTouchScreenPoints(for: event, touch: began)
+            directReopenTap.start(pts.cg)
+            if !isPointInsideOwnPanels(pts.appKit) {
+                lastTouchDown = (pts.cg, ProcessInfo.processInfo.systemUptime)
+            }
+            return
+        }
+        if let moved = touches.first(where: { $0.phase == .moved }) {
+            let pts = directTouchScreenPoints(for: event, touch: moved)
+            directReopenTap.moved(pts.cg)
+            return
+        }
+        if let ended = touches.first(where: { $0.phase == .ended }) {
+            let pts = directTouchScreenPoints(for: event, touch: ended)
+            let accepted = directReopenTap.finish(pts.cg)
+            guard accepted, !isPointInsideOwnPanels(pts.appKit) else { return }
+            retap.recordClick(at: pts.cg, now: ProcessInfo.processInfo.systemUptime, ttl: 0.75)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+                self?.checkFocus()
+            }
+            scheduleClickFollowUp()
+        }
+    }
+
+    private func handlePointerEvent(kind: NSEvent.EventType, appKitLoc: NSPoint, cgLoc: CGPoint) {
+        if screenLocked && !Self.isLoginWindowOrLockedSession() {
+            onScreenUnlocked()
+        }
+        guard !sleeping, !screenLocked,
+              autoEnabled || panel.isVisible else { return }
+        let visible = panel.isVisible
+        switch kind {
+        case .leftMouseDown:
+            cancelClickFollowUp(clearRetap: true)
+            editorTap.start(appKitLoc)
+            reopenTap.start(appKitLoc)
+            if !visible && !isPointInsideOwnPanels(appKitLoc) {
+                lastTouchDown = (cgLoc, ProcessInfo.processInfo.systemUptime)
+            }
+            return
+        case .leftMouseDragged:
+            editorTap.moved(appKitLoc)
+            reopenTap.moved(appKitLoc)
+            return
+        case .leftMouseUp:
+            let accepted = visible ? editorTap.finish(appKitLoc) : reopenTap.finish(appKitLoc)
+            if visible { reopenTap.cancel() } else { editorTap.cancel() }
+            guard accepted else { return }
+        default:
+            cancelClickFollowUp(clearRetap: true)
+            return
+        }
+        if isPointInsideOwnPanels(appKitLoc) { return }
+        if autoEnabled && !externalConnected {
+            let ttl: TimeInterval = visible ? 0.35 : 0.75
+            retap.recordClick(at: cgLoc, now: ProcessInfo.processInfo.systemUptime, ttl: ttl)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+            self?.checkFocus()
+        }
+        if autoEnabled && !panel.isVisible && !externalConnected {
+            scheduleClickFollowUp()
+        }
+    }
+
+    private func handleGlobalInputEvent(_ event: NSEvent) {
+        if event.type == .directTouch {
+            handleDirectTouchEvent(event)
+            return
+        }
+        let pts = eventScreenPoints(for: event)
+        handlePointerEvent(kind: event.type, appKitLoc: pts.appKit, cgLoc: pts.cg)
+    }
+
+    private func removeClickMonitors() {
+        if let monitor = clickMonitor {
+            NSEvent.removeMonitor(monitor)
+            clickMonitor = nil
+        }
+        if let monitor = directTouchMonitor {
+            NSEvent.removeMonitor(monitor)
+            directTouchMonitor = nil
+        }
+    }
+
     private func installClickMonitor() {
-        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
-        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .scrollWheel]) { [weak self] event in
-            let loc = NSEvent.mouseLocation
-            let type = event.type
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.screenLocked && !Self.isLoginWindowOrLockedSession() {
-                    self.onScreenUnlocked()
+        removeClickMonitors()
+        let dispatch: (NSEvent) -> Void = { [weak self] event in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { [weak self] in
+                    self?.handleGlobalInputEvent(event)
                 }
-                guard !self.sleeping, !self.screenLocked,
-                      self.autoEnabled || self.panel.isVisible else { return }
-                switch type {
-                case .leftMouseDown:
-                    self.cancelClickFollowUp(clearRetap: true)
-                    self.editorTap.start(loc)
-                    return
-                case .leftMouseDragged:
-                    self.editorTap.moved(loc)
-                    return
-                case .leftMouseUp:
-                    guard self.editorTap.finish(loc) else { return }
-                default:
-                    self.cancelClickFollowUp(clearRetap: true)
-                    return
-                }
-                if self.isPointInsideOwnPanels(loc) { return }
-                if self.autoEnabled && !self.externalConnected {
-                    self.retap.recordClick(at: self.cgPoint(fromAppKit: loc),
-                                           now: ProcessInfo.processInfo.systemUptime)
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
-                    self?.checkFocus()
-                }
-                if self.autoEnabled && !self.panel.isVisible && !self.externalConnected {
-                    self.scheduleClickFollowUp()
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.handleGlobalInputEvent(event)
                 }
             }
         }
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .scrollWheel],
+            handler: dispatch
+        )
+        directTouchMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: .directTouch,
+            handler: dispatch
+        )
     }
 
     private func startFocusChecks() {
@@ -3605,6 +3826,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         let currentProbe = probe
         let ticket = epoch
         let retapCandidate = retap.activeCandidate(now: ProcessInfo.processInfo.systemUptime)
+        let wasVisible = panel.isVisible
         checking = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var nextProbe = currentProbe
@@ -3613,10 +3835,17 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             var outside = false
             if case .editor(let item, _) = result, let candidate = retapCandidate {
                 let frame = item.elementFrame()
-                hitRetap = matchesRetapPoint(candidate.point, frame: frame) {
-                    item.containsHitTestPoint(candidate.point)
+                if wasVisible {
+                    hitRetap = matchesRetapPoint(candidate.point, frame: frame) {
+                        item.containsHitTestPoint(candidate.point)
+                    } || item.matchesRetapHit(at: candidate.point, chromium: nextProbe.isChromium, margin: 10)
+                    outside = frame != nil && !hitRetap
+                } else {
+                    hitRetap = matchesRetapPoint(candidate.point, frame: frame, margin: 24) {
+                        item.containsHitTestPoint(candidate.point, maxParentHops: 8)
+                    } || item.matchesRetapHit(at: candidate.point, chromium: nextProbe.isChromium, margin: 24)
+                    outside = false
                 }
-                outside = frame != nil && !hitRetap
             }
             DispatchQueue.main.async { [weak self, nextProbe, hitRetap, outside, retapCandidate] in
                 guard let self else { return }
@@ -3627,6 +3856,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 self.probe = nextProbe
                 self.applyFocus(result, pid: pid, retapCandidate: retapCandidate,
                                 hitRetap: hitRetap, outside: outside)
+                if retapCandidate == nil, !self.panel.isVisible,
+                   self.retap.activeCandidate(now: ProcessInfo.processInfo.systemUptime) != nil {
+                    self.checkFocus()
+                }
             }
         }
     }
@@ -3637,7 +3870,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                             hitRetap: Bool = false, outside: Bool = false) {
         // Keep the keyboard out of the way of settings, except when naming a shortcut.
         if let settings, settings.isVisible, !settings.isMiniaturized,
-           settings.isKeyWindow || NSApp.isActive, model.editing == nil { return }
+           (settings.isKeyWindow || NSApp.isActive || settings.level == .floating), model.editing == nil {
+            removeCaretObserver()
+            return
+        }
         var editor: AXUIElement?
         switch result {
         case .unavailable:
@@ -3655,7 +3891,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             model.focusChanged(to: pid, attaching: lastEditor == nil && editor != nil)
             lastEditor = editor
         }
-        guard autoEnabled, !externalConnected else { return }
+        guard autoEnabled, !externalConnected else {
+            removeCaretObserver()
+            return
+        }
         if focus.automatic, retained, outside, panel.isVisible, let candidate = retapCandidate,
            retap.consumeOutside(candidate, now: ProcessInfo.processInfo.systemUptime) {
             dismissManually()
@@ -3671,6 +3910,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         case .hide: hidePanel()
         case .none: break
         }
+        updateDismissedCaretObserver(editor: editor, pid: pid)
     }
 
     private func dismissManually() {
@@ -3882,10 +4122,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         shortcutPress.stop()
         if model.previewText != nil { return }
         cancelClickFollowUp(clearRetap: true)
-        if let monitor = clickMonitor {
-            NSEvent.removeMonitor(monitor)
-            clickMonitor = nil
-        }
+        removeCaretObserver()
+        removeClickMonitors()
         sessionUnlockTimer?.invalidate()
         sessionUnlockTimer = nil
         IOHIDManagerUnscheduleFromRunLoop(keyboards, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
@@ -4181,6 +4419,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             {
                 cv.switchPage()
             }
+            if prefs.effectiveShowsGrip != previous.effectiveShowsGrip
+                || prefs.effectiveGripHeight != previous.effectiveGripHeight
+            {
+                self.positionGrip()
+                self.grip.needsDisplay = true
+            }
             if !self.model.secure && (
                 prefs.geometryLayout != previous.geometryLayout
                 || prefs.effectiveTouchStyle != previous.effectiveTouchStyle
@@ -4329,9 +4573,23 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     @objc private func positionGrip() {
-        guard rightPanel == nil, !grip.dragging, let screen = panel.screen ?? NSScreen.main else { return }
-        let frame = KeyboardGeometry.gripFrame(for: panel.frame, in: screen.visibleFrame)
-        if gripPanel.frame != frame { gripPanel.setFrame(frame, display: false) }
+        guard rightPanel == nil, let gripPanel, !grip.dragging, let screen = panel.screen ?? NSScreen.main else { return }
+        guard model.prefs.effectiveShowsGrip else {
+            if gripPanel.parent != nil { panel.removeChildWindow(gripPanel) }
+            gripPanel.orderOut(nil)
+            return
+        }
+        let frame = KeyboardGeometry.gripFrame(
+            for: panel.frame, in: screen.visibleFrame, height: model.prefs.effectiveGripHeight
+        )
+        if gripPanel.frame != frame {
+            gripPanel.setFrame(frame, display: true)
+            grip.needsDisplay = true
+        }
+        if panel.isVisible {
+            if gripPanel.parent == nil { panel.addChildWindow(gripPanel, ordered: .above) }
+            gripPanel.orderFrontRegardless()
+        }
     }
 
     private func buildStatusItem() {
@@ -4422,6 +4680,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private func showPanel() {
         model.manuallyShown = !focus.automatic
         cancelClickFollowUp(clearRetap: true)
+        removeCaretObserver()
         refit()
         if model.previewText == nil {
             canvas.inputSourceChanged()
@@ -4436,8 +4695,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             }
         } else {
             positionGrip()
-            if gripPanel.parent == nil { panel.addChildWindow(gripPanel, ordered: .above) }
-            gripPanel.orderFrontRegardless()
+            if model.prefs.effectiveShowsGrip, let gripPanel {
+                if gripPanel.parent == nil { panel.addChildWindow(gripPanel, ordered: .above) }
+                gripPanel.orderFrontRegardless()
+            }
         }
         updateIcon()
         if model.previewText == nil && !CGPreflightPostEventAccess() && trustPollTimer == nil {

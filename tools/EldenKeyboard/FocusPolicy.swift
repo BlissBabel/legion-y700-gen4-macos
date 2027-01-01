@@ -93,6 +93,86 @@ struct EditorTap {
     }
 }
 
+/// Lenient touch tap detector used only when the keyboard is hidden and the user
+/// taps a manually dismissed input box to reopen it. Tolerates natural touchscreen
+/// finger roll (up to 28pt) and handles mouse-up even if mouse-down was not delivered,
+/// while rejecting explicit cancellations and scroll/drag gestures beyond `maxDrift`.
+struct ReopenTap {
+    private var down: CGPoint?
+    private var dragged = false
+    private var cancelled = false
+    let maxDrift: CGFloat
+
+    init(maxDrift: CGFloat = 28) {
+        self.maxDrift = maxDrift
+    }
+
+    mutating func start(_ point: CGPoint) {
+        down = point
+        dragged = false
+        cancelled = false
+    }
+
+    mutating func cancel() {
+        down = nil
+        dragged = false
+        cancelled = true
+    }
+
+    mutating func moved(_ point: CGPoint) {
+        if let down, hypot(point.x - down.x, point.y - down.y) > maxDrift {
+            dragged = true
+        }
+    }
+
+    mutating func finish(_ point: CGPoint) -> Bool {
+        moved(point)
+        let accepted = !dragged && !cancelled
+        down = nil
+        dragged = false
+        cancelled = false
+        return accepted
+    }
+}
+
+/// Returns true when an ancestor AX container is a compact input box wrapper
+/// (e.g. a padded chat composer `AXGroup`/`AXScrollArea` around a single-line editable leaf)
+/// rather than a full page or window.
+func isCompactEditorContainer(role: String?, frame: CGRect?, maxHeight: CGFloat = 320) -> Bool {
+    guard let role, ["AXGroup", "AXScrollArea", "AXTextArea", "AXTextField"].contains(role),
+          let frame, frame.width > 0, frame.height > 0, frame.height <= maxHeight else {
+        return false
+    }
+    return true
+}
+
+/// Bounds compact-ancestor retap matches to the composer padding near the actual editor frame
+/// so tapping blank space elsewhere inside a short form never reopens a dismissed keyboard.
+func isPointNearEditorForCompactContainer(_ point: CGPoint, editorFrame: CGRect?,
+                                          containerFrame: CGRect?, margin: CGFloat = 24) -> Bool {
+    if let editorFrame, editorFrame.width > 0, editorFrame.height > 0 {
+        return editorFrame.insetBy(dx: -margin, dy: -margin).contains(point)
+    }
+    if let containerFrame, containerFrame.width > 0, containerFrame.height > 0 {
+        return containerFrame.contains(point)
+    }
+    return false
+}
+
+/// Resolves global AppKit and CoreGraphics screen coordinates for an NSEvent, preferring
+/// direct-touch / event-carried coordinates over `NSEvent.mouseLocation` (which stays stale
+/// under macOS direct touch).
+func resolveGlobalEventPoints(cgLocation: CGPoint?, eventLocation: CGPoint,
+                              mouseLocation: CGPoint, primaryMaxY: CGFloat) -> (appKit: CGPoint, cg: CGPoint) {
+    if let cg = cgLocation, cg != .zero {
+        return (CGPoint(x: cg.x, y: primaryMaxY - cg.y), cg)
+    }
+    if eventLocation != .zero {
+        return (eventLocation, CGPoint(x: eventLocation.x, y: primaryMaxY - eventLocation.y))
+    }
+    return (mouseLocation, CGPoint(x: mouseLocation.x, y: primaryMaxY - mouseLocation.y))
+}
+
 /// Evaluates whether a screen click point belongs to the focused editor.
 /// Uses the element's AX frame (expanded by `margin`) when available, and otherwise falls back
 /// to an explicit AX hit-test callback. Never treats an unresolvable frame as a hit.
