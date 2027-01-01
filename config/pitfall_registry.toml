@@ -2473,3 +2473,16 @@ guards = [
   "test_desktop_extras.py::test_desktop_display_and_gestures",
   "test_pack_eldenpack.py::test_pitfall176_community_store_contract",
 ]
+
+[[pitfalls]]
+id = 177
+workspace_ids = []
+severity = "P1"
+subsystem = "desktop_window_controls"
+enforcement = "automated_guard"
+summary = "A disabled full-screen close button can acknowledge AXPress without closing. Recheck the focused window after leaving full screen. Minimize the QQ 7.0.6 login window to avoid its close crash."
+guards = [
+  "test_desktop_extras.py::test_desktop_display_and_gestures",
+  "tools/EldenDesktopExtras/tests/gestures.test.cjs::token:corner close rechecks the original window",
+  "tools/EldenDesktopExtras/tests/gestures.test.cjs::token:QQ 7.0.6 login window minimizes",
+]

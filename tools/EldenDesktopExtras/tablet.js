@@ -753,10 +753,14 @@ function switchHeight(){
 function reversing(origin,dy) {
     return origin.peak>=26 && origin.peak-dy>=Math.max(22,origin.peak*0.3)
 }
-function axRead(el,key) {
+function axRead(el,key,onError) {
     if (!el) return null
     var out=Ref()
-    if ($.AXUIElementCopyAttributeValue(el,$(key),out)!==0) return null
+    var code=$.AXUIElementCopyAttributeValue(el,$(key),out)
+    if (code!==0) {
+        if (onError) onError(code)
+        return null
+    }
     return ObjC.castRefToObject(out[0])
 }
 function axApp(pid) {
@@ -781,8 +785,27 @@ function nativeCenter() {
     } catch(e) {}
     return false
 }
+function windowRect(win,read) {
+    function pair(key,type) {
+        var value=read(win,key)
+        if(!value || $.AXValueGetType(value)!==type) return null
+        var data=$.NSMutableData.dataWithLength(16)
+        if(!$.AXValueGetValue(value,type,data.mutableBytes)) return null
+        // CGPoint and CGSize both contain two native CGFloats.
+        return $.NSValue.valueWithBytesObjCType(data.bytes,"{CGPoint=dd}").pointValue
+    }
+    var p=pair("AXPosition",1),s=pair("AXSize",2)
+    if(!p || !s) return null
+    return {x:p.x,y:p.y,width:s.x,height:s.y}
+}
+
 var windowTools=(function(){
     var pending,pid=0,tries=0,handled={},enabled=true,manualTarget
+    var failure,closeCheck,steamPending,fullPending
+    function reportError(code) {
+        if (code===-25211) failure="请检查辅助功能授权"
+        if (code===-25204) failure="窗口暂时未响应"
+    }
     var skipped=["com.apple.finder","com.apple.systempreferences","com.apple.loginwindow",
         "com.apple.dock","com.apple.MissionControl","com.apple.ScreenSaver.Engine",keyboardID,
         "org.elden.EldenCenter","com.apple.ScriptEditor2","com.apple.Terminal"]
@@ -790,9 +813,9 @@ var windowTools=(function(){
         var app=workspace.frontmostApplication
         return !sleeping && !locked() && app && Number(app.processIdentifier)===pid
     }
-    function standard(pid) {
-        var win=axRead(axApp(pid),"AXFocusedWindow")
-        if (!win || ObjC.unwrap(axRead(win,"AXSubrole") || $(""))!=="AXStandardWindow" ||
+    function standard(pid,onError) {
+        var win=axRead(axApp(pid),"AXFocusedWindow",onError)
+        if (!win || ObjC.unwrap(axRead(win,"AXSubrole",onError) || $(""))!=="AXStandardWindow" ||
             ObjC.unwrap(axRead(win,"AXMinimized") || $(false)) || ObjC.unwrap(axRead(win,"AXModal") || $(false))) return null
         return win
     }
@@ -841,26 +864,163 @@ var windowTools=(function(){
     }
     function capture(){
         var app=workspace.frontmostApplication
+        if (fullPending) {
+            fullPending.timer.invalidate
+            fullPending=null
+        }
+        if (steamPending) {
+            steamPending.timer.invalidate
+            steamPending=null
+        }
+        if (closeCheck) {
+            closeCheck.timer.invalidate
+            closeCheck=null
+        }
         manualTarget=null
+        failure="请先点选一个普通窗口"
         if (!app || sleeping || locked()) return
         var target=Number(app.processIdentifier)
         try {
-            var win=standard(target)
+            var win=standard(target,reportError)
             if (win) manualTarget={pid:target,win:win}
         } catch(e) {}
     }
-    function perform(kind) {
+    function exited(target) {
+        var app=$.NSRunningApplication.runningApplicationWithProcessIdentifier(target.pid)
+        return !app || (app.isNil && app.isNil()) || app.terminated
+    }
+    function verifyClose() {
+        var target=closeCheck
+        closeCheck=null
+        if (!target || sleeping || locked() || exited(target)) return
+        var windows=axRead(axApp(target.pid),"AXWindows")
+        if (!windows) {
+            if (!exited(target)) navigation.notice("未能确认窗口是否关闭")
+            return
+        }
+        for (var i=0;i<Number(windows.count);i++) {
+            if ($.CFEqual(windows.objectAtIndex(i),target.win)) {
+                navigation.notice("窗口仍在，请检查弹窗")
+                return
+            }
+        }
+    }
+    function checkLater(t) {
+        closeCheck={pid:t.pid,win:t.win,timer:timer(0.45,"verifyClose:")}
+        return true
+    }
+    function closeSteam(t) {
+        var app=workspace.frontmostApplication
+        if (!front(t.pid) || ObjC.unwrap(app.bundleIdentifier)!=="com.valvesoftware.steam.helper") return false
+        if (ObjC.unwrap(axRead(t.win,"AXTitle"))!=="Steam" ||
+            ObjC.unwrap(axRead(t.win,"AXMain"))!==true ||
+            ObjC.unwrap(axRead(t.win,"AXFullScreen"))!==false ||
+            ObjC.unwrap(axRead(t.win,"AXModal"))!==false) return false
+        var frame=windowRect(t.win,axRead)
+        if (!frame || frame.width<800 || frame.height<450) return false
+        // Steam draws its own traffic lights. Use window-relative points, not display pixels.
+        var x=frame.x+18,y=frame.y+16
+        var point=$.CGPointMake(x,y)
+        var down=$.CGEventCreateMouseEvent(null,1,point,0)
+        var up=$.CGEventCreateMouseEvent(null,2,point,0)
+        $.CGEventSetIntegerValueField(down,1,1)
+        $.CGEventSetIntegerValueField(up,1,1)
+        var current=standard(t.pid,reportError)
+        if (!current || !$.CFEqual(current,t.win)) return false
+        var latest=windowRect(current,axRead)
+        if (!latest || latest.x!==frame.x || latest.y!==frame.y ||
+            latest.width!==frame.width || latest.height!==frame.height) return false
+        var hit=Ref()
+        if ($.AXUIElementCopyElementAtPosition($.AXUIElementCreateSystemWide(),x,y,hit)!==0 ||
+            !$.CFEqual(ObjC.castRefToObject(hit[0]),t.win) || !front(t.pid)) return false
+        $.CGEventPost(0,down)
+        $.CGEventPost(0,up)
+        return checkLater(t)
+    }
+    function steamClose() {
+        var target=steamPending
+        steamPending=null
+        if (!target || sleeping || locked()) return
+        try {
+            if (closeSteam(target)) return
+        } catch(e) {
+            failure="未能关闭 Steam 窗口"
+        }
+        navigation.notice(failure)
+    }
+    function isQQLogin(win,state) {
+        var app=workspace.frontmostApplication
+        if (ObjC.unwrap(app.bundleIdentifier)!=="com.tencent.qq" ||
+            !state || ObjC.unwrap(state)!==false ||
+            ObjC.unwrap(axRead(win,"AXModal"))!==false ||
+            ObjC.unwrap(axRead(win,"AXMain"))!==true ||
+            ObjC.unwrap(axRead(win,"AXTitle"))!=="QQ") return false
+        var frame=windowRect(win,axRead)
+        if (!frame || frame.width!==320 || frame.height!==460) return false
+        // QQ 7.0.6 crashes on AXPress of its login window's close button.
+        var bundle=$.NSBundle.bundleWithPath(ObjC.unwrap(app.bundleURL.path))
+        if (!bundle || bundle.isNil()) return false
+        var version=bundle.objectForInfoDictionaryKey("CFBundleShortVersionString")
+        return !!version && ObjC.unwrap(version)==="7.0.6"
+    }
+    function closeAfterFull() {
+        var pending=fullPending
+        fullPending=null
+        if (!pending || pending.target!==manualTarget || sleeping || locked()) return
+        if (!perform("close",true)) navigation.notice(failure)
+    }
+    function perform(kind,afterFull) {
         var t=manualTarget
-        if(!t || !front(t.pid)) return false
+        if(!t) return false
+        failure="窗口已切换，请重新选择"
+        if(!front(t.pid)) return false
         try{
-            var win=standard(t.pid)
+            var win=standard(t.pid,reportError)
             if (!win || !$.CFEqual(win,t.win)) return false
             handled[t.pid]=true
+            failure="当前窗口不支持此操作"
             var state=axRead(win,"AXFullScreen")
+            if (afterFull && (!state || ObjC.unwrap(state)!==false)) return false
             if (kind==="full" && state && full(win,!ObjC.unwrap(state))) return true
-            if (kind==="min") return $.AXUIElementSetAttributeValue(win,$("AXMinimized"),$(true))===0
-            var btn=axRead(win,kind==="close"?"AXCloseButton":"AXZoomButton")
-            return !!btn && front(t.pid) && $.AXUIElementPerformAction(btn,$("AXPress"))===0
+            var minimizeQQ=kind==="close" && isQQLogin(win,state)
+            if (kind==="min" || minimizeQQ) {
+                if (!front(t.pid)) return false
+                var result=$.AXUIElementSetAttributeValue(win,$("AXMinimized"),$(true))
+                reportError(result)
+                if (minimizeQQ && result===0) navigation.notice("QQ 已最小化")
+                return result===0
+            }
+            var missing=false
+            var btn=axRead(win,kind==="close"?"AXCloseButton":"AXZoomButton",function(code){
+                missing=code===-25212
+                reportError(code)
+            })
+            if (!btn && missing && kind==="close" && !afterFull && front(t.pid) &&
+                ObjC.unwrap(workspace.frontmostApplication.bundleIdentifier)==="com.valvesoftware.steam.helper") {
+                // Let the corner panel leave the hit-test tree before checking the red control.
+                steamPending={pid:t.pid,win:t.win,timer:timer(0.15,"steamClose:")}
+                return true
+            }
+            if (!btn || !front(t.pid)) return false
+            if (kind==="close") {
+                var enabled=axRead(btn,"AXEnabled",reportError)
+                if (afterFull && (!enabled || ObjC.unwrap(enabled)!==true)) return false
+                if (enabled && ObjC.unwrap(enabled)===false) {
+                    // macOS can acknowledge AXPress on a disabled full-screen control without closing.
+                    if (!state || !ObjC.unwrap(state) || fullPending || !full(win,false)) return false
+                    fullPending={target:t,timer:timer(0.65,"closeAfterFull:")}
+                    return true
+                }
+            }
+            var code=$.AXUIElementPerformAction(btn,$("AXPress"))
+            if (code===0) return true
+            // An app that quits on close may discard its AX reply. Never press twice.
+            if (kind==="close" && (code===-25204 || code===-25202)) {
+                if (exited(t)) return true
+                return checkLater(t)
+            }
+            reportError(code)
+            return false
         } catch(e){return false}
     }
     function toggle(sender){
@@ -868,7 +1028,8 @@ var windowTools=(function(){
         sender.state=enabled ? 1 : 0
         if (enabled) {handled={};activate(workspace.frontmostApplication)}
     }
-    return {activate:activate,attempt:attempt,capture:capture,perform:perform,toggle:toggle}
+    return {activate:activate,attempt:attempt,capture:capture,perform:perform,toggle:toggle,
+        steamClose:steamClose,closeAfterFull:closeAfterFull,verifyClose:verifyClose,failure:function(){return failure}}
 })()
 
 // A touch grid with a fixed app order shared by the two orientations.
@@ -1208,7 +1369,7 @@ var corners=(function(){
         close()
         if (sleeping || locked()) return
         if(!windowTools.perform(["close","min","full"][Number(button.tag)])) {
-            navigation.notice("窗口不可控，请检查辅助功能")
+            navigation.notice(windowTools.failure())
         }
     }
     ObjC.registerSubclass({name:"Y700Corner",superclass:"NSView",methods:{
@@ -1880,19 +2041,6 @@ function writable(win,name){
     return $.AXUIElementIsAttributeSettable(win,$(name),flag)===0 && !!flag[0]
 }
 function report(message){ statusLine.title=message }
-function readPair(win,key,type){
-    var value=readAX(win,key)
-    if(!value || $.AXValueGetType(value)!==type) return null
-    var data=$.NSMutableData.dataWithLength(16)
-    if(!$.AXValueGetValue(value,type,data.mutableBytes)) return null
-    // CGPoint and CGSize both contain two native CGFloats.
-    return $.NSValue.valueWithBytesObjCType(data.bytes,"{CGPoint=dd}").pointValue
-}
-function windowRect(win){
-    var p=readPair(win,"AXPosition",1),s=readPair(win,"AXSize",2)
-    if(!p || !s) return null
-    return {x:p.x,y:p.y,width:s.x,height:s.y}
-}
 function fits(b,a){
     return Math.abs(b.x-a.x)<=1 && Math.abs(b.y-a.y)<=1 &&
         Math.abs(b.width-a.width)<=1 && Math.abs(b.height-a.height)<=1
@@ -1907,7 +2055,7 @@ function focused(app,win){
 function fitStage(app,win){
     var id=ObjC.unwrap(target.bundleIdentifier)
     var area=stageArea($.NSScreen.screens.firstObject,id)
-    var bounds=windowRect(win)
+    var bounds=windowRect(win,readAX)
     if(!bounds || bounds.width<480 || bounds.height<340) return retry()
     if(fits(bounds,area))return report("已铺满台前调度工作区")
     if(verification && !fits(bounds,verification.bounds))return report("已保留调整后的窗口")
@@ -1926,12 +2074,12 @@ function fitStage(app,win){
         var sizeResult=$.AXUIElementSetAttributeValue(win,$("AXSize"),size)
         if(sizeResult!==0) return report("无法调整窗口大小 ("+sizeResult+")")
     }
-    var actual=windowRect(win)
+    var actual=windowRect(win,readAX)
     if(!actual)return report("无法核对窗口大小")
     // A window wider than the stage can initially be clamped at the right edge.
     if(actual.width===area.width && actual.height===area.height && !fits(actual,area) && focused(app,win)){
         $.AXUIElementSetAttributeValue(win,$("AXPosition"),position)
-        actual=windowRect(win)
+        actual=windowRect(win,readAX)
     }
     if(actual && fits(actual,area))return report("已铺满台前调度工作区")
     // Some Electron windows ignore the first size request while switching stages.
@@ -2184,6 +2332,9 @@ ObjC.registerSubclass({
         "fade:":method(fade),
         "corners:":method(corners.open),
         "closeCorners:":method(corners.close),
+        "verifyClose:":method(windowTools.verifyClose),
+        "steamClose:":method(windowTools.steamClose),
+        "closeAfterFull:":method(windowTools.closeAfterFull),
         "clearNotice:":method(function(){if (!start) navigation.hideHint()}),
         "library:":method(library.open),
         "closeLibrary:":method(library.close),
