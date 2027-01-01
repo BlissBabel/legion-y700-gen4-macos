@@ -60,6 +60,12 @@ When opening a PR for a claimed task, include `Closes #<issue_number>` in the PR
 
 ---
 
+## Review, Releases & Hardware Testing / 审查、发版与实机测试
+
+- [`docs/MAINTAINER_REVIEW.md`](docs/MAINTAINER_REVIEW.md) — PR review verdicts and merge criteria / PR 审查结论与合并标准
+- [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md) — prerelease, stable promotion and rollback / 测试版、转正式版与回滚
+- [`docs/SMOKE_TEST.md`](docs/SMOKE_TEST.md) — real-device checklist on TB322FC / TB322FC 实机冒烟测试清单
+
 ## Local Checks Before Opening a PR / 提交前本地自检
 
 ```bash
