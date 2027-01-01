@@ -659,6 +659,10 @@ struct TestEldenToolbox {
         guard case .success(let customFeed) = feedStore.addCustomFeed(name: "MyFeed", url: "https://example.com/plugins-v2.json") else {
             fatalError("expected valid https feed")
         }
+        let officialURLs = EldenPluginFeedURLResolver.feedURLs(feedStore.feeds[0])
+        precondition(officialURLs.first?.absoluteString == "https://elden.0v0.live/api/v1/plugins/official")
+        precondition(officialURLs.dropFirst().first?.absoluteString == EldenPluginFeedStore.officialFeedURL)
+        precondition(EldenPluginFeedURLResolver.feedURLs(customFeed).map(\.absoluteString) == [customFeed.url])
         precondition(feedStore.feeds.count == 2)
         feedStore.removeCustomFeed(id: feedStore.feeds[0].id)
         precondition(feedStore.feeds.contains(where: { $0.isOfficial }), "official feed cannot be removed")

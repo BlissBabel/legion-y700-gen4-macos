@@ -78,19 +78,25 @@ struct SpeechPack: Identifiable {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try data.write(to: url(root), options: .atomic)
     }
-    func fetch(root: URL) async throws {
-        let hosts = ["https://dkaraush.github.io/tinyasr/models/",
+    var downloadURLs: [URL] {
+        let hosts = ["https://elden.0v0.live/downloads/tinyasr/\(sha256)/",
+                     "https://dkaraush.github.io/tinyasr/models/",
                      "https://raw.githubusercontent.com/dkaraush/tinyasr/c2e03f26442ab2e4b9e14c3919a85eede2f86d84/models/"]
-        for host in hosts {
+        return hosts.compactMap { URL(string: $0 + file + ".gz") }
+    }
+    func fetch(root: URL) async throws {
+        let sources = downloadURLs
+        for source in sources {
+            try Task.checkCancellation()
             do {
-                let (temp, response) = try await URLSession.shared.download(from: URL(string: host + file + ".gz")!)
+                let (temp, response) = try await URLSession.shared.download(from: source)
                 defer { try? FileManager.default.removeItem(at: temp) }
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
                 try install(temp, root: root)
                 return
             } catch {
                 try Task.checkCancellation()
-                if host == hosts.last { throw error }
+                if source == sources.last { throw error }
             }
         }
     }

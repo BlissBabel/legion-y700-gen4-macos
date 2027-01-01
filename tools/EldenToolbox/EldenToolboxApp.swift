@@ -747,13 +747,13 @@ final class ToolboxViewModel: ObservableObject {
                 let session = URLSession(configuration: cfg)
                 let decoder = JSONDecoder()
                 for feed in activeFeeds {
-                    let candidates = EldenPluginFeedURLResolver.candidateURLs(for: feed.url)
+                    let candidates = EldenPluginFeedURLResolver.feedURLs(feed)
                     var fetched = false
                     for cand in candidates {
                         if let (data, resp) = try? await session.data(from: cand),
                            let http = resp as? HTTPURLResponse,
                            (200...299).contains(http.statusCode),
-                           let catalog = try? decoder.decode(EldenStoreCatalog.self, from: data) {
+                           let catalog = try? decoder.decode(EldenStoreCatalog.self, from: data), catalog.schemaVersion == 2 {
                             for item in catalog.items {
                                 collected.append((catalog.feedName, item))
                             }
@@ -809,6 +809,8 @@ final class ToolboxViewModel: ObservableObject {
                         switch EldenPackInstaller.install(packURL: localPack, expectedSHA256: expected.isEmpty ? nil : expected) {
                         case .success(let res):
                             return (res, nil)
+                        case .failure(.sha256Mismatch) where cand != candidates.last:
+                            continue
                         case .failure(let err):
                             return (nil, Self.describePackError(err))
                         }
