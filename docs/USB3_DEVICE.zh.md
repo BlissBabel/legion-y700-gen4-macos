@@ -34,7 +34,35 @@ Path(os.environ["ELDEN_CONFIG"]).write_text(text)
 PY
 ```
 
-先按源码构建流程在 `$ELDEN_OUT` 中生成完整的板级构建产物，包括上述两个驱动、内核、固件、系统卷和项目卷。打包脚本会重新链接内核集合，空目录或只有两个目标文件的目录无法打包。确认系统卷 UUID 与目标平板一致后，回到本仓库根目录执行以下步骤。
+### 生成独立的构建产物
+
+参照[首次安装第 4 节的路线 B](FIRST_INSTALL.md#路线-b在-x86_64-linux-主机上从零编译-out-并打包-bootbin仅二次开发内核驱动时需要)准备 x86_64 Linux 环境和本地输入。沿用上面选择的上游提交和与其对应的 `series`。当前开发版使用 `7e6ee045`，跳过路线 B 中针对旧版 v1.0.0 的检出和补丁命令。确认 `boards/elden` 已复制到上游，并按第 2 节校验和放置本机固件。
+
+将 `INPUTS` 和 `RECIPE` 设为 Apple 构建输入目录和私有账户配置文件的绝对路径，`DISK_SIZE_MIB` 取第 3 节为目标设备计算的值。以下命令在独立目录生成内核、固件、驱动和系统卷。源码打包脚本本身只负责重链接和打包。
+
+```bash
+: "${INPUTS:?请指定 Apple 构建输入目录}" "${RECIPE:?请指定账户配置}" "${DISK_SIZE_MIB:?请指定目标系统卷大小}"
+[[ "$INPUTS" == /* && -d "$INPUTS" && "$RECIPE" == /* && -f "$RECIPE" ]]
+export OUT="$ELDEN_OUT"
+export ERHAI_BOARD=elden ELDEN_AUDIO_AW88461=1
+export BOARD_DIR="$ELDEN_REPO/boards/elden"
+unset ELDEN_ALLOW_HAZARD ELDEN_ROOT_IMAGE ELDEN_ROOT_UUID ELDEN_ENV_SCRIPT
+cmp boards/elden/modules.toml "$BOARD_DIR/modules.toml"
+ELDEN_MODULES=$(python3 -c 'import tomllib; print(",".join(tomllib.load(open("boards/elden/modules.toml","rb"))["modules"]))')
+export ELDEN_MODULES
+(
+    cd "$ELDEN_REPO"
+    common=(--board-dir "$BOARD_DIR" --inputs "$INPUTS" --output "$OUT")
+    ./tools/build kernel "${common[@]}"
+    ./tools/build firmware "${common[@]}" --esp
+    ./tools/build desktop "${common[@]}" --esp --persistent-data \
+        --reset-after 0 --disk-size-mib "$DISK_SIZE_MIB" --recipe "$RECIPE"
+)
+```
+
+### 打包和检查
+
+子 Shell 结束后仍在本仓库根目录。确认以下命令使用刚构建的输出。全新生成的系统卷可能有不同的 UUID，仅当系统卷、信任缓存和现有安装匹配时才可进行下文的单文件 OTA。不能靠改写 UUID 强行匹配。
 
 ```bash
 profile=gpu_touch_wifi_usb_v017_dpuflip
@@ -67,9 +95,10 @@ sha256sum "$BOOT_BIN" "$ELDEN_CONFIG" > "$run/verified.sha256"
 
 1. 先按 [SECURITY.md](../SECURITY.md) 确认机型、备份、电量、分区保护和预刷检查，保留可恢复的原始启动包与独立的 Wi-Fi 管理通道。实验不需要改动 Android 启动分区。
 
-   **下列操作会写入并重启平板。** 仅适用于已安装匹配版本 `elden-ota` 的普通系统。已启用 Gunyah 的机器必须使用配套的 EFI 和 BOOT.BIN 更新流程，禁止单独执行此命令。先设置并核对 `ELDEN_OTA_HOST` 为目标平板的 Wi-Fi SSH 别名，确认允许写入后再继续。
+   **下列操作会写入并重启平板。** 仅适用于系统卷 UUID、信任缓存、引导器及 `elden-ota` 版本都匹配的普通系统。任一项无法确认时停在离线检查。已启用 Gunyah 的机器必须使用配套的 EFI 和 BOOT.BIN 更新流程，禁止单独执行此命令。先设置并核对 `ELDEN_OTA_HOST` 为目标平板的 Wi-Fi SSH 别名，确认允许写入后再继续。
 
 ```bash
+[[ "$BOOT_BIN" == "$run/release/BOOT.BIN" && "$ELDEN_CONFIG" == "$run/usb3.toml" ]]
 sha256sum -c "$run/verified.sha256"
 ELDEN_CONFIG="$ELDEN_CONFIG" scripts/ota_push.sh --profile "$profile" \
     --host "${ELDEN_OTA_HOST:?请先核对平板 SSH 别名}" --boot-bin "$BOOT_BIN" --reboot
