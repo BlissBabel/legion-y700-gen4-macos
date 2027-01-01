@@ -692,7 +692,7 @@ struct TestEldenToolbox {
                 let found = EldenPluginDiscovery.discoverAll(builtinDir: gDir, adminDir: emptyDir, userDir: emptyDir)
                 totalBuiltinPacks += found.count
             }
-            precondition(totalBuiltinPacks == 31, "expected 31 bundled v2/v2.1 packs (13+3+3+5+3+4), got \(totalBuiltinPacks)")
+            precondition(totalBuiltinPacks == 32, "expected 32 bundled v2/v2.1 packs (14+3+3+5+3+4), got \(totalBuiltinPacks)")
         } else {
             assertionFailure("could not locate registry/plugins-v2.json from \(cwd.path)")
         }
