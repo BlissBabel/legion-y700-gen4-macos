@@ -299,7 +299,25 @@ def audit_initramfs_compliance(root: Path, *, require_public_aosp_testkey: bool 
 
 
 ELDEN_UI_SOURCE_FILES = ("lv_conf.h", "main.c", "ui.c", "ui.h")
+ELDEN_STAGED_FILES = (
+    "scripts/elden_boot_image.py",
+    "scripts/builder/elden-pack-prebuilt.py",
+    "scripts/builder/elden-pack-linux-prebuilt.py",
+    "scripts/elden-assemble-macos.py",
+    "scripts/elden_gpt_carve.py",
+    "scripts/elden_identity.py",
+    "scripts/elden_multiboot.py",
+    "scripts/elden_sensor_pack.py",
+    "scripts/elden-sign-boot.py",
+    "scripts/check_firmware_pins.py",
+    "scripts/verify_release.py",
+    "config/elden_config.toml",
+    "boards/elden/board.toml",
+    "boards/elden/gop.toml",
+    "boards/elden/modules.toml",
+)
 _SETUP_SCREEN_RE = re.compile(r'"screen"\s*:\s*"([a-z0-9_-]+)"')
+_UI_DRAW_SCREEN_RE = re.compile(r'strcmp\s*\(\s*s\s*,\s*"([a-z0-9_-]+)"\s*\)')
 _UI_STAMP_RE = re.compile(rb"ELDEN_UI_SRC_SHA256=([0-9a-f]{64}|untracked)")
 
 
@@ -321,6 +339,11 @@ def extract_setup_server_screens(setup_server_src: str) -> set[str]:
     return set(_SETUP_SCREEN_RE.findall(setup_server_src))
 
 
+def extract_ui_draw_screens(ui_c_src: str) -> set[str]:
+    """Extract screen identifiers explicitly handled in ui.c draw()."""
+    return set(_UI_DRAW_SCREEN_RE.findall(ui_c_src))
+
+
 def _extract_ui_stamp(ui_bytes: bytes) -> str | None:
     m = _UI_STAMP_RE.search(ui_bytes)
     return m.group(1).decode("ascii") if m else None
@@ -332,7 +355,7 @@ def audit_installer_ui_and_parity(
     elden_repo: Path | None = None,
     prebuilt_sums_path: Path | None = None,
 ) -> list[str]:
-    """Verify erhai-installer-ui matches setup_server screens, UI source hash, scripts, and prebuilt sums."""
+    """Verify erhai-installer-ui matches setup_server screens, UI source hash, runtime scripts/configs, and prebuilt sums."""
     errors: list[str] = []
     root = Path(root)
     ui_path = root / "opt/erhai/ui/erhai-installer-ui"
@@ -359,17 +382,27 @@ def audit_installer_ui_and_parity(
             )
 
     stamp = _extract_ui_stamp(ui_bytes)
-    if not stamp:
-        errors.append("UI_PARITY: erhai-installer-ui is missing ELDEN_UI_SRC_SHA256 build stamp (stale legacy binary)")
+    if not stamp or stamp == "untracked":
+        errors.append(
+            "UI_PARITY: erhai-installer-ui is missing a valid ELDEN_UI_SRC_SHA256 build stamp "
+            f"(got {stamp!r}; rebuild erhai-installer-ui)"
+        )
 
     if elden_repo is not None:
         elden_repo = Path(elden_repo)
-        expected_ui_sha = compute_elden_ui_source_sha256(elden_repo / "scripts/builder/elden-ui")
-        if stamp and stamp != expected_ui_sha:
+        ui_dir = elden_repo / "scripts/builder/elden-ui"
+        expected_ui_sha = compute_elden_ui_source_sha256(ui_dir)
+        if stamp and stamp != "untracked" and stamp != expected_ui_sha:
             errors.append(
                 f"UI_PARITY: ELDEN_UI_SRC_SHA256 mismatch (binary={stamp[:12]} vs repo={expected_ui_sha[:12]}); "
                 "rebuild erhai-installer-ui"
             )
+        ui_c_path = ui_dir / "ui.c"
+        if ui_c_path.is_file():
+            ui_draw_screens = extract_ui_draw_screens(ui_c_path.read_text(encoding="utf-8", errors="replace"))
+            missing_draw = sorted(set(screens) - ui_draw_screens)
+            for mname in missing_draw:
+                errors.append(f"UI_PARITY: scripts/builder/elden-ui/ui.c draw() missing strcmp(s, {mname!r}) handler")
         inst_src_dir = elden_repo / "scripts/installer"
         inst_dst_dir = root / "opt/erhai/elden/scripts/installer"
         if inst_src_dir.is_dir():
@@ -379,6 +412,32 @@ def audit_installer_ui_and_parity(
                     errors.append(f"SCRIPT_PARITY: missing scripts/installer/{sp.name} in initramfs")
                 elif sp.read_bytes() != dp.read_bytes():
                     errors.append(f"SCRIPT_PARITY: scripts/installer/{sp.name} differs from repo source")
+        elden_dst_root = root / "opt/erhai/elden"
+        for rel in ELDEN_STAGED_FILES:
+            sp = elden_repo / rel
+            if not sp.is_file():
+                continue
+            dp = elden_dst_root / rel
+            if not dp.is_file():
+                errors.append(f"SCRIPT_PARITY: missing {rel} in initramfs")
+            elif sp.read_bytes() != dp.read_bytes():
+                errors.append(f"SCRIPT_PARITY: {rel} differs from repo source")
+        mb_src_dir = elden_repo / "scripts/multiboot"
+        mb_dst_dir = elden_dst_root / "scripts/multiboot"
+        if mb_src_dir.is_dir():
+            for sp in sorted(mb_src_dir.rglob("*.py")):
+                if "__pycache__" in sp.parts:
+                    continue
+                rel_mb = sp.relative_to(elden_repo).as_posix()
+                dp = elden_dst_root / rel_mb
+                if not dp.is_file():
+                    errors.append(f"SCRIPT_PARITY: missing {rel_mb} in initramfs")
+                elif sp.read_bytes() != dp.read_bytes():
+                    errors.append(f"SCRIPT_PARITY: {rel_mb} differs from repo source")
+        init_dst = root / "init"
+        if init_dst.is_file():
+            if init_dst.read_text(encoding="utf-8", errors="replace") != generate_elden_init_script():
+                errors.append("SCRIPT_PARITY: /init differs from generate_elden_init_script()")
 
     if prebuilt_sums_path is not None:
         sums_src = Path(prebuilt_sums_path)
@@ -451,6 +510,93 @@ def verify_headless_ppm_nonblank(ppm_path: Path, *, min_content_ratio: float = 0
     return (ratio >= min_content_ratio, ratio)
 
 
+def build_qemu_ui_smoke_frames() -> list[tuple[str, dict, str]]:
+    """Return (filename, payload, expected_zh_label) tuples covering every installer screen + unknown fallback."""
+    status_online = {"wifi_ssid": "LabWiFi-5G", "wifi_ip": "10.0.0.42", "battery": 86, "charging": True}
+    status_offline = {"wifi_ssid": "", "wifi_ip": "", "battery": 86, "charging": True}
+    return [
+        ("01_welcome_fresh.ppm", {
+            "screen": "welcome", "version": "v1.1.1", "macos": "27.3 (26C62)", "status": status_offline,
+            "device": {"model": "TB322FC", "ram_gb": 16, "disk_gb": 512, "systems": ["android"],
+                       "battery": 86, "charging": True, "unlocked": False, "fw_ok": True, "fw_count": 14},
+            "installed": None, "modes": ["install", "deep-clean-install"],
+        }, "本机硬件与环境自检"),
+        ("02_welcome_installed.ppm", {
+            "screen": "welcome", "version": "v1.1.1", "macos": "27.3 (26C62)", "status": status_online,
+            "device": {"model": "TB322FC", "ram_gb": 16, "disk_gb": 512, "systems": ["android", "macos"],
+                       "battery": 86, "charging": True, "unlocked": False, "fw_ok": True, "fw_count": 14},
+            "installed": {"version": "existing", "layout": "android-macos"},
+            "modes": ["update", "reinstall-macos", "install", "deep-clean-install"],
+        }, "本机硬件与环境自检"),
+        ("03_layouts.ppm", {
+            "screen": "layouts", "status": status_online, "usable_gb": 448,
+            "options": [
+                {"id": "android-macos", "parts": [["android", 128], ["macos", 320]]},
+                {"id": "android-linux-macos", "parts": [["android", 128], ["linux", 96], ["macos", 224]]},
+                {"id": "macos", "parts": [["android", 1], ["macos", 447]]},
+            ],
+            "regions": ["zh_CN", "zh_TW", "en_US", "en_GB", "ja_JP", "ko_KR"],
+        }, "选择系统组合与空间分配比例"),
+        ("04_wifi.ppm", {
+            "screen": "wifi", "status": status_online,
+            "networks": [
+                {"ssid": "LabWiFi-5G", "signal": 4, "secure": True},
+                {"ssid": "Office-WiFi7", "signal": 3, "secure": True},
+                {"ssid": "GuestNet", "signal": 2, "secure": False},
+            ],
+            "scanning": False, "connected_ssid": "LabWiFi-5G", "connected_ip": "10.0.0.42",
+            "can_continue": True, "download_gib": 14.8,
+        }, "连接 Wi-Fi"),
+        ("05_account.ppm", {"screen": "account", "status": status_online, "error": None}, "macOS 管理员账户"),
+        ("06_diagnostics_unchecked.ppm", {"screen": "diagnostics", "status": status_online, "checked": False}, "分享本次安装诊断？"),
+        ("07_diagnostics_checked.ppm", {"screen": "diagnostics", "status": status_online, "checked": True}, "分享本次安装诊断？"),
+        ("08_confirm.ppm", {
+            "screen": "confirm", "status": status_online, "mode": "update", "sharing": True,
+            "erase": ["macos_boot"], "keep": ["android_system", "android_data", "macos_data"],
+            "sizes": [["android", 356], ["macos", 128]], "minutes": 2,
+        }, "确认开始操作"),
+        ("09_deep_clean.ppm", {
+            "screen": "confirm", "status": status_online, "mode": "deep-clean-install",
+            "erase": ["deep_clean_reset", "macos_boot"], "keep": ["android_system"],
+            "sizes": [["android", 128], ["linux", 96], ["macos", 224]], "minutes": 16,
+        }, "深度清理并全新安装"),
+        ("10_progress.ppm", {
+            "screen": "progress", "status": status_online, "mode": "install", "sharing": True,
+            "percent": 42, "stage_pct": 60, "eta_s": 420,
+            "detail": "正在下载并校验预构建组件 (60%)",
+            "steps": [
+                {"id": "check", "state": "done"},
+                {"id": "partition", "state": "done"},
+                {"id": "download", "state": "active"},
+                {"id": "assemble", "state": "pending"},
+                {"id": "boot", "state": "pending"},
+            ],
+        }, "正在安装 macOS"),
+        ("11_done.ppm", {
+            "screen": "done", "status": status_online, "mode": "install", "slot": "b",
+            "slot_warning": True, "reboot_s": 0,
+            "recovery_hint": "若新版 ZUXOS 原厂 Recovery 报 /metadata 格式化错误，可在已解锁环境下执行 fastboot -w。",
+        }, "操作已完成"),
+        ("12_error.ppm", {
+            "screen": "error", "status": status_online, "step": "download", "detail": "Connection timed out",
+        }, "未能完成当前操作"),
+        ("13_unknown_fallback.ppm", {
+            "screen": "synthetic_unknown_screen", "status": status_online,
+        }, "安装器界面版本不匹配"),
+    ]
+
+
+def verify_qemu_smoke_covers_server_screens(root: Path, frames: list[tuple[str, dict, str]] | None = None) -> list[str]:
+    """Return any screen names emitted by elden_setup_server.py that lack a QEMU UI smoke frame."""
+    srv_path = Path(root) / "opt/erhai/elden/scripts/installer/elden_setup_server.py"
+    if not srv_path.is_file():
+        return []
+    srv_screens = extract_setup_server_screens(srv_path.read_text(encoding="utf-8", errors="replace"))
+    smoke_frames = frames if frames is not None else build_qemu_ui_smoke_frames()
+    covered = {str(payload.get("screen", "")) for _fn, payload, _lbl in smoke_frames}
+    return sorted(srv_screens - covered)
+
+
 def run_qemu_ui_smoke(
     root: Path,
     qemu: Path,
@@ -459,10 +605,17 @@ def run_qemu_ui_smoke(
     env: dict[str, str] | None = None,
     expected_ui_src_sha256: str | None = None,
 ) -> list[str]:
-    """Run headless QEMU aarch64 UI smoke across ALL installer screens and reject blank frames."""
+    """Run headless QEMU aarch64 UI smoke across ALL installer screens, verify expected titles & reject blank frames."""
     root = Path(root)
     shots_dir = Path(shots_dir)
     shots_dir.mkdir(parents=True, exist_ok=True)
+    frames = build_qemu_ui_smoke_frames()
+    uncovered = verify_qemu_smoke_covers_server_screens(root, frames)
+    if uncovered:
+        raise RuntimeError(
+            f"UNCOVERED_SCREEN_IN_QEMU_SMOKE: elden_setup_server.py emits {uncovered}, "
+            "which are missing from build_qemu_ui_smoke_frames()"
+        )
     ui_bin = root / "opt/erhai/ui/erhai-installer-ui"
     font_file = root / "opt/erhai/ui/NotoSansCJKsc-Regular.otf"
     qenv = env or {
@@ -486,82 +639,14 @@ def run_qemu_ui_smoke(
             f"QEMU UI --version stamp mismatch: expected {expected_ui_src_sha256}, got {ver_out!r}"
         )
 
-    status_online = {"wifi_ssid": "LabWiFi-5G", "wifi_ip": "10.0.0.42", "battery": 86, "charging": True}
-    status_offline = {"wifi_ssid": "", "wifi_ip": "", "battery": 86, "charging": True}
-    frames = [
-        ("01_welcome_fresh.ppm", {
-            "screen": "welcome", "version": "v1.1.1", "macos": "27.3 (26C62)", "status": status_offline,
-            "device": {"model": "TB322FC", "ram_gb": 16, "disk_gb": 512, "systems": ["android"],
-                       "battery": 86, "charging": True, "unlocked": False, "fw_ok": True, "fw_count": 14},
-            "installed": None, "modes": ["install", "deep-clean-install"],
-        }),
-        ("02_welcome_installed.ppm", {
-            "screen": "welcome", "version": "v1.1.1", "macos": "27.3 (26C62)", "status": status_online,
-            "device": {"model": "TB322FC", "ram_gb": 16, "disk_gb": 512, "systems": ["android", "macos"],
-                       "battery": 86, "charging": True, "unlocked": False, "fw_ok": True, "fw_count": 14},
-            "installed": {"version": "existing", "layout": "android-macos"},
-            "modes": ["update", "reinstall-macos", "install", "deep-clean-install"],
-        }),
-        ("03_layouts.ppm", {
-            "screen": "layouts", "status": status_online, "usable_gb": 448,
-            "options": [
-                {"id": "android-macos", "parts": [["android", 128], ["macos", 320]]},
-                {"id": "android-linux-macos", "parts": [["android", 128], ["linux", 96], ["macos", 224]]},
-                {"id": "macos", "parts": [["android", 1], ["macos", 447]]},
-            ],
-            "regions": ["zh_CN", "zh_TW", "en_US", "en_GB", "ja_JP", "ko_KR"],
-        }),
-        ("04_wifi.ppm", {
-            "screen": "wifi", "status": status_online,
-            "networks": [
-                {"ssid": "LabWiFi-5G", "signal": 4, "secure": True},
-                {"ssid": "Office-WiFi7", "signal": 3, "secure": True},
-                {"ssid": "GuestNet", "signal": 2, "secure": False},
-            ],
-            "scanning": False, "connected_ssid": "LabWiFi-5G", "connected_ip": "10.0.0.42",
-            "can_continue": True, "download_gib": 14.8,
-        }),
-        ("05_account.ppm", {"screen": "account", "status": status_online, "error": None}),
-        ("06_diagnostics_unchecked.ppm", {"screen": "diagnostics", "status": status_online, "checked": False}),
-        ("07_diagnostics_checked.ppm", {"screen": "diagnostics", "status": status_online, "checked": True}),
-        ("08_confirm.ppm", {
-            "screen": "confirm", "status": status_online, "mode": "update", "sharing": True,
-            "erase": ["macos_boot"], "keep": ["android_system", "android_data", "macos_data"],
-            "sizes": [["android", 356], ["macos", 128]], "minutes": 2,
-        }),
-        ("09_deep_clean.ppm", {
-            "screen": "confirm", "status": status_online, "mode": "deep-clean-install",
-            "erase": ["deep_clean_reset", "macos_boot"], "keep": ["android_system"],
-            "sizes": [["android", 128], ["linux", 96], ["macos", 224]], "minutes": 16,
-        }),
-        ("10_progress.ppm", {
-            "screen": "progress", "status": status_online, "mode": "install", "sharing": True,
-            "percent": 42, "stage_pct": 60, "eta_s": 420,
-            "detail": "正在下载并校验预构建组件 (60%)",
-            "steps": [
-                {"id": "check", "state": "done"},
-                {"id": "partition", "state": "done"},
-                {"id": "download", "state": "active"},
-                {"id": "assemble", "state": "pending"},
-                {"id": "boot", "state": "pending"},
-            ],
-        }),
-        ("11_done.ppm", {
-            "screen": "done", "status": status_online, "mode": "install", "slot": "b",
-            "slot_warning": True, "reboot_s": 0,
-            "recovery_hint": "若新版 ZUXOS 原厂 Recovery 报 /metadata 格式化错误，可在已解锁环境下执行 fastboot -w。",
-        }),
-        ("12_error.ppm", {
-            "screen": "error", "status": status_online, "step": "download", "detail": "Connection timed out",
-        }),
-        ("13_unknown_fallback.ppm", {
-            "screen": "synthetic_unknown_screen", "status": status_online,
-        }),
-    ]
     ui_script_lines: list[str] = []
-    for fname, payload in frames:
+    for fname, payload, expected_label in frames:
         ui_script_lines.append(json.dumps(payload, ensure_ascii=False))
         ui_script_lines.append(json.dumps({"shot": str(shots_dir / fname)}))
+        # Assert via headless ui_locate() that the expected non-clickable title actually rendered
+        # (prevents build_unknown_screen() amber fallback from masking a missing screen handler).
+        if expected_label:
+            ui_script_lines.append(json.dumps({"tap": expected_label}, ensure_ascii=False))
     ui_script = "\n".join(ui_script_lines) + "\n"
 
     p = subprocess.run(
@@ -577,7 +662,7 @@ def run_qemu_ui_smoke(
         raise RuntimeError(f"QEMU UI smoke failed: rc={p.returncode}\n{(p.stdout + p.stderr)[-800:]}")
 
     emitted: list[str] = []
-    for fname, _payload in frames:
+    for fname, _payload, _expected_label in frames:
         p_ppm = shots_dir / fname
         if not p_ppm.is_file() or not p_ppm.read_bytes().startswith(b"P6\n3040 1904\n"):
             raise RuntimeError(f"Headless 3040x1904 UI screenshot missing/invalid: {p_ppm}")
@@ -609,8 +694,10 @@ def _parse_newc_cpio_to_dir(cpio_data: bytes, out_dir: Path) -> None:
         pos = (pos + filesize + 3) & ~3
         if not name or name in (".", "./"):
             continue
-        rel = name.lstrip("./") if name.startswith("./") else name
-        if rel.startswith("/") or ".." in Path(rel).parts:
+        rel = name
+        while rel.startswith("./"):
+            rel = rel[2:]
+        if not rel or rel.startswith("/") or ".." in Path(rel).parts:
             continue
         dst = (out_dir / rel).resolve()
         try:
@@ -639,7 +726,7 @@ def _extract_installer_initramfs_cpio(img_path: Path) -> tuple[str, bytes]:
     header_version = struct.unpack_from("<I", raw, 40)[0]
     if header_version == 2:
         ksize, _, rsize = struct.unpack_from("<III", raw, 8)
-        pg = 4096
+        pg = struct.unpack_from("<I", raw, 36)[0] or 4096
         roff = pg + ((ksize + pg - 1) // pg) * pg
         rd = raw[roff : roff + rsize]
         return "v2", lzma.decompress(rd)
@@ -1237,6 +1324,27 @@ def stage_installer_modules(root: Path, elden_repo: Path) -> None:
         shutil.copy2(path, dest / path.name)
 
 
+def stage_elden_runtime_files(root: Path, elden_repo: Path) -> None:
+    """Stage all TB322FC installer scripts, multiboot package, and board/config TOMLs into opt/erhai/elden/."""
+    root = Path(root)
+    elden_repo = Path(elden_repo)
+    stage_installer_modules(root, elden_repo)
+    for rel in ELDEN_STAGED_FILES:
+        src = elden_repo / rel
+        if src.is_file():
+            dst = root / "opt/erhai/elden" / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+    mb_src = elden_repo / "scripts/multiboot"
+    if mb_src.is_dir():
+        shutil.copytree(
+            mb_src,
+            root / "opt/erhai/elden/scripts/multiboot",
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            dirs_exist_ok=True,
+        )
+
+
 def stage_assembly_sources(root: Path, up_repo: Path, elden_repo: Path) -> None:
     # Minimal upstream pure-Python assembly scripts (no firmware/vendor!)
     for rel in (
@@ -1584,37 +1692,7 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
         shutil.copy2(ko, root / "lib/modules" / ko.name)
 
     # 8. Stage TB322FC installer engine + multiboot toolkit + configs + upstream pure-Python assembly sources (ZERO vendor FW!)
-    stage_installer_modules(root, elden_repo)
-    for rel in (
-        "scripts/builder/elden-pack-prebuilt.py",
-        "scripts/builder/elden-pack-linux-prebuilt.py",
-        "scripts/elden-assemble-macos.py",
-        "scripts/elden_gpt_carve.py",
-        "scripts/elden_identity.py",
-        "scripts/elden_multiboot.py",
-        "scripts/elden_sensor_pack.py",
-        "scripts/elden-sign-boot.py",
-        "scripts/check_firmware_pins.py",
-        "scripts/verify_release.py",
-        "config/elden_config.toml",
-        "boards/elden/board.toml",
-        "boards/elden/gop.toml",
-        "boards/elden/modules.toml",
-    ):
-        src = elden_repo / rel
-        if src.is_file():
-            dst = root / "opt/erhai/elden" / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-    # Stage full scripts/multiboot package (gpt_planner, menu_builder, boot_hook_elden, linux_packager, os_catalog)
-    mb_src = elden_repo / "scripts/multiboot"
-    if mb_src.is_dir():
-        shutil.copytree(
-            mb_src,
-            root / "opt/erhai/elden/scripts/multiboot",
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-            dirs_exist_ok=True,
-        )
+    stage_elden_runtime_files(root, elden_repo)
     # Always stage verified public AOSP testkey (SHA-1 2597c218...) for Route 1 locked-BL boot_{a,b} signing.
     # Defaults to <elden-repo>/keys/aosp_testkey_rsa4096.pem when --aosp-testkey is omitted.
     stage_public_aosp_testkey(root, elden_repo, options.get("aosp_testkey"))

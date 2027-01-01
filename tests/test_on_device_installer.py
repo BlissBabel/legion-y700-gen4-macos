@@ -3529,7 +3529,7 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             ui_dst = root / "opt/erhai/ui/erhai-installer-ui"
             ui_dst.parent.mkdir(parents=True, exist_ok=True)
             ui_dst.write_bytes(ui_blob)
-            BLD.stage_installer_modules(root, REPO_ROOT)
+            BLD.stage_elden_runtime_files(root, REPO_ROOT)
             BLD.stage_public_aosp_testkey(root, REPO_ROOT)
             pb_dst = root / "opt/erhai/prebuilt.sha256"
             pb_dst.parent.mkdir(parents=True, exist_ok=True)
@@ -3574,6 +3574,56 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             _make_valid_root(wrong_root, ui_blob=wrong_stamp_ui, sums_text=sums_txt)
             errs_w = BLD.audit_installer_ui_and_parity(wrong_root, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file)
             self.assertTrue(any("mismatch" in e for e in errs_w), errs_w)
+
+            # untracked stamp MUST be rejected even when elden_repo=None
+            untracked_ui = (
+                b"\x7fELF\x00"
+                + b"".join(s.encode("ascii") + b"\x00" for s in sorted(screens))
+                + b"ELDEN_UI_SRC_SHA256=untracked\x00"
+            )
+            untracked_root = td_p / "untracked"
+            _make_valid_root(untracked_root, ui_blob=untracked_ui, sums_text=sums_txt)
+            errs_u = BLD.audit_installer_ui_and_parity(untracked_root, elden_repo=None)
+            self.assertTrue(any("untracked" in e for e in errs_u), errs_u)
+
+            # Expanded SCRIPT_PARITY: stale helper, multiboot module, board config, and /init MUST fail
+            drift_root = td_p / "drift"
+            _make_valid_root(drift_root, ui_blob=valid_ui, sums_text=sums_txt)
+            (drift_root / "opt/erhai/elden/scripts/elden-assemble-macos.py").write_text("# stale\n", encoding="utf-8")
+            (drift_root / "opt/erhai/elden/scripts/multiboot/gpt_planner.py").write_text("# stale\n", encoding="utf-8")
+            (drift_root / "opt/erhai/elden/boards/elden/board.toml").write_text("# stale\n", encoding="utf-8")
+            (drift_root / "init").write_text("#!/bin/sh\necho stale\n", encoding="utf-8")
+            errs_d = BLD.audit_installer_ui_and_parity(drift_root, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file)
+            self.assertTrue(any("scripts/elden-assemble-macos.py" in e for e in errs_d), errs_d)
+            self.assertTrue(any("scripts/multiboot/gpt_planner.py" in e for e in errs_d), errs_d)
+            self.assertTrue(any("boards/elden/board.toml" in e for e in errs_d), errs_d)
+            self.assertTrue(any("/init differs" in e for e in errs_d), errs_d)
+
+            # QEMU smoke screen coverage + non-fallback title assertions
+            self.assertEqual(BLD.verify_qemu_smoke_covers_server_screens(good_root), [])
+            smoke_frames = BLD.build_qemu_ui_smoke_frames()
+            self.assertTrue(all(lbl for _fn, _payload, lbl in smoke_frames))
+            self.assertEqual(smoke_frames[-1][2], "安装器界面版本不匹配")
+            self.assertTrue(all(lbl != "安装器界面版本不匹配" for _fn, _payload, lbl in smoke_frames[:-1]))
+            extra_srv_root = td_p / "extra_srv"
+            _make_valid_root(extra_srv_root, ui_blob=valid_ui, sums_text=sums_txt)
+            srv_copy = extra_srv_root / "opt/erhai/elden/scripts/installer/elden_setup_server.py"
+            srv_copy.write_text(srv_copy.read_text(encoding="utf-8") + '\n# {"screen": "brand_new_screen"}\n', encoding="utf-8")
+            self.assertEqual(BLD.verify_qemu_smoke_covers_server_screens(extra_srv_root), ["brand_new_screen"])
+            with self.assertRaisesRegex(RuntimeError, "UNCOVERED_SCREEN_IN_QEMU_SMOKE"):
+                BLD.run_qemu_ui_smoke(extra_srv_root, Path("/bin/false"), td_p / "shots")
+
+            # _parse_newc_cpio_to_dir MUST preserve leading dots on dotfiles (./.hidden -> .hidden)
+            dot_src = td_p / "dot_src"
+            dot_src.mkdir()
+            (dot_src / ".hidden_marker").write_text("ok\n", encoding="utf-8")
+            dot_cpio = td_p / "dot.cpio"
+            BLD.write_newc_cpio(dot_src, dot_cpio)
+            dot_out = td_p / "dot_out"
+            dot_out.mkdir()
+            BLD._parse_newc_cpio_to_dir(dot_cpio.read_bytes(), dot_out)
+            self.assertTrue((dot_out / ".hidden_marker").is_file())
+            self.assertFalse((dot_out / "hidden_marker").exists())
 
             # Verify PPM non-blank detector: header/footer only (blank center) MUST fail
             w, h = 3040, 1904
@@ -3761,7 +3811,7 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
                 + b"".join(s.encode("ascii") + b"\x00" for s in sorted(screens))
                 + f"ELDEN_UI_SRC_SHA256={src_sha}\x00".encode("ascii")
             )
-            BLD.stage_installer_modules(td_p, REPO_ROOT)
+            BLD.stage_elden_runtime_files(td_p, REPO_ROOT)
             bin_net = td_p / "bin/erhai-net"
             bin_net.parent.mkdir(parents=True, exist_ok=True)
             bin_net.write_text(upstream_net, encoding="utf-8")
