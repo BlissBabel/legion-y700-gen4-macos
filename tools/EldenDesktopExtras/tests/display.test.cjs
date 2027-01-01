@@ -31,15 +31,15 @@ function environment() {
     return vm.createContext({ $, ObjC, host, Ref: () => [] })
 }
 
-test('only the running display controller can block layout and HiDPI transactions', () => {
+function displayPanel() {
     const ctx = environment()
     vm.runInContext(source('Display') + '\n' + source('layout'), ctx)
-    const state = { display: 2, panel: 1, mode: 'extend' }
-    let begins = 0
+    ctx.state = { display: 2, panel: 1, mode: 'extend' }
+    ctx.begins = 0
     ctx.$.CGDisplayIsOnline = () => true
-    ctx.$.CGBeginDisplayConfiguration = () => { begins++; return 0 }
+    ctx.$.CGBeginDisplayConfiguration = () => { ctx.begins++; return 0 }
     ctx.$.CGSConfigureDisplayMode = ctx.$.CGCompleteDisplayConfiguration = () => 0
-    ctx.screens = () => state
+    ctx.screens = () => ctx.state
     ctx.rememberedPanel = () => 0
     ctx.rgba = () => 0
     ctx.layoutItems = ctx.layoutModes.map(() => ({ button: {}, plate: {}, icon: {}, text: {} }))
@@ -49,21 +49,24 @@ test('only the running display controller can block layout and HiDPI transaction
     ctx.hdLine = {}
     ctx.externalScreen = () => ({ pixels: 3840, lines: 2160 })
     ctx.matchingMode = () => 1
+    return ctx
+}
+
+test('only the running display controller can block layout and HiDPI transactions', () => {
+    const ctx = displayPanel()
     for (const name of ['EldenCenter', 'EldenStatus']) {
         ctx.host.name = name
         for (const mode of [1, 2]) {
             ctx.host.mode = mode
-            ctx.layoutTrial = { mode: 'only' }
             ctx.layoutRefresh()
-            assert.equal(ctx.layoutTrial, null)
             assert.ok(ctx.layoutItems.every(item => !item.button.enabled))
             assert.equal(ctx.hdSwitch.enabled, false)
             assert.ok(ctx.layoutStatus.stringValue.includes(name))
-            assert.throws(() => ctx.layoutChange(state, 'only'), /双屏/)
+            assert.throws(() => ctx.layoutChange(ctx.state, 'only'), /双屏/)
             assert.throws(() => ctx.setExternalMode(2, 1), /双屏/)
         }
     }
-    assert.equal(begins, 0)
+    assert.equal(ctx.begins, 0)
     ctx.host.running = false
     ctx.layoutRefresh()
     assert.ok(ctx.layoutItems.every(item => item.button.enabled))
@@ -71,7 +74,47 @@ test('only the running display controller can block layout and HiDPI transaction
     ctx.host.running = true
     ctx.host.mode = 0
     ctx.setExternalMode(2, 1)
-    assert.equal(begins, 1)
+    assert.equal(ctx.begins, 1)
+})
+
+test('a brief takeover cannot leave an older timer racing a new layout', () => {
+    const ctx = displayPanel()
+    const guard = { isRunning: true }
+    ctx.state.mode = 'mirror'
+    ctx.layoutTrial = { guard, mode: 'mirror', display: 2, token: 'A', expiry: Date.now() + 15000 }
+    ctx.host.mode = 2
+    ctx.layoutRefresh()
+    ctx.host.mode = 0
+    ctx.layoutRefresh()
+    assert.ok(ctx.layoutItems.every(item => !item.button.enabled))
+    assert.equal(ctx.hdSwitch.enabled, false)
+    ctx.chooseLayout({ tag: 2 })
+    assert.equal(ctx.layoutTrial.token, 'A')
+    ctx.state.mode = 'extend'
+    ctx.layoutTrial.expiry = Date.now() - 1000
+    ctx.layoutRefresh()
+    assert.ok(ctx.layoutItems.every(item => !item.button.enabled))
+    guard.isRunning = false
+    ctx.layoutRefresh()
+    assert.equal(ctx.layoutTrial, null)
+    assert.ok(ctx.layoutItems.every(item => item.button.enabled))
+    assert.equal(ctx.hdSwitch.enabled, true)
+
+    const writes = []
+    ctx.$ = Object.assign(() => ({
+        writeToFileAtomicallyEncodingError(file) { writes.push(file); return true }
+    }), ctx.$)
+    ctx.$.NSUUID = { UUID: { UUIDString: 'B' } }
+    ctx.$.NSTask = { alloc: { init: { isRunning: true } } }
+    ctx.$.NSFileHandle = {}
+    ctx.desktopSnapshot = () => null
+    ctx.layoutChange = (state, mode) => { state.mode = mode }
+    ctx.chooseLayout({ tag: 2 })
+    assert.equal(ctx.layoutTrial.token, 'B')
+    ctx.chooseLayout({ tag: 2 })
+    assert.equal(ctx.layoutTrial, null)
+    assert.equal(ctx.state.mode, 'only')
+    assert.ok(writes.some(file => file.endsWith('keep-B')))
 })
 
 function runGuard({ connected, active, mirror, owner, confirmed, wanted }) {
