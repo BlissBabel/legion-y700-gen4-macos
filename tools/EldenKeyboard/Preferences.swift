@@ -593,23 +593,30 @@ struct Preferences: Codable, Equatable {
 }
 
 @MainActor final class KeyboardState: ObservableObject {
-    private static func loadPreferences() -> Preferences {
-        var p = savedPreferences()
-        p.migrateToolbar()
-        p.addStarterKeys()
-        return p
+    nonisolated static func loadPreferences(from defaults: UserDefaults = kEldenKeyboardDefaults) -> Preferences {
+        var loaded = savedPreferences(from: defaults)
+        loaded.migrateToolbar()
+        loaded.addStarterKeys()
+        return loaded
     }
-    private static func savedPreferences() -> Preferences {
-        let defaults = kEldenKeyboardDefaults
+    private nonisolated static func savedPreferences(from defaults: UserDefaults) -> Preferences {
+        var loaded: Preferences
         if let data = defaults.data(forKey: "Typing.v2"),
-           let prefs = try? JSONDecoder().decode(Preferences.self, from: data) { return prefs }
-        guard let data = defaults.data(forKey: "Typing.v1"),
-              var old = try? JSONDecoder().decode(Preferences.self, from: data) else { return Preferences() }
-        // Move only the unchanged default toolbar. Preserve a user's pinned actions.
-        if old.order == Preferences.legacyTools && old.hidden == Preferences.oldHidden {
-            old.hidden = Preferences().hidden
+           let prefs = try? JSONDecoder().decode(Preferences.self, from: data) {
+            loaded = prefs
+        } else if let data = defaults.data(forKey: "Typing.v1"),
+                  var old = try? JSONDecoder().decode(Preferences.self, from: data) {
+            if old.order == Preferences.legacyTools && old.hidden == Preferences.oldHidden {
+                old.hidden = Preferences().hidden
+            }
+            loaded = old
+        } else {
+            loaded = Preferences()
         }
-        return old
+        if let externalAuto = defaults.object(forKey: "AutoShowOnFocus") as? Bool {
+            loaded.auto = externalAuto
+        }
+        return loaded
     }
     // A preview has its own output and does not persist layout changes.
     @Published var previewText: String?
