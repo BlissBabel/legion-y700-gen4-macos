@@ -282,6 +282,410 @@ def audit_initramfs_compliance(root: Path, *, require_public_aosp_testkey: bool 
     return errors
 
 
+ELDEN_UI_SOURCE_FILES = ("lv_conf.h", "main.c", "ui.c", "ui.h")
+_SETUP_SCREEN_RE = re.compile(r'"screen"\s*:\s*"([a-z0-9_-]+)"')
+_UI_STAMP_RE = re.compile(rb"ELDEN_UI_SRC_SHA256=([0-9a-f]{64}|untracked)")
+
+
+def compute_elden_ui_source_sha256(ui_dir: Path) -> str:
+    """Return deterministic SHA-256 digest over the elden-ui C/H sources."""
+    ui_dir = Path(ui_dir)
+    h = hashlib.sha256()
+    for fname in sorted(ELDEN_UI_SOURCE_FILES):
+        fp = ui_dir / fname
+        if not fp.is_file():
+            raise FileNotFoundError(f"Missing elden-ui source file: {fp}")
+        raw = fp.read_bytes()
+        h.update(fname.encode("ascii") + b"\x00" + str(len(raw)).encode("ascii") + b"\x00" + raw + b"\x00")
+    return h.hexdigest()
+
+
+def extract_setup_server_screens(setup_server_src: str) -> set[str]:
+    """Extract all screen identifiers emitted by elden_setup_server.py."""
+    return set(_SETUP_SCREEN_RE.findall(setup_server_src))
+
+
+def _extract_ui_stamp(ui_bytes: bytes) -> str | None:
+    m = _UI_STAMP_RE.search(ui_bytes)
+    return m.group(1).decode("ascii") if m else None
+
+
+def audit_installer_ui_and_parity(
+    root: Path,
+    *,
+    elden_repo: Path | None = None,
+    prebuilt_sums_path: Path | None = None,
+) -> list[str]:
+    """Verify erhai-installer-ui matches setup_server screens, UI source hash, scripts, and prebuilt sums."""
+    errors: list[str] = []
+    root = Path(root)
+    ui_path = root / "opt/erhai/ui/erhai-installer-ui"
+    srv_path = root / "opt/erhai/elden/scripts/installer/elden_setup_server.py"
+
+    if not ui_path.is_file():
+        return [f"UI_PARITY: missing {ui_path.relative_to(root)}"]
+    ui_bytes = ui_path.read_bytes()
+    if not ui_bytes.startswith(b"\x7fELF"):
+        errors.append("UI_PARITY: opt/erhai/ui/erhai-installer-ui is not an ELF binary")
+    if not srv_path.is_file():
+        return errors + [f"UI_PARITY: missing {srv_path.relative_to(root)}"]
+
+    srv_src = srv_path.read_text(encoding="utf-8", errors="replace")
+    screens = sorted(extract_setup_server_screens(srv_src))
+    if not screens:
+        errors.append("UI_PARITY: extracted 0 screen names from elden_setup_server.py")
+    for name in screens:
+        needle = name.encode("ascii") + b"\x00"
+        if needle not in ui_bytes:
+            errors.append(
+                f"UI_PARITY: erhai-installer-ui binary is missing screen handler string {name!r} "
+                "(rebuild erhai-installer-ui from latest scripts/builder/elden-ui/)"
+            )
+
+    stamp = _extract_ui_stamp(ui_bytes)
+    if not stamp:
+        errors.append("UI_PARITY: erhai-installer-ui is missing ELDEN_UI_SRC_SHA256 build stamp (stale legacy binary)")
+
+    if elden_repo is not None:
+        elden_repo = Path(elden_repo)
+        expected_ui_sha = compute_elden_ui_source_sha256(elden_repo / "scripts/builder/elden-ui")
+        if stamp and stamp != expected_ui_sha:
+            errors.append(
+                f"UI_PARITY: ELDEN_UI_SRC_SHA256 mismatch (binary={stamp[:12]} vs repo={expected_ui_sha[:12]}); "
+                "rebuild erhai-installer-ui"
+            )
+        inst_src_dir = elden_repo / "scripts/installer"
+        inst_dst_dir = root / "opt/erhai/elden/scripts/installer"
+        if inst_src_dir.is_dir():
+            for sp in sorted(inst_src_dir.glob("elden_*.py")):
+                dp = inst_dst_dir / sp.name
+                if not dp.is_file():
+                    errors.append(f"SCRIPT_PARITY: missing scripts/installer/{sp.name} in initramfs")
+                elif sp.read_bytes() != dp.read_bytes():
+                    errors.append(f"SCRIPT_PARITY: scripts/installer/{sp.name} differs from repo source")
+
+    if prebuilt_sums_path is not None:
+        sums_src = Path(prebuilt_sums_path)
+        sums_dst = root / "opt/erhai/prebuilt.sha256"
+        if not sums_src.is_file():
+            errors.append(f"PREBUILT_PARITY: missing expected prebuilt sums file: {sums_src}")
+        elif not sums_dst.is_file():
+            errors.append("PREBUILT_PARITY: missing opt/erhai/prebuilt.sha256 in initramfs")
+        elif sums_dst.read_text(encoding="utf-8", errors="replace").strip() != sums_src.read_text(encoding="utf-8", errors="replace").strip():
+            errors.append("PREBUILT_PARITY: opt/erhai/prebuilt.sha256 does not match expected PREBUILT-SHA256SUMS")
+
+    return errors
+
+
+def verify_headless_ppm_nonblank(ppm_path: Path, *, min_content_ratio: float = 0.005) -> tuple[bool, float]:
+    """Verify a 3040x1904 P6 PPM screenshot has visible content between header and footer (y=140..1820)."""
+    raw = Path(ppm_path).read_bytes()
+    header_end = 0
+    tokens = []
+    pos = 0
+    while len(tokens) < 4 and pos < len(raw):
+        while pos < len(raw) and raw[pos] in b" \t\r\n":
+            pos += 1
+        if pos < len(raw) and raw[pos] == ord("#"):
+            while pos < len(raw) and raw[pos] != ord("\n"):
+                pos += 1
+            continue
+        start = pos
+        while pos < len(raw) and raw[pos] not in b" \t\r\n":
+            pos += 1
+        tokens.append(raw[start:pos])
+    if len(tokens) < 4 or tokens[0] != b"P6":
+        raise ValueError(f"Invalid P6 PPM header in {ppm_path}")
+    w, h, maxval = int(tokens[1]), int(tokens[2]), int(tokens[3])
+    if maxval != 255:
+        raise ValueError(f"Unsupported PPM maxval {maxval} in {ppm_path}")
+    header_end = pos + 1
+    expected_bytes = w * h * 3
+    if len(raw) - header_end < expected_bytes:
+        raise ValueError(f"Truncated PPM pixel payload in {ppm_path}")
+
+    bg_r, bg_g, bg_b = 0x0B, 0x0D, 0x12
+    y0 = min(140, h)
+    y1 = min(1820, h)
+    step = 4
+    total = 0
+    nonbg = 0
+    row_stride = w * 3
+    for y in range(y0, y1, step):
+        row_off = header_end + y * row_stride
+        for x in range(0, w, step):
+            idx = row_off + x * 3
+            if (
+                abs(raw[idx] - bg_r) > 6
+                or abs(raw[idx + 1] - bg_g) > 6
+                or abs(raw[idx + 2] - bg_b) > 6
+            ):
+                nonbg += 1
+            total += 1
+    ratio = (nonbg / total) if total else 0.0
+    return (ratio >= min_content_ratio, ratio)
+
+
+def run_qemu_ui_smoke(
+    root: Path,
+    qemu: Path,
+    shots_dir: Path,
+    *,
+    env: dict[str, str] | None = None,
+    expected_ui_src_sha256: str | None = None,
+) -> list[str]:
+    """Run headless QEMU aarch64 UI smoke across ALL installer screens and reject blank frames."""
+    root = Path(root)
+    shots_dir = Path(shots_dir)
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    ui_bin = root / "opt/erhai/ui/erhai-installer-ui"
+    font_file = root / "opt/erhai/ui/NotoSansCJKsc-Regular.otf"
+    qenv = env or {
+        "PATH": "/bin:/usr/bin:/usr/sbin:/sbin",
+        "LC_ALL": "C.UTF-8",
+    }
+
+    ver_p = subprocess.run(
+        [str(qemu), "-L", str(root), str(ui_bin), "--version"],
+        env=qenv,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=120,
+    )
+    ver_out = (ver_p.stdout + ver_p.stderr).strip()
+    if ver_p.returncode != 0 or "ELDEN_UI_SRC_SHA256=" not in ver_out:
+        raise RuntimeError(f"QEMU UI --version failed: rc={ver_p.returncode}, out={ver_out!r}")
+    if expected_ui_src_sha256 and f"ELDEN_UI_SRC_SHA256={expected_ui_src_sha256}" not in ver_out:
+        raise RuntimeError(
+            f"QEMU UI --version stamp mismatch: expected {expected_ui_src_sha256}, got {ver_out!r}"
+        )
+
+    status_online = {"wifi_ssid": "LabWiFi-5G", "wifi_ip": "10.0.0.42", "battery": 86, "charging": True}
+    status_offline = {"wifi_ssid": "", "wifi_ip": "", "battery": 86, "charging": True}
+    frames = [
+        ("01_welcome_fresh.ppm", {
+            "screen": "welcome", "version": "v1.1.1", "macos": "27.3 (26C62)", "status": status_offline,
+            "device": {"model": "TB322FC", "ram_gb": 16, "disk_gb": 512, "systems": ["android"],
+                       "battery": 86, "charging": True, "unlocked": False, "fw_ok": True, "fw_count": 14},
+            "installed": None, "modes": ["install", "deep-clean-install"],
+        }),
+        ("02_welcome_installed.ppm", {
+            "screen": "welcome", "version": "v1.1.1", "macos": "27.3 (26C62)", "status": status_online,
+            "device": {"model": "TB322FC", "ram_gb": 16, "disk_gb": 512, "systems": ["android", "macos"],
+                       "battery": 86, "charging": True, "unlocked": False, "fw_ok": True, "fw_count": 14},
+            "installed": {"version": "existing", "layout": "android-macos"},
+            "modes": ["update", "reinstall-macos", "install", "deep-clean-install"],
+        }),
+        ("03_layouts.ppm", {
+            "screen": "layouts", "status": status_online, "usable_gb": 448,
+            "options": [
+                {"id": "android-macos", "parts": [["android", 128], ["macos", 320]]},
+                {"id": "android-linux-macos", "parts": [["android", 128], ["linux", 96], ["macos", 224]]},
+                {"id": "macos", "parts": [["android", 1], ["macos", 447]]},
+            ],
+            "regions": ["zh_CN", "zh_TW", "en_US", "en_GB", "ja_JP", "ko_KR"],
+        }),
+        ("04_wifi.ppm", {
+            "screen": "wifi", "status": status_online,
+            "networks": [
+                {"ssid": "LabWiFi-5G", "signal": 4, "secure": True},
+                {"ssid": "Office-WiFi7", "signal": 3, "secure": True},
+                {"ssid": "GuestNet", "signal": 2, "secure": False},
+            ],
+            "scanning": False, "connected_ssid": "LabWiFi-5G", "connected_ip": "10.0.0.42",
+            "can_continue": True, "download_gib": 14.8,
+        }),
+        ("05_account.ppm", {"screen": "account", "status": status_online, "error": None}),
+        ("06_diagnostics_unchecked.ppm", {"screen": "diagnostics", "status": status_online, "checked": False}),
+        ("07_diagnostics_checked.ppm", {"screen": "diagnostics", "status": status_online, "checked": True}),
+        ("08_confirm.ppm", {
+            "screen": "confirm", "status": status_online, "mode": "update", "sharing": True,
+            "erase": ["macos_boot"], "keep": ["android_system", "android_data", "macos_data"],
+            "sizes": [["android", 356], ["macos", 128]], "minutes": 2,
+        }),
+        ("09_deep_clean.ppm", {
+            "screen": "confirm", "status": status_online, "mode": "deep-clean-install",
+            "erase": ["deep_clean_reset", "macos_boot"], "keep": ["android_system"],
+            "sizes": [["android", 128], ["linux", 96], ["macos", 224]], "minutes": 16,
+        }),
+        ("10_progress.ppm", {
+            "screen": "progress", "status": status_online, "mode": "install", "sharing": True,
+            "percent": 42, "stage_pct": 60, "eta_s": 420,
+            "detail": "正在下载并校验预构建组件 (60%)",
+            "steps": [
+                {"id": "check", "state": "done"},
+                {"id": "partition", "state": "done"},
+                {"id": "download", "state": "active"},
+                {"id": "assemble", "state": "pending"},
+                {"id": "boot", "state": "pending"},
+            ],
+        }),
+        ("11_done.ppm", {
+            "screen": "done", "status": status_online, "mode": "install", "slot": "b",
+            "slot_warning": True, "reboot_s": 0,
+            "recovery_hint": "若新版 ZUXOS 原厂 Recovery 报 /metadata 格式化错误，可在已解锁环境下执行 fastboot -w。",
+        }),
+        ("12_error.ppm", {
+            "screen": "error", "status": status_online, "step": "download", "detail": "Connection timed out",
+        }),
+        ("13_unknown_fallback.ppm", {
+            "screen": "synthetic_unknown_screen", "status": status_online,
+        }),
+    ]
+    ui_script_lines: list[str] = []
+    for fname, payload in frames:
+        ui_script_lines.append(json.dumps(payload, ensure_ascii=False))
+        ui_script_lines.append(json.dumps({"shot": str(shots_dir / fname)}))
+    ui_script = "\n".join(ui_script_lines) + "\n"
+
+    p = subprocess.run(
+        [str(qemu), "-L", str(root), str(ui_bin), "--headless", "--lang", "zh", "--font", str(font_file)],
+        env=qenv,
+        input=ui_script,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=600,
+    )
+    if p.returncode != 0:
+        raise RuntimeError(f"QEMU UI smoke failed: rc={p.returncode}\n{(p.stdout + p.stderr)[-800:]}")
+
+    emitted: list[str] = []
+    for fname, _payload in frames:
+        p_ppm = shots_dir / fname
+        if not p_ppm.is_file() or not p_ppm.read_bytes().startswith(b"P6\n3040 1904\n"):
+            raise RuntimeError(f"Headless 3040x1904 UI screenshot missing/invalid: {p_ppm}")
+        ok, ratio = verify_headless_ppm_nonblank(p_ppm)
+        if not ok:
+            raise RuntimeError(
+                f"BLANK_SCREEN_DETECTED: {fname} content region (y=140..1820) has only {ratio:.5f} non-background pixels (< 0.005)"
+            )
+        emitted.append(fname)
+    return emitted
+
+
+def _parse_newc_cpio_to_dir(cpio_data: bytes, out_dir: Path) -> None:
+    """Extract a POSIX SVR4 newc cpio archive into out_dir (safe relative paths only)."""
+    pos = 0
+    out_resolved = out_dir.resolve()
+    while pos + 110 <= len(cpio_data):
+        if cpio_data[pos : pos + 6] != b"070701":
+            break
+        mode = int(cpio_data[pos + 14 : pos + 22], 16)
+        filesize = int(cpio_data[pos + 54 : pos + 62], 16)
+        namesize = int(cpio_data[pos + 94 : pos + 102], 16)
+        name_raw = cpio_data[pos + 110 : pos + 110 + namesize]
+        name = name_raw.rstrip(b"\x00").decode("utf-8", errors="replace")
+        pos = (pos + 110 + namesize + 3) & ~3
+        if name == "TRAILER!!!":
+            break
+        data = cpio_data[pos : pos + filesize]
+        pos = (pos + filesize + 3) & ~3
+        if not name or name in (".", "./"):
+            continue
+        rel = name.lstrip("./") if name.startswith("./") else name
+        if rel.startswith("/") or ".." in Path(rel).parts:
+            continue
+        dst = (out_dir / rel).resolve()
+        try:
+            dst.relative_to(out_resolved)
+        except ValueError:
+            continue
+        ftype = mode & 0o170000
+        if ftype == 0o040000:
+            dst.mkdir(parents=True, exist_ok=True)
+        elif ftype == 0o120000:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            dst.symlink_to(data.decode("utf-8", errors="replace"))
+        elif ftype == 0o100000:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(data)
+            os.chmod(dst, mode & 0o777)
+
+
+def _extract_installer_initramfs_cpio(img_path: Path) -> tuple[str, bytes]:
+    """Extract initramfs newc cpio bytes from an Android bootimg v2 or TB322FC GKI v4 image."""
+    raw = Path(img_path).read_bytes()
+    if len(raw) < 4096 or raw[:8] != b"ANDROID!":
+        raise ValueError(f"Not an Android boot image: {img_path}")
+    header_version = struct.unpack_from("<I", raw, 40)[0]
+    if header_version == 2:
+        ksize, _, rsize = struct.unpack_from("<III", raw, 8)
+        pg = 4096
+        roff = pg + ((ksize + pg - 1) // pg) * pg
+        rd = raw[roff : roff + rsize]
+        return "v2", lzma.decompress(rd)
+    if header_version == 4:
+        magic = b"\xfd7zXZ\x00"
+        idx = 0
+        found: list[bytes] = []
+        while True:
+            pos = raw.find(magic, idx)
+            if pos < 0:
+                break
+            try:
+                dec = lzma.LZMADecompressor()
+                out = dec.decompress(raw[pos:])
+                if out.startswith(b"070701"):
+                    found.append(out)
+            except lzma.LZMAError:
+                pass
+            idx = pos + 1
+        if not found:
+            raise ValueError(f"No embedded XZ newc cpio found inside GKI v4 image: {img_path}")
+        return "gki_v4", found[-1]
+    raise ValueError(f"Unsupported Android boot header_version={header_version} in {img_path}")
+
+
+def audit_installer_image_file(
+    img_path: Path,
+    *,
+    elden_repo: Path | None = None,
+    prebuilt_sums_path: Path | None = None,
+) -> dict:
+    """Unpack final installer image (.img v2 or GKI v4) and run compliance + UI/server/script/prebuilt audits."""
+    img_path = Path(img_path)
+    fmt, cpio_bytes = _extract_installer_initramfs_cpio(img_path)
+    with tempfile.TemporaryDirectory(prefix="elden-inst-audit-") as td:
+        root = Path(td)
+        _parse_newc_cpio_to_dir(cpio_bytes, root)
+        comp_errs = audit_initramfs_compliance(root, require_public_aosp_testkey=True)
+        ui_errs = audit_installer_ui_and_parity(
+            root, elden_repo=elden_repo, prebuilt_sums_path=prebuilt_sums_path
+        )
+        ui_path = root / "opt/erhai/ui/erhai-installer-ui"
+        srv_path = root / "opt/erhai/elden/scripts/installer/elden_setup_server.py"
+        ui_bytes = ui_path.read_bytes() if ui_path.is_file() else b""
+        srv_src = srv_path.read_text(encoding="utf-8", errors="replace") if srv_path.is_file() else ""
+        sums_dst = root / "opt/erhai/prebuilt.sha256"
+        sums_match = None
+        if prebuilt_sums_path is not None:
+            sums_src = Path(prebuilt_sums_path)
+            sums_match = (
+                sums_src.is_file()
+                and sums_dst.is_file()
+                and sums_dst.read_text(encoding="utf-8", errors="replace").strip()
+                == sums_src.read_text(encoding="utf-8", errors="replace").strip()
+            )
+        all_errors = comp_errs + ui_errs
+        return {
+            "image": str(img_path),
+            "format": fmt,
+            "image_bytes": img_path.stat().st_size,
+            "image_sha256": hashlib.sha256(img_path.read_bytes()).hexdigest(),
+            "ui_bin_bytes": len(ui_bytes),
+            "ui_bin_sha256": hashlib.sha256(ui_bytes).hexdigest() if ui_bytes else "",
+            "ui_src_sha256": _extract_ui_stamp(ui_bytes) or "",
+            "server_screens": sorted(extract_setup_server_screens(srv_src)),
+            "prebuilt_sums_match": sums_match,
+            "errors": all_errors,
+            "ok": not all_errors,
+        }
+
+
 def generate_elden_init_script(session_seconds: int = 1800) -> str:
     """Generate TB322FC zero-proprietary-firmware `/init` script."""
     return f"""#!/bin/sh
@@ -975,12 +1379,14 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
 
     ui_obj = work / "ui-obj"
     ui_obj.mkdir(exist_ok=True)
+    ui_src_sha = compute_elden_ui_source_sha256(ui_src)
     c_sources = sorted(lvgl_root.glob("src/**/*.c")) + [cjson_dir / "cJSON.c", ui_src / "main.c", ui_src / "ui.c"]
     ft_inc = ui_sysroot / "usr/include/freetype2"
     ft_lib = ui_sysroot / "usr/lib/aarch64-linux-gnu"
     cflags = (
         f"-std=gnu11 -O2 -g0 -ffunction-sections -fdata-sections -DLV_CONF_INCLUDE_SIMPLE "
-        f"-DERHAI_UI_DEVICE -I{ui_src} -I{lvgl_root} -I{cjson_dir} -I{ft_inc}"
+        f"-DERHAI_UI_DEVICE -DELDEN_UI_SRC_SHA256={ui_src_sha} "
+        f"-I{ui_src} -I{lvgl_root} -I{cjson_dir} -I{ft_inc}"
     )
     cc = f"clang --target=aarch64-linux-gnu --sysroot={ui_sysroot}"
     ldflags = (
@@ -1098,11 +1504,16 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
     init_p.write_text(generate_elden_init_script(options["session_seconds"]), encoding="utf-8")
     os.chmod(init_p, 0o755)
 
-    # 10. MANDATORY GATE 1: Zero-proprietary-firmware, required public AOSP testkey & privacy compliance audit
+    # 10. MANDATORY GATE 1: Zero-proprietary-firmware, required public AOSP testkey, UI parity & privacy compliance audit
     comp_errs = audit_initramfs_compliance(root, require_public_aosp_testkey=True)
     if comp_errs:
         raise RuntimeError("Initramfs compliance audit FAILED:\n  - " + "\n  - ".join(comp_errs))
-    print("PASS ✅ Initramfs compliance audit: 0 proprietary FW, 0 Apple files, 0 personal paths", flush=True)
+    parity_errs = audit_installer_ui_and_parity(
+        root, elden_repo=elden_repo, prebuilt_sums_path=work / "prebuilt.sha256"
+    )
+    if parity_errs:
+        raise RuntimeError("Initramfs UI/server/script/prebuilt parity audit FAILED:\n  - " + "\n  - ".join(parity_errs))
+    print("PASS ✅ Initramfs compliance & UI parity audit: 0 proprietary FW, 0 Apple files, 0 personal paths, UI stamp matched", flush=True)
 
     # 11. MANDATORY GATE 2: ELF dynamic-link audit + qemu-aarch64-static smoke check + headless UI screenshots
     libs_dir = root / "lib/aarch64-linux-gnu"
@@ -1162,137 +1573,18 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
     qrun([str(root / "bin/busybox"), "sh", "-n", str(root / "init")])
     qrun([str(root / "usr/bin/python3.12"), "-c", PYTHON_SMOKE], "PYTHON_SMOKE_OK")
 
-    # Render the actual FreeType 2 UI under qemu-aarch64-static.
+    # Render ALL screens of the actual FreeType 2 UI under qemu-aarch64-static & reject blank frames.
     shots_dir = work / "dist/ui-shots"
-    shots_dir.mkdir(parents=True, exist_ok=True)
-    status_online = {"wifi_ssid": "LabWiFi-5G", "wifi_ip": "10.0.0.42", "battery": 86, "charging": True}
-    status_offline = {"wifi_ssid": "", "wifi_ip": "", "battery": 86, "charging": True}
-    ui_script = "\n".join(
-        [
-            json.dumps(
-                {
-                    "screen": "welcome",
-                    "version": "v0.17.0",
-                    "macos": "27.3 (26C62)",
-                    "status": status_offline,
-                    "device": {
-                        "model": "TB322FC",
-                        "ram_gb": 16,
-                        "disk_gb": 512,
-                        "systems": ["android"],
-                        "battery": 86,
-                        "charging": True,
-                        "unlocked": False,
-                        "fw_ok": True,
-                        "fw_count": 14,
-                    },
-                    "installed": None,
-                    "modes": ["install", "deep-clean-install"],
-                }
-            ),
-            json.dumps({"shot": str(shots_dir / "01_welcome_fresh.ppm")}),
-            json.dumps(
-                {
-                    "screen": "welcome",
-                    "version": "v0.17.0",
-                    "macos": "27.3 (26C62)",
-                    "status": status_online,
-                    "device": {
-                        "model": "TB322FC",
-                        "ram_gb": 16,
-                        "disk_gb": 512,
-                        "systems": ["android", "macos"],
-                        "battery": 86,
-                        "charging": True,
-                        "unlocked": False,
-                        "fw_ok": True,
-                        "fw_count": 14,
-                    },
-                    "installed": {"version": "existing", "layout": "android-macos"},
-                    "modes": ["update", "reinstall-macos", "install", "deep-clean-install"],
-                }
-            ),
-            json.dumps({"shot": str(shots_dir / "02_welcome_installed.ppm")}),
-            json.dumps(
-                {
-                    "screen": "layouts",
-                    "status": status_online,
-                    "usable_gb": 448,
-                    "options": [
-                        {"id": "android-macos", "parts": [["android", 128], ["macos", 320]]},
-                        {"id": "android-linux-macos", "parts": [["android", 128], ["linux", 96], ["macos", 224]]},
-                        {"id": "macos", "parts": [["android", 1], ["macos", 447]]},
-                    ],
-                    "regions": ["zh_CN", "zh_TW", "en_US", "en_GB", "ja_JP", "ko_KR"],
-                }
-            ),
-            json.dumps({"shot": str(shots_dir / "03_layouts.ppm")}),
-            json.dumps(
-                {
-                    "screen": "wifi",
-                    "status": status_online,
-                    "networks": [
-                        {"ssid": "LabWiFi-5G", "signal": 4, "secure": True},
-                        {"ssid": "Office-WiFi7", "signal": 3, "secure": True},
-                        {"ssid": "GuestNet", "signal": 2, "secure": False},
-                    ],
-                    "scanning": False,
-                    "connected_ssid": "LabWiFi-5G",
-                    "connected_ip": "10.0.0.42",
-                    "can_continue": True,
-                    "download_gib": 14.8,
-                }
-            ),
-            json.dumps({"shot": str(shots_dir / "04_wifi.ppm")}),
-            json.dumps({"screen": "account", "status": status_online, "error": None}),
-            json.dumps({"shot": str(shots_dir / "05_account.ppm")}),
-            json.dumps(
-                {
-                    "screen": "confirm",
-                    "status": status_online,
-                    "mode": "update",
-                    "erase": ["macos_boot"],
-                    "keep": ["android_system", "android_data", "macos_data"],
-                    "sizes": [["android", 356], ["macos", 128]],
-                    "minutes": 2,
-                }
-            ),
-            json.dumps({"shot": str(shots_dir / "06_confirm.ppm")}),
-            json.dumps({
-                "screen": "confirm", "status": status_online, "mode": "deep-clean-install",
-                "erase": ["deep_clean_reset", "macos_boot"], "keep": ["android_system"],
-                "sizes": [["android", 128], ["linux", 96], ["macos", 224]], "minutes": 16,
-            }),
-            json.dumps({"shot": str(shots_dir / "07_deep_clean.ppm")}),
-        ]
-    ) + "\n"
-    qrun(
-        [
-            str(root / "opt/erhai/ui/erhai-installer-ui"),
-            "--headless",
-            "--lang",
-            "zh",
-            "--font",
-            str(root / "opt/erhai/ui/NotoSansCJKsc-Regular.otf"),
-        ],
-        stdin_text=ui_script,
+    expected_ppms = run_qemu_ui_smoke(
+        root,
+        qemu,
+        shots_dir,
+        env=qenv,
+        expected_ui_src_sha256=ui_src_sha,
     )
-    expected_ppms = (
-        "01_welcome_fresh.ppm",
-        "02_welcome_installed.ppm",
-        "03_layouts.ppm",
-        "04_wifi.ppm",
-        "05_account.ppm",
-        "06_confirm.ppm",
-        "07_deep_clean.ppm",
-    )
-    for ppm in expected_ppms:
-        p_ppm = shots_dir / ppm
-        if not p_ppm.is_file() or not p_ppm.read_bytes().startswith(b"P6\n3040 1904\n"):
-            raise RuntimeError(f"Headless 3040x1904 UI screenshot failed: {p_ppm}")
     print(
-        "PASS ✅ QEMU aarch64 smoke gate: busybox, sgdisk, mkfs.fat, mke2fs, wpa_supplicant, mkapfs, apfsck, "
-        "macho-inventory, 3040x1904 FreeType 2 LVGL UI (7 screens rendered), /init, Python3.12 + AESGCM + liblzfse",
+        f"PASS ✅ QEMU aarch64 smoke gate: busybox, sgdisk, mkfs.fat, mke2fs, wpa_supplicant, mkapfs, apfsck, "
+        f"macho-inventory, 3040x1904 FreeType 2 LVGL UI ({len(expected_ppms)} non-blank screens rendered), /init, Python3.12 + AESGCM + liblzfse",
         flush=True,
     )
 
@@ -1344,6 +1636,7 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
     img_path.write_bytes(payload)
     img_sha = hashlib.sha256(payload).hexdigest()
     (out_dir / "elden-installer.sha256").write_text(f"{img_sha}  elden-installer.img\n", encoding="utf-8")
+    ui_bin_sha = hashlib.sha256((root / "opt/erhai/ui/erhai-installer-ui").read_bytes()).hexdigest()
     meta = {
         "board": "elden",
         "version": options["version"],
@@ -1354,6 +1647,8 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
         "dtb_sha256": hashlib.sha256(dtb_raw).hexdigest(),
         "initramfs_xz_bytes": len(initramfs_xz),
         "initramfs_sha256": initrd_sha,
+        "ui_src_sha256": ui_src_sha,
+        "ui_bin_sha256": ui_bin_sha,
         "payload_bytes": len(payload),
         "payload_sha256": img_sha,
         "boot_partition_bytes": BOOT_PARTITION_BYTES,
@@ -1363,7 +1658,12 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
     }
     (out_dir / "elden-installer-build.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(meta, indent=2), flush=True)
-    print(f"PASS ✅ Built zero-FW elden-installer.img ({len(payload):,} B; {BOOT_PARTITION_BYTES - len(payload):,} B free in 96 MiB)", flush=True)
+    img_audit = audit_installer_image_file(
+        img_path, elden_repo=elden_repo, prebuilt_sums_path=work / "prebuilt.sha256"
+    )
+    if not img_audit["ok"]:
+        raise RuntimeError("Final elden-installer.img audit FAILED:\n  - " + "\n  - ".join(img_audit["errors"]))
+    print(f"PASS ✅ Built & audited zero-FW elden-installer.img ({len(payload):,} B; {BOOT_PARTITION_BYTES - len(payload):,} B free in 96 MiB)", flush=True)
 
     # 13. Optional: pack TB322FC single-payload GKI v4 boot image (embedded initramfs + DTB, Pitfall #70)
     gki_v4_kernel = options.get("gki_v4_image")
@@ -1383,29 +1683,48 @@ def build_in_container(work: Path, up_repo: Path, elden_repo: Path, options: dic
         v4_path.write_bytes(v4_payload)
         v4_sha = hashlib.sha256(v4_payload).hexdigest()
         (out_dir / "elden-installer-gki-v4.sha256").write_text(f"{v4_sha}  elden-installer-gki-v4.img\n", encoding="utf-8")
+        v4_audit = audit_installer_image_file(
+            v4_path, elden_repo=elden_repo, prebuilt_sums_path=work / "prebuilt.sha256"
+        )
+        if not v4_audit["ok"]:
+            raise RuntimeError("Final elden-installer-gki-v4.img audit FAILED:\n  - " + "\n  - ".join(v4_audit["errors"]))
         meta["gki_v4_payload_bytes"] = len(v4_payload)
         meta["gki_v4_payload_sha256"] = v4_sha
         meta["gki_v4_free_avb_bytes"] = BOOT_PARTITION_BYTES - len(v4_payload)
         (out_dir / "elden-installer-build.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
         print(
-            f"PASS ✅ Built TB322FC GKI v4 elden-installer-gki-v4.img "
+            f"PASS ✅ Built & audited TB322FC GKI v4 elden-installer-gki-v4.img "
             f"({len(v4_payload):,} B; {BOOT_PARTITION_BYTES - len(v4_payload):,} B free in 96 MiB)",
             flush=True,
         )
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Build zero-proprietary-firmware TB322FC elden-installer.img")
-    ap.add_argument("--work", type=Path, required=True, help="Working directory (with inputs/, apfsprogs/, out-modules/, Image, dtb, prebuilt.sha256)")
-    ap.add_argument("--up-repo", type=Path, required=True, help="Upstream onepluspad-2pro-macos repo path")
+    ap = argparse.ArgumentParser(description="Build or audit zero-proprietary-firmware TB322FC elden-installer.img")
+    ap.add_argument("--work", type=Path, default=None, help="Working directory (with inputs/, apfsprogs/, out-modules/, Image, dtb, prebuilt.sha256)")
+    ap.add_argument("--up-repo", type=Path, default=None, help="Upstream onepluspad-2pro-macos repo path")
     ap.add_argument("--elden-repo", type=Path, default=REPO_ROOT, help="legion-y700-gen4-macos repo path")
-    ap.add_argument("--version", default="v1.0.6-elden")
+    ap.add_argument("--audit-image", type=Path, default=None, help="Unpack and audit a built elden-installer.img or elden-installer-gki-v4.img")
+    ap.add_argument("--prebuilt-sums", type=Path, default=None, help="Expected PREBUILT-SHA256SUMS file for --audit-image")
+    ap.add_argument("--version", default="v1.1.1-elden")
     ap.add_argument("--release-url", default=DEFAULT_RELEASE_URL)
     ap.add_argument("--session-seconds", type=int, default=1800)
     ap.add_argument("--aosp-testkey", type=Path, default=None, help="Public AOSP testkey_rsa4096.pem (verified against SHA-1 2597c218...; defaults to <elden-repo>/keys/aosp_testkey_rsa4096.pem)")
     ap.add_argument("--gki-v4-image", type=Path, default=None, help="Optional uncompressed ARM64 Image-gki-v4 (with embedded initramfs & DTB) to emit dist/elden-installer-gki-v4.img directly")
     ap.add_argument("--jobs", type=int, default=max(1, os.cpu_count() or 4))
     args = ap.parse_args()
+
+    if args.audit_image is not None:
+        report = audit_installer_image_file(
+            args.audit_image.resolve(),
+            elden_repo=args.elden_repo.resolve() if args.elden_repo else None,
+            prebuilt_sums_path=args.prebuilt_sums.resolve() if args.prebuilt_sums else None,
+        )
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0 if report["ok"] else 1
+
+    if args.work is None or args.up_repo is None:
+        ap.error("--work and --up-repo are required unless --audit-image is specified")
 
     build_in_container(
         args.work.resolve(),

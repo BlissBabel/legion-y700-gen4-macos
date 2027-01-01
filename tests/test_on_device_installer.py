@@ -3495,6 +3495,143 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             ei.unpack_identity(healed_raw)
             self.assertEqual(bak_file.read_bytes(), healed_raw)
 
+    def test_pitfall166_installer_ui_parity_source_stamp_and_nonblank_ppm(self) -> None:
+        import lzma
+
+        ui_dir = REPO_ROOT / "scripts/builder/elden-ui"
+        src_sha = BLD.compute_elden_ui_source_sha256(ui_dir)
+        self.assertRegex(src_sha, r"^[0-9a-f]{64}$")
+
+        srv_src = (REPO_ROOT / "scripts/installer/elden_setup_server.py").read_text(encoding="utf-8")
+        screens = BLD.extract_setup_server_screens(srv_src)
+        self.assertIn("diagnostics", screens)
+        self.assertTrue(
+            {"welcome", "layouts", "account", "wifi", "diagnostics", "confirm", "progress", "done", "error"} <= screens,
+            screens,
+        )
+
+        ui_c = (ui_dir / "ui.c").read_text(encoding="utf-8")
+        for sname in sorted(screens):
+            self.assertIn(f'"{sname}"', ui_c, f"ui.c missing screen branch {sname!r}")
+        self.assertIn("build_unknown_screen", ui_c)
+        self.assertIn("lv_obj_set_hidden", ui_c)
+
+        main_c = (ui_dir / "main.c").read_text(encoding="utf-8")
+        self.assertIn("ELDEN_UI_SRC_SHA256", main_c)
+        self.assertIn('"--version"', main_c)
+
+        def _make_valid_root(root: Path, *, ui_blob: bytes, sums_text: str) -> None:
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "init").write_text(BLD.generate_elden_init_script(900), encoding="utf-8")
+            (root / "lib/firmware").mkdir(parents=True, exist_ok=True)
+            (root / "bin").mkdir(parents=True, exist_ok=True)
+            (root / "bin/busybox").write_bytes(b"\x7fELF")
+            ui_dst = root / "opt/erhai/ui/erhai-installer-ui"
+            ui_dst.parent.mkdir(parents=True, exist_ok=True)
+            ui_dst.write_bytes(ui_blob)
+            BLD.stage_installer_modules(root, REPO_ROOT)
+            BLD.stage_public_aosp_testkey(root, REPO_ROOT)
+            pb_dst = root / "opt/erhai/prebuilt.sha256"
+            pb_dst.parent.mkdir(parents=True, exist_ok=True)
+            pb_dst.write_text(sums_text, encoding="utf-8")
+
+        valid_ui = (
+            b"\x7fELF\x00"
+            + b"".join(s.encode("ascii") + b"\x00" for s in sorted(screens))
+            + f"ELDEN_UI_SRC_SHA256={src_sha}\x00".encode("ascii")
+        )
+        stale_ui = (
+            b"\x7fELF\x00"
+            + b"".join(s.encode("ascii") + b"\x00" for s in sorted(screens - {"diagnostics"}))
+        )
+        wrong_stamp_ui = (
+            b"\x7fELF\x00"
+            + b"".join(s.encode("ascii") + b"\x00" for s in sorted(screens))
+            + (b"ELDEN_UI_SRC_SHA256=" + b"0" * 64 + b"\x00")
+        )
+        sums_txt = "a" * 64 + "  elden-prebuilt-boot.tar.zst\n"
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            sums_file = td_p / "PREBUILT-SHA256SUMS"
+            sums_file.write_text(sums_txt, encoding="utf-8")
+
+            good_root = td_p / "good"
+            _make_valid_root(good_root, ui_blob=valid_ui, sums_text=sums_txt)
+            self.assertEqual(
+                BLD.audit_installer_ui_and_parity(good_root, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file),
+                [],
+            )
+
+            stale_root = td_p / "stale"
+            _make_valid_root(stale_root, ui_blob=stale_ui, sums_text="b" * 64 + "  old.tar.zst\n")
+            errs = BLD.audit_installer_ui_and_parity(stale_root, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file)
+            self.assertTrue(any("diagnostics" in e for e in errs), errs)
+            self.assertTrue(any("ELDEN_UI_SRC_SHA256" in e for e in errs), errs)
+            self.assertTrue(any("PREBUILT_PARITY" in e for e in errs), errs)
+
+            wrong_root = td_p / "wrong"
+            _make_valid_root(wrong_root, ui_blob=wrong_stamp_ui, sums_text=sums_txt)
+            errs_w = BLD.audit_installer_ui_and_parity(wrong_root, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file)
+            self.assertTrue(any("mismatch" in e for e in errs_w), errs_w)
+
+            # Verify PPM non-blank detector: header/footer only (blank center) MUST fail
+            w, h = 3040, 1904
+            bg = bytes((0x0B, 0x0D, 0x12))
+            fg = bytes((0xF4, 0xF6, 0xFA))
+            hdr_band = fg * (w * 124)
+            blank_mid = bg * (w * (1820 - 124))
+            ftr_band = fg * (w * (h - 1820))
+            blank_ppm = td_p / "blank.ppm"
+            blank_ppm.write_bytes(f"P6\n{w} {h}\n255\n".encode("ascii") + hdr_band + blank_mid + ftr_band)
+            ok_b, ratio_b = BLD.verify_headless_ppm_nonblank(blank_ppm)
+            self.assertFalse(ok_b, f"Expected blank frame failure, got ratio={ratio_b}")
+            self.assertEqual(ratio_b, 0.0)
+
+            card_mid = bg * (w * 400) + fg * (w * 300) + bg * (w * (1820 - 124 - 700))
+            good_ppm = td_p / "good.ppm"
+            good_ppm.write_bytes(f"P6\n{w} {h}\n255\n".encode("ascii") + hdr_band + card_mid + ftr_band)
+            ok_g, ratio_g = BLD.verify_headless_ppm_nonblank(good_ppm)
+            self.assertTrue(ok_g, f"Expected non-blank frame pass, got ratio={ratio_g}")
+
+            # Verify audit_installer_image_file catches stale UI in both bootimg v2 and GKI v4 images
+            def _pack_cpio_xz(src_root: Path) -> bytes:
+                cpio_p = td_p / f"{src_root.name}.cpio"
+                BLD.write_newc_cpio(src_root, cpio_p)
+                return lzma.compress(cpio_p.read_bytes(), format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC32)
+
+            def _make_gki_kernel(rd_xz: bytes) -> bytes:
+                k = bytearray(8192)
+                k[56:60] = b"ARMd"
+                return bytes(k) + rd_xz + b"\x00" * ((-len(rd_xz)) % 4096)
+
+            good_xz = _pack_cpio_xz(good_root)
+            stale_xz = _pack_cpio_xz(stale_root)
+
+            v2_good = td_p / "v2_good.img"
+            v2_good.write_bytes(BLD.write_v2_boot(b"K" * 4096, good_xz, b"D" * 512, b"rdinit=/init"))
+            rep_v2_good = BLD.audit_installer_image_file(v2_good, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file)
+            self.assertTrue(rep_v2_good["ok"], rep_v2_good)
+            self.assertTrue(rep_v2_good["prebuilt_sums_match"])
+
+            v2_stale = td_p / "v2_stale.img"
+            v2_stale.write_bytes(BLD.write_v2_boot(b"K" * 4096, stale_xz, b"D" * 512, b"rdinit=/init"))
+            rep_v2_stale = BLD.audit_installer_image_file(v2_stale, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file)
+            self.assertFalse(rep_v2_stale["ok"])
+            self.assertTrue(any("diagnostics" in e for e in rep_v2_stale["errors"]), rep_v2_stale["errors"])
+
+            v4_good = td_p / "v4_good.img"
+            v4_good.write_bytes(BLD.write_gki_v4_boot(_make_gki_kernel(good_xz)))
+            rep_v4_good = BLD.audit_installer_image_file(v4_good, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file)
+            self.assertTrue(rep_v4_good["ok"], rep_v4_good)
+            self.assertEqual(rep_v4_good["format"], "gki_v4")
+
+            v4_stale = td_p / "v4_stale.img"
+            v4_stale.write_bytes(BLD.write_gki_v4_boot(_make_gki_kernel(stale_xz)))
+            rep_v4_stale = BLD.audit_installer_image_file(v4_stale, elden_repo=REPO_ROOT, prebuilt_sums_path=sums_file)
+            self.assertFalse(rep_v4_stale["ok"])
+            self.assertTrue(any("diagnostics" in e for e in rep_v4_stale["errors"]), rep_v4_stale["errors"])
+
 
 if __name__ == "__main__":
     unittest.main()
