@@ -136,7 +136,8 @@ highlights = [
 
 [[contributors]]
 github = "BlissBabel"
-roles = ["code"]
+roles = ["code", "hw-test", "docs"]
 highlights = [
-  { summary = "新增可选桌面手势、显示缩放和横屏双系统开机主题", ref = "#128" },
+  { summary = "新增可选桌面手势、显示缩放和横屏双系统开机主题，编写桌面工具安装与横屏菜单构建指南", ref = "#128" },
+  { summary = "在 TB322FC 上实测独立手势服务的全屏窗口关闭、Steam 主窗关闭和 QQ 登录窗最小化", ref = "#135" },
 ]
