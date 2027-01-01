@@ -1,3 +1,24 @@
+diff --git a/drivers/soc/thermal/tests/envelope_governor.cpp b/drivers/soc/thermal/tests/envelope_governor.cpp
+index 5cd4d2b..e879bd0 100644
+--- a/drivers/soc/thermal/tests/envelope_governor.cpp
++++ b/drivers/soc/thermal/tests/envelope_governor.cpp
+@@ -239,12 +239,11 @@ void testHotTripsReport()
+     z.sample(z.tsens[3][2], 114900, 300);
+     CHECK(z.stage() == Stage::Nominal);
+ 
+-    CHECK(iopmThermalWarningLevel(Stage::Nominal) == 0u);
+-    CHECK(iopmThermalWarningLevel(Stage::Fair) == 5u && iopmThermalWarningLevel(Stage::Serious) == 5u);
+-    CHECK(iopmThermalWarningLevel(Stage::Critical) == 10u);
+-    // Warning (100) and Trap (110) start ThermalTrap's sleep and screen trap: never sent.
++    // Never publish non-zero Thermal_Level_Warning (5/10/100/110): macOS 27.3 powerd latches
++    // emergency sleep on any value != 0 && != 0xff during kIOMessageCanSystemSleep, which permanently
++    // blocks FullWake display-on while in DarkWake (Pitfall #164).
+     for (Stage s : {Stage::Nominal, Stage::Fair, Stage::Serious, Stage::Critical})
+-        CHECK(iopmThermalWarningLevel(s) < 100u);
++        CHECK(iopmThermalWarningLevel(s) == 0u);
+ }
+ 
+ // Each branch of Linux's get_target_state (gov_step_wise.c), on a 16-level device.
 diff --git a/drivers/common/platform/DiagnosticDataReadOnly.cpp b/drivers/common/platform/DiagnosticDataReadOnly.cpp
 index af9b92a..6c83851 100644
 --- a/drivers/common/platform/DiagnosticDataReadOnly.cpp
@@ -5305,7 +5326,7 @@ index 17e44cb..d0ec298 100644
      cleanup();
      IOService::stop(provider);
 diff --git a/drivers/soc/thermal/ThermalEnvelope.h b/drivers/soc/thermal/ThermalEnvelope.h
-index 48d74da..65fb1fc 100644
+index 48d74da..1a225ba 100644
 --- a/drivers/soc/thermal/ThermalEnvelope.h
 +++ b/drivers/soc/thermal/ThermalEnvelope.h
 @@ -30,10 +30,23 @@ struct Instance {
@@ -5545,7 +5566,34 @@ index 48d74da..65fb1fc 100644
              zone.nextPollMs = polled && zone.nextPollMs + zone.pollMs > nowMs ? zone.nextPollMs + zone.pollMs
                                                                                : nowMs + zone.pollMs;
          return true;
-@@ -263,4 +434,62 @@ constexpr uint32_t cpuSpeedLimitPercent(uint32_t ceilingKhz, uint32_t maxKhz)
+@@ -238,19 +409,20 @@ struct GpuVote {
+     }
+ };
+ 
+-// Thermal_Level_Warning. Only Warning (100) and Trap (110) act: IOPMrootDomain sets thermalWarningState, powerd creates
+-// /private/var/run/thermal/.thermalpressure, ThermalTrap shows its warning and sleeps the system or traps the screen.
+-// Linux takes no action before the critical trip, which halts here, so neither is sent.
++// Thermal_Level_Warning. Always publish kIOPMThermalLevelNormal (0) on every stage (Pitfall #164):
++// macOS 27.3 powerd treats ANY non-0, non-0xff IOPMGetThermalWarningLevel() value (including Danger=5
++// and Critical=10) observed on kIOMessageCanSystemSleep as an emergency sleep (gEmergencySleep = 1),
++// permanently blocking FullWake display-on if the system stays in DarkWake (kern.wake_abs_time <= lastcall_ts).
++// OS thermal pressure (NSProcessInfo.thermalState / powerd system load) is reported via thermal-state ->
++// erhai-thermald -> com.apple.system.thermalpressurelevel and CPU_Power_Limits, neither of which reads this key.
+ constexpr uint32_t iopmThermalWarningLevel(Stage s)
+ {
+     switch (s) {
+     case Stage::Nominal:
+-        return 0u;
+     case Stage::Fair:
+     case Stage::Serious:
+-        return 5u;
+     case Stage::Critical:
+-        return 10u;
++        return 0u;
+     }
+     return 0u;
+ }
+@@ -263,4 +435,62 @@ constexpr uint32_t cpuSpeedLimitPercent(uint32_t ceilingKhz, uint32_t maxKhz)
      return pct ? pct : 1u;
  }
  
@@ -5610,10 +5658,10 @@ index 48d74da..65fb1fc 100644
  }  // namespace sm8750thermal::envelope
 diff --git a/drivers/soc/thermal/tests/pressure_filter.cpp b/drivers/soc/thermal/tests/pressure_filter.cpp
 new file mode 100644
-index 0000000..a72211e
+index 0000000..d5b1f61
 --- /dev/null
 +++ b/drivers/soc/thermal/tests/pressure_filter.cpp
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,200 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// End-to-end host unit tests for elden (TB322FC, 85 C passive ceiling) Zones + PressureFilter.
 +// Verifies hardware throttling remains 0-ms immediate at 85 C (Pitfall #13 / P-NEG-2) while
@@ -5794,13 +5842,24 @@ index 0000000..a72211e
 +    CHECK(fmono.update(Stage::Fair, 97u, false, 7000).stage == Stage::Fair);
 +}
 +
++void testIopmThermalWarningAlwaysNormal()
++{
++    // Pitfall #164: never publish kIOPMThermalLevelDanger (5) or kIOPMThermalLevelCritical (10)
++    // to IOPMrootDomain; macOS 27.3 powerd treats any non-0, non-0xff value as emergency sleep.
++    const Stage stages[] = {Stage::Nominal, Stage::Fair, Stage::Serious, Stage::Critical};
++    for (Stage s : stages) {
++        CHECK(iopmThermalWarningLevel(s) == 0u);
++    }
++}
++
 +}  // namespace
 +
 +int main()
 +{
 +    testElden85CEnvelopeStillThrottlesImmediately();
 +    testPressureFilterTransitionsAndEdgeCases();
-+    std::puts("Sm8750Thermal: elden 85 C passive envelope + PressureFilter debounce PASS");
++    testIopmThermalWarningAlwaysNormal();
++    std::puts("Sm8750Thermal: elden 85 C passive envelope + PressureFilter debounce + warning=0 PASS");
 +    return 0;
 +}
 diff --git a/drivers/soc/thermal/tests/registered_callbacks.inc b/drivers/soc/thermal/tests/registered_callbacks.inc

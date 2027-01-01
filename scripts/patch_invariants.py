@@ -1171,3 +1171,43 @@ def check_policy_no_kernel_dw_force_idle_patch(patch_text: str) -> list[str]:
             )
     return errors
 
+
+def check_thermal_warning_no_emergency_sleep_patch(patch_text: str) -> list[str]:
+    """Ensure Sm8750Thermal always publishes kIOPMThermalLevelNormal (0) via iopmThermalWarningLevel().
+
+    macOS 27.3 powerd treats ANY non-0, non-0xff IOPMGetThermalWarningLevel() value (including
+    Danger=5 and Critical=10) observed on kIOMessageCanSystemSleep as emergency sleep
+    (gEmergencySleep=1), permanently blocking FullWake display-on if the system remains in
+    DarkWake (kern.wake_abs_time <= lastcall_ts) (Pitfall #164).
+    """
+    errors: list[str] = []
+    te = _extract_patch_section(patch_text, "drivers/soc/thermal/ThermalEnvelope.h")
+    if not te:
+        return ["THERMAL WARNING GUARD: missing drivers/soc/thermal/ThermalEnvelope.h in elden patch (Pitfall #164)"]
+    te_active = _active_diff_code(te, added_only=False)
+    m = re.search(
+        r"iopmThermalWarningLevel\s*\([^)]*\)\s*\{([\s\S]*?)^\}",
+        te_active,
+        re.M,
+    )
+    if not m:
+        errors.append("THERMAL WARNING GUARD: could not locate iopmThermalWarningLevel() body in ThermalEnvelope.h (Pitfall #164)")
+    else:
+        body = m.group(1)
+        if not re.search(r"\breturn\s+0u?\s*;", body):
+            errors.append("THERMAL WARNING GUARD: iopmThermalWarningLevel() must return 0u (Pitfall #164)")
+        bad_ret = re.findall(r"\breturn\s+(?:5|10|100|110)u?\s*;", body)
+        if bad_ret:
+            errors.append(
+                f"THERMAL WARNING GUARD: iopmThermalWarningLevel() returns non-zero level(s) {bad_ret}, "
+                "which triggers macOS 27.3 powerd emergency sleep lockout in DarkWake (Pitfall #164)"
+            )
+    pf = _extract_patch_section(patch_text, "drivers/soc/thermal/tests/pressure_filter.cpp")
+    if not pf or "iopmThermalWarningLevel" not in _active_diff_code(pf, added_only=True):
+        errors.append(
+            "THERMAL WARNING GUARD: drivers/soc/thermal/tests/pressure_filter.cpp missing "
+            "iopmThermalWarningLevel regression assertion (Pitfall #164)"
+        )
+    return errors
+
+

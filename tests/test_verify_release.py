@@ -3739,6 +3739,26 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         errs_dw = vr.check_policy_no_kernel_dw_force_idle_patch(bad_no_darkwake)
         self.assertTrue(any("iopmRootDomainReportUserInput(root)" in e for e in errs_dw), errs_dw)
 
+    def test_thermal_warning_no_emergency_sleep_guard(self) -> None:
+        """Pitfall #164: Sm8750Thermal iopmThermalWarningLevel() must always return 0u to avoid powerd emergency sleep lockout."""
+        v11_patch = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.1.0-elden")
+        self.assertEqual(vr.check_thermal_warning_no_emergency_sleep_patch(v11_patch), [])
+        self.assertTrue(vr.check_thermal_warning_no_emergency_sleep_patch(""))
+
+        te_sec = vr._extract_patch_section(v11_patch, "drivers/soc/thermal/ThermalEnvelope.h") or ""
+        self.assertTrue(te_sec)
+        for bad_val in ("5u", "10u"):
+            bad_te = te_sec.replace("+        return 0u;", f"+        return {bad_val};", 1)
+            self.assertNotEqual(bad_te, te_sec)
+            errs = vr.check_thermal_warning_no_emergency_sleep_patch(v11_patch.replace(te_sec, bad_te, 1))
+            self.assertTrue(any("emergency sleep" in e and bad_val in e for e in errs), (bad_val, errs))
+
+        pf_sec = vr._extract_patch_section(v11_patch, "drivers/soc/thermal/tests/pressure_filter.cpp") or ""
+        self.assertTrue(pf_sec)
+        bad_pf = pf_sec.replace("iopmThermalWarningLevel", "removedCheck")
+        errs_pf = vr.check_thermal_warning_no_emergency_sleep_patch(v11_patch.replace(pf_sec, bad_pf, 1))
+        self.assertTrue(any("pressure_filter.cpp" in e for e in errs_pf), errs_pf)
+
 
 if __name__ == "__main__":
     unittest.main()

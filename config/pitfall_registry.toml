@@ -2244,3 +2244,17 @@ guards = [
   "patches/v1.0.0-elden/03-touch-pen-vkbd.patch::token:root->requestUserActive(this, \"Elden double tap\")",
   "test_verify_release.py::test_elden_double_tap_gate",
 ]
+
+[[pitfalls]]
+id = 164
+workspace_ids = []
+severity = "P1"
+subsystem = "thermal_warning_powerd_emergency_sleep_lockout"
+summary = "macOS 27.3 powerd checks IOPMGetThermalWarningLevel() on kIOMessageCanSystemSleep and latches gEmergencySleep=1 for ANY value != 0 && != 0xff (including kIOPMThermalLevelDanger=5 and kIOPMThermalLevelCritical=10, not just 100/110). If the system stays in DarkWake without a hardware sleep/wake transition (e.g. caffeinate or assertion preventing sleep so Sleep Count=0 and kern.wake_abs_time=0 <= lastcall_ts), gEmergencySleep never clears and every power-key wake is blocked with 'Cannot sustain full wake due to emergency sleep', leaving the screen permanently black while USB/SSH stay alive. Fix: Sm8750Thermal iopmThermalWarningLevel() always returns 0u (kIOPMThermalLevelNormal); OS thermal pressure continues reporting via thermal-state -> erhai-thermald -> com.apple.system.thermalpressurelevel and CPU_Power_Limits."
+enforcement = "automated_guard"
+guards = [
+  "scripts/patch_invariants.py::check_thermal_warning_no_emergency_sleep_patch",
+  "test_verify_release.py::test_thermal_warning_no_emergency_sleep_guard",
+  "scripts/run_upstream_host_tests.sh::suite:thermal_pressure_filter",
+  "docs/TROUBLESHOOTING.md::token:thermal-emergency-sleep-black-screen",
+]

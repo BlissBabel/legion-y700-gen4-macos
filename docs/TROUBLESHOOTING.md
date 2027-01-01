@@ -5,7 +5,7 @@
 <!-- AUTO-INDEX:START -->
 ## 快速排障索引（症状 / 报错签名速查）
 
-> **命令行检索**覆盖本文、全部 163 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
+> **命令行检索**覆盖本文、全部 164 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
 > `python3 scripts/elden_kb.py search "<报错码或症状>" --json` · `python3 scripts/elden_kb.py diagnose <黑匣子日志.txt>`
 
 | 章节 | 症状 / 排障主题 | 关联 Pitfall | 跳转 |
@@ -17,14 +17,14 @@
 | §4 | 休眠硬重启、电源键不息屏与蓝牙外设排查（Issue #3） | `#19`, `#63`, `#64`, `#66`, `#113`, `#114` … | [直达](#sleep-powerkey-bt) |
 | §5 | 禁装模块与 `boot-args` 拼写门禁 | — | [直达](#banned-modules) |
 | §6 | 进 9008、快速重启脱困与无损还原原厂安卓 | — | [直达](#recovery) |
-| §6.1 | 刷机中途出现「快速无限重启、无法长按关机、进不去 9008」怎么脱困？（Pitfall #78） | `#7`, `#71`, `#77`, `#78` | L191 |
-| §6.2 | 进 9008 后一键无损还原原厂安卓 | — | L211 |
+| §6.1 | 刷机中途出现「快速无限重启、无法长按关机、进不去 9008」怎么脱困？（Pitfall #78） | `#7`, `#71`, `#77`, `#78` | L192 |
+| §6.2 | 进 9008 后一键无损还原原厂安卓 | — | L212 |
 | §6.3 | 电脑端向导与 9008 握手常见报错（Pitfall #124 / #131 / #139 / #148） | `#124`, `#131`, `#139`, `#148` | [直达](#wizard-and-9008-errors) |
 | §7 | 首次装机黑屏拒挂系统盘与条纹花屏滚代码排查 | — | [直达](#stage2b-store-and-uefi-fb) |
-| §7.1 | 内核串口报 `NativeRamBlock: persistent store refused: the macos partition is sma`… | `#74`, `#118` | L239 |
-| §7.2 | 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75） | `#75` | L252 |
-| §7.3 | 进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfa… | `#76`, `#130` | L259 |
-| §7.4 | 登录后修改密码失败，日志报 `Access token exists and is already bound` / `Failed to add/u`… | `#79` | L267 |
+| §7.1 | 内核串口报 `NativeRamBlock: persistent store refused: the macos partition is sma`… | `#74`, `#118` | L240 |
+| §7.2 | 刷机后黑屏出现几条白灰噪点横带，或全屏条纹花屏“看得出在滚代码但看不清字”（Pitfall #75） | `#75` | L253 |
+| §7.3 | 进入 macOS 桌面后屏幕触控完全失灵，内核日志报 `ErhaiTouch: boot state failed, raw RX 00`（Pitfa… | `#76`, `#130` | L260 |
+| §7.4 | 登录后修改密码失败，日志报 `Access token exists and is already bound` / `Failed to add/u`… | `#79` | L268 |
 | §7.5 | 新装机后自动旋转与自动亮度不工作（`sm8750-sensors-pack = no pack`，Pitfall #82） | `#82` | [直达](#fresh-install-sensors-pack) |
 | §7.6 | 多系统切回原厂安卓触发 `188101c.remoteproc-spss` CrashDump（Issue #31 / Pitfall #115） | `#115` | [直达](#multiboot-spss-0700) |
 | §7.6.1 | 双系统缩容后卡拯救者安卓动画、或进 Recovery 被弹回双系统菜单怎么办？（Pitfall #156） | `#156` | [直达](#android-recovery-via-fastboot) |
@@ -42,6 +42,7 @@
 | §11 | 外接显示器（DP / HDMI）分辨率、高刷与音频排障（Pitfall #112 / #125 / #126） | `#112`, `#125`, `#126` | [直达](#external-display) |
 | §12 | 机内 OTA 回滚、触控锁屏（`EldenUnlock`）与更新后权限失效（Pitfall #116 / #120 / #123） | `#116`, `#120`, `#123` | [直达](#ota-unlock-tcc) |
 | §12.1 | 正式版旧键盘文件被拒绝，或系统和配套工具版本不一致（Pitfall #159） | `#159` | [直达](#ota-release-pairing) |
+| §12.2 | 息屏/锁屏后按电源键永久黑屏，但调试口/SSH 在线且报 `Cannot sustain full wake due to emergency sle`… | `#164` | [直达](#thermal-emergency-sleep-black-screen) |
 | §13 | 近期社区上报、尚在排查中的已知现象与临时规避 | — | [直达](#known-investigating) |
 <!-- AUTO-INDEX:END -->
 
@@ -559,6 +560,13 @@ fi
 
 - 正式版 `v1.0.6-elden` 的用户态包包含旧输入法 `ErhaiTouchKeyboard.app`。若校验只报这个旧组件，使用包含本修复的向导或机内更新工具重新检查。安装时会核对原始摘要，在解包时丢弃已停用的工具。新包发布检查仍拒绝这些文件。不要改写已发布的归档或校验文件。
 - 机内更新提示先对齐 OTA 工具时，在工具箱或 EldenCenter 中选择目标渠道，完成组件对齐后重新检查。切换版本后应重新暂存系统。离线安装时使用同一版本的预编译包、配套工具和校验清单。若组件清单摘要不符，重新获取匹配版本的工具包。
+
+### 12.2 息屏/锁屏后按电源键永久黑屏，但调试口/SSH 在线且报 `Cannot sustain full wake due to emergency sleep`（Pitfall #164） {#thermal-emergency-sleep-black-screen}
+
+- **症状**：平板未关机也未死机（USB 调试口/SSH 正常响应、背光无报错但码值为 `0`），按电源键或侧键后屏幕始终黑屏不亮；`pmset -g log` 在息屏前曾出现 `ThermalEvent: Thermal State is 5`，统一日志中 `powerd` 反复输出 `wake_ts:0x0 ...` → `Cannot sustain full wake due to emergency sleep` / `In a darkwake state and cannot sustain full wake`。
+- **根因**：macOS 27.3 `powerd` 在收到 `kIOMessageCanSystemSleep` 时，会将**任何非 `0` 且非 `0xff` 的 `Thermal_Level_Warning`（含 `5` 和 `10`）**判定为紧急过热睡眠并置位内存标志 `gEmergencySleep = 1`。若系统因后台防休眠断言（如 `caffeinate` 或保持断言）停留在 `DarkWake` 而未完成硬件深睡/唤醒（`Sleep Count = 0`、`kern.wake_abs_time = 0`），该标志永不清零，此后所有唤醒请求都会被 `powerd` 拦截亮屏。
+- **免重启临时恢复**：通过 USB 调试口或 SSH 执行 `sudo launchctl kickstart -k system/com.apple.powerd && caffeinate -u -t 2`（清空内存中的旧状态并重新唤醒显示），并确认是否存在遗留的长时间 `caffeinate` 进程。
+- **根本修复**：升级包含 Pitfall #164 修复的内核/预编译包（`Sm8750Thermal` 固定上报 `Thermal_Level_Warning = 0`，系统热压力继续由 `thermal-state` → `erhai-thermald` → `com.apple.system.thermalpressurelevel` 与 `CPU_Power_Limits` 正常发布，不影响硬件被动温控降频）。
 
 ---
 
