@@ -11,7 +11,7 @@ import subprocess
 from . import driver
 
 HERE = Path(__file__).resolve().parent
-COMPILER = "04065680b48e58acc6ebda4a99c6eaee5ef7b40eeda3892aed92682c3ab9c51c"
+COMPILER = "627778903c55a500865a1a6eb077d0a44bb42015fb0b53eb428068b821c418e7"
 LLVM = ("BitReader", "ScalarOpts", "TransformUtils", "Analysis", "ProfileData",
         "Core", "Remarks", "BitstreamReader", "BinaryFormat", "TargetParser",
         "Support", "Demangle")
