@@ -1476,9 +1476,9 @@ subsystem = "dp_external_mode_switch_rollback_and_size_guard"
 summary = "Changing an external DisplayPort display to an unsupported or link-degraded resolution could freeze presentation: NativeGopDisplay::selectMode_gated() updated fExternal/fVideo and returned kIOReturnSuccess immediately while leaving fHwVsyncLive=true across INTF0 stop/start; DpHotplug::restart() did not roll back to the previous working timing when startStream/training failed, and DpOutput::reconcile() could re-request a rejected mode; plug_gated() skipped updating fExternal/DisplayAttributes when fPlugged was already true; and flipExternal() retried kSm8750DpuFlipSize infinitely because external DMA pipes cannot scale (scaleReady=false). Fix: roll back live mode-switch failures in DpHotplug::restart() and deduplicate rejected demand modes in DpOutput::reconcile(); clear fHwVsyncLive and run swap_begin_gated() in selectMode_gated(); reconcile mismatched modes in plug_gated() via gopexternal::plugSync(); and bound persistent kSm8750DpuFlipSize retries via atomic gopexternal::FlipRetryGuard."
 enforcement = "automated_guard"
 guards = [
-  "run_upstream_host_tests.sh::suite:gop_host",
-  "run_upstream_host_tests.sh::suite:dp_d6_handoff",
+  "run_upstream_host_tests.sh::suite:gop_host", "run_upstream_host_tests.sh::suite:dp_d6_handoff",
   "test_verify_release.py::test_pitfall112_dp_external_mode_switch_rollback_and_size_guard",
+  "test_desktop_extras.py::test_desktop_display_and_gestures",
 ]
 
 [[pitfalls]]
