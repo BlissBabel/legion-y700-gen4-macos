@@ -81,7 +81,7 @@ iconutil -c icns "$ICON_DIR/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon
 # Stage 1 microkernel helpers: bare Mach-O binaries under Contents/Helpers/ spawned via Process()
 # so they inherit EldenStatus's single TCC Accessibility/PostEvent grant while retaining OS process isolation.
 PAD_HELPER="$APP/Contents/Helpers/elden-pad-worker"
-swiftc -O -target arm64-apple-macos15.0 "$DIR/EldenPad.swift" -o "$PAD_HELPER"
+swiftc -O -target arm64-apple-macos15.0 -parse-as-library "$DIR/../EldenPluginContract.swift" "$DIR/EldenPad.swift" -o "$PAD_HELPER"
 
 KB_DIR="$DIR/../EldenKeyboard"
 if [ -f "$KB_DIR/EldenFullKeyboard.swift" ] && [ -f "$DIR/../TinyASR/native.sh" ]; then

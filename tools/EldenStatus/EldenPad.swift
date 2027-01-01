@@ -187,26 +187,6 @@ enum PadPackLoader {
         let safeMode: Bool?
     }
 
-    private struct MinimalManifest: Decodable {
-        let id: String
-        let kind: String?
-        let slot: String?
-        let payload: String?
-    }
-
-    private static func safePayloadURL(in dir: URL, relative: String) -> URL? {
-        let trimmed = relative.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.hasPrefix("/"), !trimmed.contains("\\"), !trimmed.contains("\0") else {
-            return nil
-        }
-        let segs = trimmed.split(separator: "/", omittingEmptySubsequences: false)
-        guard !segs.contains(".."), !segs.contains("") else { return nil }
-        let base = dir.standardizedFileURL.resolvingSymlinksInPath()
-        let cand = base.appendingPathComponent(trimmed).standardizedFileURL.resolvingSymlinksInPath()
-        let prefix = base.path.hasSuffix("/") ? base.path : base.path + "/"
-        return cand.path.hasPrefix(prefix) ? cand : nil
-    }
-
     static func load(
         builtinDir: URL? = nil,
         adminDir: URL = URL(fileURLWithPath: "/Library/Application Support/Elden/Plugins", isDirectory: true),
@@ -241,24 +221,16 @@ enum PadPackLoader {
         var resolvedGestures = TrackpadGesturesSpec.defaultGestures
         let decoder = JSONDecoder()
 
-        for (root, isBuiltin) in [(resolvedBuiltin, true), (adminDir, false), (resolvedUser, false)] {
-            guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
-            for dir in items {
-                guard let mData = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")),
-                      let m = try? decoder.decode(MinimalManifest.self, from: mData),
-                      let payload = m.payload,
-                      let pURL = safePayloadURL(in: dir, relative: payload),
-                      let pData = try? Data(contentsOf: pURL) else { continue }
-                if !isBuiltin && m.id.hasPrefix("org.elden.builtin.") { continue }
-                if m.kind == "theme_pack" && m.slot == "trackpad.theme" && m.id == targetThemeId {
-                    if let decoded = try? decoder.decode(TrackpadThemeSpec.self, from: pData) {
-                        resolvedTheme = decoded
-                    }
-                } else if m.kind == "layout_pack" && m.slot == "trackpad.gestures" && m.id == targetGestureId {
-                    if let decoded = try? decoder.decode(TrackpadGesturesSpec.self, from: pData) {
-                        resolvedGestures = decoded
-                    }
-                }
+        let packs = EldenPluginDiscovery.enabledPacks(builtinDir: resolvedBuiltin, adminDir: adminDir, userDir: resolvedUser)
+        for pack in packs where pack.id == targetThemeId || pack.id == targetGestureId {
+            guard let url = pack.payloadURL, let data = try? Data(contentsOf: url) else { continue }
+            if pack.manifest.parsedSlot == .trackpadTheme && pack.id == targetThemeId,
+               let theme = try? decoder.decode(TrackpadThemeSpec.self, from: data) {
+                resolvedTheme = theme
+            }
+            if pack.manifest.parsedSlot == .trackpadGestures && pack.id == targetGestureId,
+               let gestures = try? decoder.decode(TrackpadGesturesSpec.self, from: data) {
+                resolvedGestures = gestures
             }
         }
         return (resolvedTheme, resolvedGestures)
@@ -1139,34 +1111,39 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     }
 }
 
-if CommandLine.arguments.contains("--probe-permissions") ||
-   CommandLine.arguments.contains("--probe-permissions-file") {
-    let ax = AXIsProcessTrusted()
-    let post = CGPreflightPostEventAccess()
-    let payload = "{\"bundleId\":\"org.elden.EldenPad\",\"axTrusted\":\(ax),\"postEvent\":\(post)}\n"
-    if let idx = CommandLine.arguments.firstIndex(of: "--probe-permissions-file"),
-       idx + 1 < CommandLine.arguments.count {
-        try? payload.write(toFile: CommandLine.arguments[idx + 1], atomically: true, encoding: .utf8)
-    } else {
-        print(payload, terminator: "")
-    }
-    exit(0)
-}
+@main
+struct EldenPadApp {
+    @MainActor static func main() {
+        if CommandLine.arguments.contains("--probe-permissions") ||
+           CommandLine.arguments.contains("--probe-permissions-file") {
+            let ax = AXIsProcessTrusted()
+            let post = CGPreflightPostEventAccess()
+            let payload = "{\"bundleId\":\"org.elden.EldenPad\",\"axTrusted\":\(ax),\"postEvent\":\(post)}\n"
+            if let idx = CommandLine.arguments.firstIndex(of: "--probe-permissions-file"),
+               idx + 1 < CommandLine.arguments.count {
+                try? payload.write(toFile: CommandLine.arguments[idx + 1], atomically: true, encoding: .utf8)
+            } else {
+                print(payload, terminator: "")
+            }
+            exit(0)
+        }
 
-if CommandLine.arguments.contains("--request-accessibility-only") {
-    if !CGPreflightPostEventAccess() {
-        _ = CGRequestPostEventAccess()
-    }
-    if !AXIsProcessTrusted() {
-        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
-    }
-    usleep(250_000)
-    exit(0)
-}
+        if CommandLine.arguments.contains("--request-accessibility-only") {
+            if !CGPreflightPostEventAccess() {
+                _ = CGRequestPostEventAccess()
+            }
+            if !AXIsProcessTrusted() {
+                let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+                _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+            }
+            usleep(250_000)
+            exit(0)
+        }
 
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-let driver = PadDriver()
-app.delegate=driver
-app.run()
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let driver = PadDriver()
+        app.delegate=driver
+        app.run()
+    }
+}

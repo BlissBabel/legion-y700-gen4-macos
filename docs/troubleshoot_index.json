@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "scripts/elden_kb.py",
   "counts": {
-    "total": 236,
+    "total": 237,
     "troubleshooting": 38,
-    "pitfalls": 175,
+    "pitfalls": 176,
     "playbook": 23
   },
   "entries": [
@@ -5065,7 +5065,7 @@
       "section": "#175",
       "anchor": "",
       "start_line": 2447,
-      "end_line": 2460,
+      "end_line": 2461,
       "title": "Pitfall #175 [P1] unixnu_menu_build_and_prebuilt_selection",
       "display_title": "unixnu_menu_build_and_prebuilt_selection",
       "severity": "P1",
@@ -5080,6 +5080,28 @@
         "unixnu_menu_build_and_prebuilt_selection"
       ],
       "excerpt": "Shared last-OS helpers must compile under the loader's unused-function checks. New v1 prebuilts must contain the configured boot menu reader and writer even when a stale cached EFI exists. Compare Android boot fields from direct and menu s…"
+    },
+    {
+      "id": "pitfall:176",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#176",
+      "anchor": "",
+      "start_line": 2463,
+      "end_line": 2474,
+      "title": "Pitfall #176 [P1] plugin_store_lifecycle",
+      "display_title": "plugin_store_lifecycle",
+      "severity": "P1",
+      "subsystem": "plugin_store_lifecycle",
+      "pitfalls": [
+        176
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "plugin_store_lifecycle"
+      ],
+      "excerpt": "Pending plugins lacked an uninstall path. Bind GitHub listings to the publishing repository, check the package hash and capabilities, invalidate changed executable approvals and remove slot selections on uninstall."
     },
     {
       "id": "playbook:playbook",

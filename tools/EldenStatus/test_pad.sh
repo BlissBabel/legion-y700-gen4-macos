@@ -472,5 +472,5 @@ assert(safePad.theme.id == TrackpadThemeSpec.defaultTheme.id)
 assert(safePad.gestures.id == TrackpadGesturesSpec.defaultGestures.id)
 print("trackpad theme/gesture packs and safe mode fallback passed")
 TESTS
-swiftc -warnings-as-errors "$tmp/main.swift" -o "$tmp/test"
+swiftc -warnings-as-errors ../EldenPluginContract.swift "$tmp/main.swift" -o "$tmp/test"
 "$tmp/test"

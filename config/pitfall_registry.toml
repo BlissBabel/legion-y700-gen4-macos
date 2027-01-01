@@ -2458,3 +2458,17 @@ guards = [
   "test_android_boot.py::test_collect_direct_and_menu_boots",
   "test_android_boot.py::test_restricted_proc_and_failed_adb_never_infer_missing_key",
 ]
+
+[[pitfalls]]
+id = 176
+workspace_ids = []
+severity = "P1"
+subsystem = "plugin_store_lifecycle"
+enforcement = "automated_guard"
+summary = "Pending plugins lacked an uninstall path. Bind GitHub listings to the publishing repository, check the package hash and capabilities, invalidate changed executable approvals and remove slot selections on uninstall."
+guards = [
+  "tools/EldenToolbox/PluginStore.swift::token:static func matches(",
+  "tools/EldenPluginContract.swift::token:static func uninstall(",
+  "tools/EldenStatus/test_plugin_system.sh::token:desktop bridge, panel launch",
+  "test_pack_eldenpack.py::test_pitfall176_community_store_contract",
+]

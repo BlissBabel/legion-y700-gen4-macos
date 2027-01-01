@@ -804,11 +804,80 @@ struct TestEldenToolbox {
         if let repoRoot = repoCandidates.first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("registry/plugins-v2.json").path) }) {
             let regData = try Data(contentsOf: repoRoot.appendingPathComponent("registry/plugins-v2.json"))
             let catalog = try JSONDecoder().decode(EldenStoreCatalog.self, from: regData)
-            precondition(catalog.schemaVersion == 2 && catalog.items.count >= 5)
+            precondition(catalog.schemaVersion == 2 && !catalog.items.isEmpty)
 
             let emptyDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("elden-tb-empty-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: emptyDir) }
+            precondition(catalog.items.allSatisfy(PluginStore.valid))
+            precondition(!catalog.items.contains { $0.id.hasPrefix("com.elden.example.") })
+            let generated = emptyDir.appendingPathComponent("generated")
+            let creator = Process()
+            creator.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            creator.arguments = ["python3", "scripts/create_plugin_repo.py", "Community/Frost", generated.path]
+            creator.currentDirectoryURL = repoRoot
+            try creator.run()
+            creator.waitUntilExit()
+            precondition(creator.terminationStatus == 0)
+            let packer = Process()
+            packer.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            packer.arguments = ["python3", "pack_eldenpack.py", "plugin", "--github", "Community/Frost", "--tag", "v1.0.0"]
+            packer.currentDirectoryURL = generated
+            packer.standardOutput = FileHandle.nullDevice
+            try packer.run()
+            packer.waitUntilExit()
+            precondition(packer.terminationStatus == 0)
+            let metadata = try Data(contentsOf: generated.appendingPathComponent("dist/elden-plugin.json"))
+            let search = Data(#"{"incomplete_results":false,"total_count":2,"items":[{"full_name":"Community/Frost"},{"full_name":"Other/Frost"}]}"#.utf8)
+            let cache = emptyDir.appendingPathComponent("cache")
+            let discovery = PluginStore(cacheDir: cache) { url in
+                if url.host == "api.github.com" {
+                    precondition(url.absoluteString.contains("elden-plugin"))
+                    return search
+                }
+                if url.host == "github.com" {
+                    precondition(url.path.hasSuffix("/releases/latest/download/elden-plugin.json"))
+                    return metadata
+                }
+                return regData
+            }
+            var onlyOfficial = feedStore
+            onlyOfficial.discoverGitHub = false
+            let fallbackStore = PluginStore(cacheDir: cache) { url in
+                if url.host == "elden.0v0.live" { return Data("invalid".utf8) }
+                precondition(url.absoluteString == EldenPluginFeedStore.officialFeedURL)
+                return regData
+            }
+            let fallbackResult = await fallbackStore.load(onlyOfficial, force: true)
+            precondition(fallbackResult.listings.count == catalog.items.count)
+            let results = await discovery.load(feedStore, force: true)
+            precondition(results.failures.isEmpty && results.listings.count == catalog.items.count + 1)
+            let frost = results.listings.last!
+            precondition(frost.feedName == "Community/Frost" && frost.id == "io.github.community.frost")
+            let pluginRoot = emptyDir.appendingPathComponent("Plugins")
+            let installed = try EldenPackInstaller.install(packURL: generated.appendingPathComponent("dist/plugin.eldenpack"),
+                                                            destinationDir: pluginRoot, listing: frost.item).get()
+            precondition(installed.pluginId == frost.id && installed.slot == .keyboardTheme)
+            var noGitHub = feedStore
+            noGitHub.discoverGitHub = false
+            let offline = PluginStore(cacheDir: cache) { _ in throw PluginStore.FetchError.rateLimited }
+            let retained = await offline.load(feedStore, force: true)
+            precondition(retained.failures.count == 2 && retained.listings.map(\.id) == results.listings.map(\.id))
+            let optedOut = await offline.load(noGitHub, force: false)
+            precondition(optedOut.failures.isEmpty && optedOut.listings.count == catalog.items.count)
+            let legacy = try JSONDecoder().decode(EldenPluginFeedStore.self, from: Data(#"{"version":2,"feeds":[]}"#.utf8))
+            precondition(legacy.githubEnabled)
+            let discovered = EldenPluginDiscovery.discoverAll(builtinDir: cache, adminDir: cache, userDir: pluginRoot)
+            let theme = discovered.first!
+            var disabled = EldenPluginTrustStore()
+            disabled.setEnabled(theme, enabled: false)
+            let trust = emptyDir.appendingPathComponent("plugin_state.json")
+            try disabled.save(to: trust)
+            precondition(EldenPluginDiscovery.enabledPacks(builtinDir: cache, adminDir: cache, userDir: pluginRoot).isEmpty)
+            try EldenPackInstaller.uninstall(theme, directory: pluginRoot, trustURL: trust,
+                                             slotURL: emptyDir.appendingPathComponent("slot_state.json"))
+            precondition(EldenPluginTrustStore.load(from: trust).records.isEmpty)
+            print("PASS: generated GitHub template, topic discovery, repository binding, cache, install, disable and removal")
             var totalBuiltinPacks = 0
             for group in ["keyboard-packs", "center-packs", "overlay-packs", "trackpad-packs", "lockscreen-packs", "automation-packs"] {
                 let gDir = repoRoot.appendingPathComponent("plugins/builtin/\(group)", isDirectory: true)
