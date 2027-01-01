@@ -28,6 +28,11 @@ private final class TestMic: SpeechCapture {
     }
 
     @MainActor static func lifecycle() async throws {
+        for pack in SpeechPack.all {
+            let urls = pack.downloadURLs
+            precondition(urls.first?.absoluteString == "https://elden.0v0.live/downloads/tinyasr/\(pack.sha256)/\(pack.file).gz")
+            precondition(urls.dropFirst().map(\.host) == ["dkaraush.github.io", "raw.githubusercontent.com"])
+        }
         let mic = TestMic(), field = TestField()
         let speech = Dictation(prepare: { _ in }, capture: { mic }, recognize: { _, _ in
             Thread.sleep(forTimeInterval: 0.06)

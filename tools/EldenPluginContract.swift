@@ -1488,7 +1488,7 @@ struct EldenPluginFeedStore: Codable, Equatable, Sendable {
     static let officialFeedURL = "https://raw.githubusercontent.com/chenyuhao0628/legion-y700-gen4-macos/main/registry/plugins-v2.json"
     static let officialFeed = EldenPluginFeedSource(
         id: "org.elden.official",
-        name: "官方精选源 (GitHub)",
+        name: "官方精选源",
         url: officialFeedURL,
         isOfficial: true,
         enabled: true
@@ -1600,6 +1600,12 @@ struct EldenStoreCatalog: Codable, Equatable, Sendable {
 }
 
 enum EldenPluginFeedURLResolver {
+    static func feedURLs(_ feed: EldenPluginFeedSource) -> [URL] {
+        let originals = candidateURLs(for: feed.url)
+        guard feed.isOfficial, feed.url == EldenPluginFeedStore.officialFeedURL else { return originals }
+        return [URL(string: "https://elden.0v0.live/api/v1/plugins/official")!] + originals
+    }
+
     private static let githubMirrorPrefixes = [
         "https://gh-proxy.org/",
         "https://wget.la/",
