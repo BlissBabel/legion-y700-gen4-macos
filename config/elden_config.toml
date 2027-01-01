@@ -662,6 +662,9 @@ extra_boot_args = [
   "sm8750-wifi-sheng=0x7b",
   "sm8750-wifi-country=CN",
   "sm8750-usb=2",
+  # Experimental long-edge SuperSpeed gadget. Keep off pending orientation, resume and dock tests.
+  # See docs/USB3_DEVICE.zh.md for modes 1 (auto), 2/3 (bench orientation overrides).
+  # "elden-usb3-device=1",
   "sm8750-usb-net=1",
   "sm8750-usb-net-txflow=1",
   "sm8750-usb-shell=1",

@@ -2473,3 +2473,18 @@ guards = [
   "test_desktop_extras.py::test_desktop_display_and_gestures",
   "test_pack_eldenpack.py::test_pitfall176_community_store_contract",
 ]
+
+[[pitfalls]]
+id = 177
+workspace_ids = []
+severity = "P2"
+subsystem = "usb3_device"
+summary = "The long-edge PHY can report ready while the gadget still enumerates at 480 Mb/s. Keep SuperSpeed opt-in, rebuild the port owner and gadget together, and verify both host link speed and DWC3 connection speed on the same cable and orientation. Wait for confirmed long-edge routing, retry stale cancellations after UTMI recovery, and suppress actual failures until detach."
+enforcement = "script_and_live"
+guards = [
+  "verify_release.py::check_usb3_device_args",
+  "test_verify_release.py::test_usb3_device_is_opt_in_and_requires_paired_drivers",
+  "run_upstream_host_tests.sh::suite:usb_handoff",
+  "run_upstream_host_tests.sh::suite:usb_gadget",
+  "run_upstream_host_tests.sh::suite:usb_host_mux",
+]
