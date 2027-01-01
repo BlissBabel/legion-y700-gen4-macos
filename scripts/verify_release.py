@@ -687,7 +687,6 @@ def check_boot_bin(
                 k, v = tok.split("=", 1)
                 token_map.setdefault(k, []).append(v)
 
-        errors.extend(check_usb3_device_args(token_map, drivers_set, data))
         missing_args: list[str] = []
         for a in cfg["modules"].get("required_boot_args", []):
             if a not in tokens:
@@ -727,8 +726,12 @@ def check_boot_bin(
         for dpu_s in token_map.get("sm8750-dpu-still", []):
             if dpu_s not in ("0", "1"):
                 errors.append(f"FORBIDDEN: unsupported sm8750-dpu-still={dpu_s} (only 0 or 1 allowed)")
-        kc_audio_blob = _kernel_payload_slice(data)
-        has_hw_rms_agc = AW88461_HAGC_RMS_MARKER in kc_audio_blob
+        kc_boot_blob = _kernel_payload_slice(data)
+        if "elden-usb3-device" in token_map:
+            # Strings in the appended project image do not identify the linked drivers.
+            kc_drivers = {m.decode("ascii") for m in DRIVER_RE.findall(kc_boot_blob)}
+            errors.extend(check_usb3_device_args(token_map, kc_drivers, kc_boot_blob))
+        has_hw_rms_agc = AW88461_HAGC_RMS_MARKER in kc_boot_blob
         min_audio_atten = 53 if has_hw_rms_agc else 107
         atten_floor_desc = "Hardware RMS AGC floor" if has_hw_rms_agc else "~-9 dB anti-burnout floor"
         atten_list = token_map.get("elden-audio-atten", [])

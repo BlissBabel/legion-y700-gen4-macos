@@ -2484,6 +2484,7 @@ enforcement = "script_and_live"
 guards = [
   "verify_release.py::check_usb3_device_args",
   "test_verify_release.py::test_usb3_device_is_opt_in_and_requires_paired_drivers",
+  "test_verify_release.py::test_usb3_requires_both_drivers_in_the_linked_kernel",
   "run_upstream_host_tests.sh::suite:usb_handoff",
   "run_upstream_host_tests.sh::suite:usb_gadget",
   "run_upstream_host_tests.sh::suite:usb_host_mux",

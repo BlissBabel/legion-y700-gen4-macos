@@ -187,6 +187,32 @@ class TestEldenSafetyGates(unittest.TestCase):
         for stale in (markers[:80], markers[80:]):
             self.assertTrue(vr.check_usb3_device_args(args, drivers, stale))
 
+    def test_usb3_requires_both_drivers_in_the_linked_kernel(self) -> None:
+        import struct
+
+        profile = "gpu_touch_wifi_usb_v017_dpuflip"
+        gadget = b"takeover: PIPE clock selection mismatch"
+        host = b"USB 3 device: returned to UTMI"
+        body = build_synthetic_boot_bin(self.cfg, profile, extra_blobs=[
+            b"EldenDpFsa4480:\0sm8750-backlight\0sm8750-touch\0", gadget + b"\0", host + b"\0",
+        ]).replace(b"sm8750-usb=2", b"sm8750-usb=2 elden-usb3-device=1", 1)
+        # A single MH_FILESET segment followed by a separate non-kernel payload.
+        size = 32 + 72 + len(body)
+        header = struct.pack("<8I", 0xFEEDFACF, 0x100000C, 0, 12, 1, 72, 0, 0)
+        segment = struct.pack("<II16s4Q4I", 0x19, 72, b"__TEXT", 0, size, 0, size, 5, 5, 0, 0)
+        with tempfile.TemporaryDirectory() as td:
+            boot = Path(td) / "BOOT.BIN"
+            boot.write_bytes(header + segment + body)
+            self.assertEqual(vr.check_boot_bin(boot, self.cfg, profile)[0], [])
+            for driver, marker in (("Sm8750Dwc3", gadget), ("Sm8750UsbHost", host)):
+                for field in (marker, f"org.erhai.driver.{driver}".encode("ascii")):
+                    with self.subTest(driver=driver, field=field):
+                        self.assertIn(field, body)
+                        kernel = body.replace(field, bytes(len(field)))
+                        boot.write_bytes(header + segment + kernel + field + b"\0")
+                        errors, _, _ = vr.check_boot_bin(boot, self.cfg, profile)
+                        self.assertIn(f"elden-usb3-device requires a rebuilt {driver}", errors)
+
     def test_qdl_xml_templates_pass(self) -> None:
         errs, progs = vr.check_qdl_xml(REPO_ROOT / "templates/qdl/flash_esp.xml", self.cfg, allow_boot_a=False)
         self.assertEqual(errs, [])
