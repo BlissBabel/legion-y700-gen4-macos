@@ -121,6 +121,7 @@ KNOWN_BOARD_BOOT_ARG_KEYS = frozenset({
     "elden-pen-palm",
     "elden-pen-palm-grace-ms",
     "elden-sdhc",
+    "elden-double-tap",
     "elden-touch-dma",
     "elden-touch-dma-hz",
     "erhai-backlight",
@@ -1407,6 +1408,17 @@ def check_boot_bin(
                         f"UFS WB REDLINE (P-NEG-4): native-ufs-wb=1 with native-ufs-suspend=1 requires "
                         f"Hibern8 resume re-check ('UfsWbResumeChecks') in {path.name}"
                     )
+
+        # Standalone display wake needs a kernel-side request, even before login.
+        taps = token_map.get("elden-double-tap", [])
+        if "elden-double-tap" in tokens or (taps and taps not in (["0"], ["1"])):
+            errors.append("elden-double-tap expects a single 0 or 1")
+        elif taps == ["1"]:
+            gate = cfg.get("optional_boot_args", {}).get("elden-double-tap")
+            if not gate or gate["required_driver"] not in drivers_set or not all(
+                marker.encode("ascii") in data for marker in gate["required_markers"]
+            ):
+                errors.append("elden-double-tap=1 requires ErhaiTouch with in-kernel display wake")
 
         # Track perf_touch_geni_spi (P6 / Pitfall #54): QUPv3_1 GENI SE4 SE-DMA gate.
         tdma_vals = [t.split("=", 1)[1] for t in info["boot_args_tokens"] if t.startswith("elden-touch-dma=")]

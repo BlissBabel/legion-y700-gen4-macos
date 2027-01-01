@@ -108,6 +108,28 @@ class TestEldenSafetyGates(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.cfg = tomllib.loads(CONFIG_PATH.read_text())
 
+    def test_elden_double_tap_gate(self) -> None:
+        cfg = self.cfg
+        profile = "gpu_touch_wifi_usb_safe"
+        gate = cfg["optional_boot_args"]["elden-double-tap"]
+        self.assertEqual(gate["default"], 0)
+        markers = [s.encode() for s in gate["required_markers"]]
+        base = ["-v", *cfg["modules"]["required_boot_args"],
+                *cfg["profiles"][profile]["extra_boot_args"], "erhai-boot-guard=300"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "BOOT.BIN"
+            for arg, blobs, valid in [
+                ("", [], True), ("=0", [], True), ("=1", markers, True),
+                ("=1", markers[:-1], False), ("=2", markers, False),
+                ("=1 elden-double-tap=0", markers, False),
+            ]:
+                with self.subTest(arg=arg, valid=valid):
+                    args = " ".join(base + (["elden-double-tap" + arg] if arg else []))
+                    path.write_bytes(build_synthetic_boot_bin(
+                        cfg, profile, extra_blobs=blobs, boot_args_override=args))
+                    errors, _, _ = vr.check_boot_bin(path, cfg, profile)
+                    self.assertEqual(not any("elden-double-tap" in e for e in errors), valid, errors)
+
     def test_profiles_contain_zero_banned_modules(self) -> None:
         banned = set(self.cfg["modules"]["banned_module_names"])
         for pname, prof in self.cfg["profiles"].items():

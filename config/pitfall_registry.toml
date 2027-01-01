@@ -2232,3 +2232,15 @@ guards = [
   "tools/EldenUnlock/tests/test_elden_unlock_core.cpp::token:testLoginWindowReaper",
   "test_verify_release.py::test_elden_unlock_suite_localization_and_safety",
 ]
+
+[[pitfalls]]
+id = 163
+workspace_ids = []
+severity = "P1"
+subsystem = "elden_touch_display_wake"
+enforcement = "automated_guard"
+summary = "Display off and system sleep are distinct. Listening for double taps requires a live IRQ and must never keep SPI running through system sleep or send dark contacts to HID. A helper-only kernel cannot service a pre-login wake request."
+guards = [
+  "patches/v1.0.0-elden/03-touch-pen-vkbd.patch::token:root->requestUserActive(this, \"Elden double tap\")",
+  "test_verify_release.py::test_elden_double_tap_gate",
+]

@@ -716,3 +716,9 @@ extra_boot_args = [
   "erhai-reset-cause-sdam=0x6e",
   "erhai-panic-record=0xc2200000",
 ]
+
+# Opt in on NT36536 builds only. Keep stock display-off power policy by default.
+[optional_boot_args.elden-double-tap]
+default = 0
+required_driver = "org.erhai.driver.ErhaiTouch"
+required_markers = ["EldenDoubleTapEnabled", "EldenDoubleTapMs", "Elden double tap"]
