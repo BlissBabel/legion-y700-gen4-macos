@@ -96,7 +96,7 @@ index d64d0395..56976149 100644
 +           stockFirmwareContainsAscii(bytes, length, "Elden Root CA1");
 +}
 diff --git a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
-index 705dc331..24789b38 100644
+index 705dc331..0ad78fea 100644
 --- a/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
 +++ b/drivers/soc/gpu/Sm8750Gpu/adreno830/A830Dcvs.cpp
 @@ -13,6 +13,8 @@ namespace {
@@ -108,6 +108,15 @@ index 705dc331..24789b38 100644
  
  constexpr uint32_t gmuReg(uint32_t dword) {return A830_GMU_REG_BYTE(dword);}
  /* 19.2 MHz XO ticks to ns: 1e9 / 19.2e6 = 625 / 12. */
+@@ -31,7 +33,7 @@ void threadBody(void *argument) {static_cast<A830Dcvs *>(argument)->run();}
+ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,const A830PowerIo &io,const A830PowerEnv &env,
+                         const A830DcvsOps &ops,A830PowerState *power,A830Recovery *recovery,const Sm8750TsensIo *tsens)
+ {
+-    if(!power || !io.read32 || !env.nowNs || !env.wake || !env.lock || !env.unlock || !ops.perfVote)return kIOReturnBadArgument;
++    if(!power || !io.read32 || !env.nowNs || !env.lock || !env.unlock || !ops.perfVote)return kIOReturnBadArgument;
+     if(!table.levels || !table.count || table.count>Adreno830LevelMax || !table.ddrKbps || !table.ddrLevels)
+         return kIOReturnBadArgument;
+     for(unsigned i=0;i<table.count;++i) {
 @@ -49,9 +51,17 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
      Sm8750ThermalInit(&thermal_);
      level_=config.initialLevel;bus_=config.initialBus;
@@ -135,6 +144,15 @@ index 705dc331..24789b38 100644
  }
  
  IOReturn A830Dcvs::start()
+@@ -110,7 +122,7 @@ void A830Dcvs::run()
+ {
+     for(;;) {
+         const uint64_t now=env_.nowNs(env_.context);
+-        env_.wait(env_.context,serviceTick(now));
++        power_->waitService(serviceTick(now));
+     }
+ }
+
 @@ -168,8 +180,8 @@ uint32_t A830Dcvs::abQuantize(uint32_t abKbps,uint32_t topKbps)
  void A830Dcvs::updateWakeTargets()
  {
@@ -146,7 +164,57 @@ index 705dc331..24789b38 100644
      power_->setWakeTargets(submit,busOf(submit),touch,busOf(touch));
  }
  
-@@ -262,8 +274,8 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+@@ -184,13 +196,13 @@ void A830Dcvs::noteSubmit()
+     const bool burst=now-previous>=ms(config_.burstGapMs);
+     if(burst)__atomic_fetch_add(&stats_.burstStarts,1u,__ATOMIC_RELAXED);
+     else if(__atomic_load_n(&level_,__ATOMIC_ACQUIRE)<=1)__atomic_fetch_add(&stats_.lowSubmits,1u,__ATOMIC_RELAXED);
+-    if(__atomic_load_n(&idle_,__ATOMIC_SEQ_CST))env_.wake(env_.context);
++    if(__atomic_load_n(&idle_,__ATOMIC_SEQ_CST))power_->wakeService();
+ }
+
+ void A830Dcvs::noteInput()
+ {
+     __atomic_fetch_add(&inputEvents_,1u,__ATOMIC_RELEASE);
+-    env_.wake(env_.context);
++    power_->wakeService();
+ }
+
+ void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period)
+@@ -233,16 +245,16 @@ void A830Dcvs::requestBoost(uint32_t khz,uint32_t holdMs,uint32_t capKhz)
+     __atomic_store_n(&boostKhz_,now>=end?khz:(khz>floor?khz:floor),__ATOMIC_RELEASE);
+     if(until>end)__atomic_store_n(&boostUntilNs_,until,__ATOMIC_RELEASE);
+     __atomic_fetch_add(&stats_.boostRequests,1u,__ATOMIC_RELAXED);
+-    env_.wake(env_.context);
++    power_->wakeService();
+ }
+
+ void A830Dcvs::park()
+ {
+-    if(!__atomic_exchange_n(&parked_,1u,__ATOMIC_ACQ_REL))env_.wake(env_.context);
++    if(!__atomic_exchange_n(&parked_,1u,__ATOMIC_ACQ_REL))power_->wakeService();
+ }
+
+ void A830Dcvs::noteCeiling() {
+-    env_.wake(env_.context);
++    power_->wakeService();
+ }
+
+ /* ---- service thread ------------------------------------------------------------------------------------------------ */
+@@ -250,11 +262,13 @@ void A830Dcvs::noteCeiling() {
+ uint64_t A830Dcvs::serviceTick(uint64_t now)
+ {
+     if(!initialized_)return now+ms(1000);
++    account(now);
+     /* 1. A pending recovery first: nothing else may touch the GPU meanwhile. */
+     if(recovery_ && recovery_->pending()) {
+         recovery_->runPending();
+         haveSample_=false;   /* the GMU busy counter restarted with the GMU */
+         now=env_.nowNs(env_.context);
++        account(now);
+     }
+     if(recovery_ && recovery_->lost()) {
+         publishThermal(false);
+@@ -262,8 +276,8 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
          return nextStatus_;
      }
      /* A reset is coming (park()): the knob ceiling and the floor go to the lowest level for the rest of the boot. */
@@ -157,7 +225,7 @@ index 705dc331..24789b38 100644
          updateWakeTargets();
      }
      /* UniXNU-piano: the external ceiling as last set (adreno830_dcvs_set_ceiling); the vote below goes under it at once. */
-@@ -272,6 +284,21 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+@@ -272,6 +286,21 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
          const uint8_t want=khz?levelAtMost(khz):0;
          if(want!=externalCeiling_) {externalCeiling_=want;updateWakeTargets();}
      }
@@ -179,7 +247,48 @@ index 705dc331..24789b38 100644
      /* 2. The display's power (the screen rule, pagani-screenoff bit 1), then touches: boost, and the slumber pre-wake. */
      if(power_->config().screenSlumber!=A830SlumberOff) {
          const bool off=(__atomic_load_n(&pagani_screen_state,__ATOMIC_ACQUIRE)&1u)!=0;
-@@ -407,7 +434,7 @@ void A830Dcvs::window(uint64_t now)
+@@ -286,7 +315,6 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+     if(active) {
+         /* After a wake or a recovery the GMU runs what it was started with. */
+         if(power_->votedLevel()!=level_ || power_->votedBus()!=bus_) {
+-            account(now);
+             bus_=power_->votedBus();
+             __atomic_store_n(&level_,power_->votedLevel(),__ATOMIC_RELEASE);
+             __atomic_store_n(&levelSince_,now,__ATOMIC_RELEASE);
+@@ -312,7 +340,6 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
+         /* Asleep, or being recovered: no register, no vote. The next GMU start gets the floor or a boost still running (HFI M9;
+          * A830PowerState raises it for the submission or the touch that wakes the GPU). */
+         haveSample_=false;
+-        account(now);
+         publishThermal(false);   /* no sensor read while asleep: the CPU governor sees no GPU limit */
+         governor_.pause();
+         __atomic_store_n(&idle_,true,__ATOMIC_RELEASE);
+@@ -354,14 +381,19 @@ uint64_t A830Dcvs::readBusy()
+
+ void A830Dcvs::account(uint64_t now)
+ {
+-    if(now>lastAccount_) {
+-        const uint64_t ns=now-lastAccount_;
+-        const uint8_t at=power_->phase()==A830PowerActive && level_<=Adreno830LevelMax?level_:0;
++    const auto charge=[&](uint8_t at,uint64_t until) {
++        if(until<=lastAccount_)return;
++        const uint64_t ns=until-lastAccount_;
+         residencyNs_[at]+=ns;
+         stats_.levelNs[at]+=ns;
+         khzNs_+=khz(level_)*ns;
+-    }
+-    lastAccount_=now;
++        lastAccount_=until;
++    };
++    const bool active=power_->phase()==A830PowerActive;
++    /* A submission wakes the GPU between two ticks: it was down until then. */
++    const uint64_t up=power_->upSince();
++    if(active)charge(0,up<now?up:now);
++    charge(active && level_<=Adreno830LevelMax?level_:0,now);
+ }
+
+ bool A830Dcvs::measure(uint64_t now,uint32_t *clock)
+@@ -407,7 +439,7 @@ void A830Dcvs::window(uint64_t now)
  uint8_t A830Dcvs::wanted(uint64_t now) const
  {
      if(!config_.governor)return fixedLevel();
@@ -188,7 +297,7 @@ index 705dc331..24789b38 100644
      if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
      if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))level=max8(level,levelAtLeast(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE)));
      return min8(level,ceiling());
-@@ -604,6 +631,29 @@ extern "C" void adreno830_dcvs_set_ceiling(uint32_t khz)
+@@ -604,6 +636,29 @@ extern "C" void adreno830_dcvs_set_ceiling(uint32_t khz)
      if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteCeiling();
  }
  
@@ -361,10 +470,18 @@ index 00000000..4459151f
 +  NativeAdrenoSha256::hash(input, sizeof input, digest);
 +}
 diff --git a/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp b/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp
-index 37a85796..fc611547 100644
+index 37a85796..b64d97c8 100644
 --- a/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp
 +++ b/drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp
-@@ -858,10 +858,10 @@ IOReturn ceilingSet(uintptr_t client, uintptr_t khz)
+@@ -55,6 +55,7 @@ extern "C" uint64_t erhai_gpu_irq_diagnostic(unsigned);
+ #include "Adreno830Status.h"
+ #include "Adreno830Device.h"
+ #include "A830Recovery.h"
++#include "Adreno830Scale.h"
+ #include "GpuFrame.h"
+ #include "GpuUserClient.h"
+ #include "Sm8750BandwidthVotes.h"
+@@ -858,10 +859,10 @@ IOReturn ceilingSet(uintptr_t client, uintptr_t khz)
  }  // namespace
  
  namespace {
@@ -377,7 +494,7 @@ index 37a85796..fc611547 100644
      uint64_t value=erhai_gpu_irq_diagnostic(unsigned(which-4));
      return sysctl_handle_quad(oid,&value,0,req);
    }
-@@ -872,13 +872,25 @@ int gpuControl(struct sysctl_oid *oid,void *,int which,struct sysctl_req *req)
+@@ -872,13 +873,25 @@ int gpuControl(struct sysctl_oid *oid,void *,int which,struct sysctl_req *req)
      IOLockUnlock(gCeilingLock);
    } else if(which==1)value=int(erhai_gpu_max_mhz());
    else if(which==2)value=int(erhai_gpu_irq_control(-1));
@@ -404,7 +521,7 @@ index 37a85796..fc611547 100644
    if(which!=2)return EPERM;
    if(value!=0 && value!=1)return EINVAL;
    erhai_gpu_irq_control(value);   // Applied by the power-serialized service at its next status tick.
-@@ -890,15 +902,17 @@ void registerGpuControls()
+@@ -890,15 +903,17 @@ void registerGpuControls()
    const char *names[]={"sm8750_gpu_max_mhz","sm8750_gpu_max_available_mhz","sm8750_gpu_irq","sm8750_gpu_irq_active",
        "sm8750_gpu_irq_attached","sm8750_gpu_irq_off","sm8750_gpu_irq_polled","sm8750_gpu_irq_count",
        "sm8750_gpu_fence_irqs","sm8750_gpu_fence_signals","sm8750_gpu_irq_attach_result",
@@ -425,6 +542,61 @@ index 37a85796..fc611547 100644
      o.oid_parent=&sysctl__machdep_children;o.oid_number=OID_AUTO;
      o.oid_kind=int((quad?CTLTYPE_QUAD:CTLTYPE_INT)|CTLFLAG_LOCKED|CTLFLAG_OID2|(writable?CTLFLAG_RW:CTLFLAG_RD));
      o.oid_name=names[i];o.oid_handler=gpuControl;o.oid_arg2=int(i);o.oid_fmt=quad?"QU":"I";
+@@ -1402,6 +1417,46 @@ extern "C" int sm8750_gpu_frame_wait(GpuFrame *frame)
+   return status == kIOReturnAborted ? kIOReturnNotResponding : status;
+ }
+
++// IOSurface.kext's exported members, as GpuUserClient.cpp takes a program's surfaces.
++IOMemoryDescriptor *surfaceMemory(const OSObject *) __asm("__ZNK9IOSurface19getMemoryDescriptorEv");
++uint64_t surfaceOffset(const OSObject *) __asm("__ZNK9IOSurface14getAllocOffsetEv");
++uint64_t surfaceBytes(const OSObject *) __asm("__ZNK9IOSurface12getAllocSizeEv");
++
++namespace {
++Adreno830Scaler gScaler;   // the copy thread's of the external display (Sm8750GpuScale.h)
++
++IOReturn scaleFrame(const GpuScale *request)
++{
++  if (!request) {
++    gScaler.stop();
++    return kIOReturnSuccess;
++  }
++  GpuDevice *device = GpuStarted();
++  if (!device) return kIOReturnNotReady;
++  if (!gScaler.ready()) {
++    auto *page = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, GpuPageBytes, GpuPageSize);
++    if (!page) return kIOReturnNoMemory;
++    memset(page->getBytesNoCopy(), 0, GpuPageBytes);
++    GpuConnection *connection = device->open(static_cast<GpuPage *>(page->getBytesNoCopy()), page, 0, "external display", true);
++    if (!connection) {
++      page->release();
++      return kIOReturnNoMemory;
++    }
++    if (const IOReturn status = gScaler.start(device, connection)) return status;
++  }
++  auto *surface = static_cast<OSObject *>(const_cast<void *>(request->surface));
++  surface->retain();
++  if (const IOReturn status = gScaler.draw(*request, surface, surfaceMemory(surface), surfaceOffset(surface), surfaceBytes(surface)))
++    return status;
++  // To the clock the frame is all of it: from the start of the job that wrote the surface until now.
++  const uint64_t done = mach_absolute_time();
++  GpuRun written{};
++  if (device->waitSurface(surface, done, &written) == kIOReturnSuccess && written.done)
++    adreno830_dcvs_frame(GpuAbsToNs(written.since), GpuAbsToNs(done), GpuAbsToNs(request->wanted), GpuAbsToNs(request->period));
++  return kIOReturnSuccess;
++}
++}  // namespace
++
+ IOReturn Sm8750Gpu::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
+                                          void *param4)
+ {
+@@ -1409,6 +1464,7 @@ IOReturn Sm8750Gpu::callPlatformFunction(const OSSymbol *functionName, bool wait
+   if (functionName && functionName->isEqualTo(kGpuFrameFunction)) {
+     return param1 ? sm8750_gpu_frame_wait(static_cast<GpuFrame *>(param1)) : kIOReturnBadArgument;
+   }
++  if (functionName && functionName->isEqualTo(kGpuScaleFunction)) return scaleFrame(static_cast<const GpuScale *>(param1));
+   // Sm8750Thermal's passive trip (docs/drivers/thermal.md §10.5) and the power profile (Sm8750Policy, docs/policy.md §5.3): a reversible
+   // DCVS ceiling, param1 = kHz (0 clears), param2 = the caller's slot (null: 0, thermal; 1 the power profile; 2..3 free). The lowest
+   // non-zero slot is the ceiling (Sm8750GpuCeiling.h, adreno830_dcvs_set_ceiling; one set before S10 applies when the DCVS starts). A line
 diff --git a/drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp b/drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp
 index 71e22dcb..cf642928 100644
 --- a/drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp

@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts.split_elden_patch import load_series_diffs
 from tools.EldenMetalNPU.native import graphics, stage
 from tools.EldenMetalNPU.runtime import driver
 
@@ -12,11 +13,10 @@ from tools.EldenMetalNPU.runtime import driver
 class Turnip12(unittest.TestCase):
     def test_lockstep(self):
         patches = Path(__file__).resolve().parents[1] / "patches/v1.1.0-elden"
-        series = (patches / "series").read_text().splitlines()
-        changes = (patches / "06-turnipmetal-1.2.patch").read_text()
+        series, files = load_series_diffs(patches)
         self.assertLess(series.index("06-gpu.patch"), series.index("06-turnipmetal-1.2.patch"))
         self.assertEqual(stage.METAL, driver.PIN)
-        self.assertIn(f'+commit = "{driver.PIN}"', changes)
+        self.assertIn(f'+commit = "{driver.PIN}"', files["pins/turnipmetal.lock.toml"])
 
     def test_unknown_gpu_layout_fails_before_compile(self):
         with tempfile.TemporaryDirectory() as folder:
