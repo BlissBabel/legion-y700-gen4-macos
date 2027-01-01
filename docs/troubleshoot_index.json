@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "scripts/elden_kb.py",
   "counts": {
-    "total": 226,
+    "total": 227,
     "troubleshooting": 38,
-    "pitfalls": 165,
+    "pitfalls": 166,
     "playbook": 23
   },
   "entries": [
@@ -4800,7 +4800,7 @@
       "section": "#165",
       "anchor": "",
       "start_line": 2264,
-      "end_line": 2275,
+      "end_line": 2276,
       "title": "Pitfall #165 [P1] toolkit_ota_manifest_packaging",
       "display_title": "toolkit_ota_manifest_packaging",
       "severity": "P1",
@@ -4815,6 +4815,30 @@
         "test_verify_prebuilt_dist_checks_ota_manifest_and_self_update_guards"
       ],
       "excerpt": "scripts/builder/elden_toolkit.py skipped every entry in scripts/elden-ota-files.txt starting with 'tools/' (intending only to skip tools/EldenOta/elden-self-update.py), silently omitting tools/elden-airplay-fix.sh from embedded EldenCenter…"
+    },
+    {
+      "id": "pitfall:166",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#166",
+      "anchor": "",
+      "start_line": 2278,
+      "end_line": 2292,
+      "title": "Pitfall #166 [P0] installer_ui_stale_binary_repack",
+      "display_title": "installer_ui_stale_binary_repack",
+      "severity": "P0",
+      "subsystem": "installer_ui_stale_binary_repack",
+      "pitfalls": [
+        166
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "installer_ui_stale_binary_repack",
+        "build_unknown_screen",
+        "ELDEN_UI_SRC_SHA256"
+      ],
+      "excerpt": "Fast installer relinking reused a stale v1.0.5 erhai-installer-ui binary (f9c837775886, compiled before PR #75 diagnostics and c361dd3 done-screen fixes) alongside updated elden_setup_server.py (ask_diagnostics=True), leaving a blank conte…"
     },
     {
       "id": "playbook:playbook",

@@ -1431,6 +1431,30 @@ static void build_error(const cJSON *m)
     button(row, 340, 120, T(S_POWEROFF_BTN), 0, on_action, "poweroff");
 }
 
+static void build_unknown_screen(const char *screen_name)
+{
+    char a[256];
+    lv_obj_t *card = box(root, 0, 0, 1960, LV_SIZE_CONTENT, C_CARD, C_AMBER, 2, 32);
+    lv_obj_set_style_pad_all(card, 64, 0);
+    lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(card, 24, 0);
+    lv_obj_align(card, LV_ALIGN_CENTER, 0, 20);
+
+    text(card, lang ? "Unsupported Installer Screen" : "安装器界面版本不匹配", F_TITLE_B, C_AMBER, 0);
+    snprintf(a, sizeof a,
+             lang ? "Screen \"%s\" is not supported by this UI binary. Re-download the latest installer image."
+                  : "当前安装器界面程序不支持页面「%s」，请重新下载最新版安装器镜像。",
+             (screen_name && *screen_name) ? screen_name : "(empty)");
+    lv_obj_t *d = box(card, 0, 0, 1832, LV_SIZE_CONTENT, C_WELL, C_BDR, 1, 20);
+    lv_obj_set_style_pad_all(d, 32, 0);
+    text(d, a, F_BODY, C_FG, 1760);
+
+    lv_obj_t *row = stack(card, LV_FLEX_FLOW_ROW, 28);
+    button(row, 420, 120, T(S_RETRY), 1, on_action, "back");
+    button(row, 340, 120, T(S_REBOOT_BTN), 0, on_action, "reboot");
+    button(row, 340, 120, T(S_POWEROFF_BTN), 0, on_action, "poweroff");
+}
+
 static void draw(const cJSON *m, int entering)
 {
     const char *s = jstr(m, "screen");
@@ -1460,7 +1484,11 @@ static void draw(const cJSON *m, int entering)
     else if (!strcmp(s, "done")) {
         if (entering) countdown = (int)jnum(m, "reboot_s", 10);
         build_done(m);
-    } else if (!strcmp(s, "error")) build_error(m);
+    } else if (!strcmp(s, "error")) {
+        build_error(m);
+    } else {
+        build_unknown_screen(s);
+    }
 }
 
 static void redraw(void)

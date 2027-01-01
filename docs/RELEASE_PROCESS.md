@@ -97,6 +97,8 @@ git checkout dev  && git merge --no-ff origin/main && git push origin dev    # �
    python3 scripts/verify_release.py --xml templates/qdl/flash_esp.xml
    python3 scripts/verify_release.py --xml templates/qdl/flash_stage2b_full.xml --allow-boot-a
    python3 scripts/builder/elden-pack-prebuilt.py verify --dist "$OUT" --toolkit-dir "$OUT" --require-current-drivers
+   python3 scripts/builder/elden-installer-build.py --audit-image "$OUT/elden-installer.img" --elden-repo . --prebuilt-sums "$OUT/PREBUILT-SHA256SUMS"
+   python3 scripts/builder/elden-installer-build.py --audit-image "$OUT/elden-installer-gki-v4.img" --elden-repo . --prebuilt-sums "$OUT/PREBUILT-SHA256SUMS"
    ```
 
    确认 `prebuilt-manifest.json` 的 `release_tag` 与标签一致，核对所有 SHA-256。发布内容不得包含 Apple 二进制或联想/高通原厂固件。
