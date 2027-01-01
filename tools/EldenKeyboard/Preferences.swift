@@ -81,6 +81,64 @@ enum KeyboardTransparency {
     }
 }
 
+/// Hardware SRAM waveforms built into ErhaiButtons/EldenHaptics (dual AW86937 170Hz LRA).
+enum HapticMode: Int, Codable, CaseIterable, Sendable {
+    case crisp = 1   // 6ms resonant Hanning pulse
+    case medium = 2  // 12ms resonant Hanning pulse (legacy default)
+    case heavy = 3   // 18ms resonant Hanning pulse
+
+    var title: String {
+        switch self {
+        case .crisp: return "清脆 (6ms)"
+        case .medium: return "标准 (12ms)"
+        case .heavy: return "沉稳 (18ms)"
+        }
+    }
+
+    var duration: TimeInterval {
+        switch self {
+        case .crisp: return 0.006
+        case .medium: return 0.012
+        case .heavy: return 0.018
+        }
+    }
+}
+
+/// Motor routing mask for ErhaiButtons/EldenHaptics (bit0=left 0x5A, bit1=right 0x5B).
+enum HapticMotor: Int, Codable, CaseIterable, Sendable {
+    case both = 3
+    case left = 1
+    case right = 2
+
+    var title: String {
+        switch self {
+        case .both: return "双马达"
+        case .left: return "左马达"
+        case .right: return "右马达"
+        }
+    }
+}
+
+struct HapticConfig: Equatable, Sendable {
+    var mode: HapticMode = .medium
+    var intensity: Double = 76.0 / 96.0 // 0.10...1.0 -> gain 10...96 (0x60 kernel safety cap)
+    var motor: HapticMotor = .both
+
+    static let maxHardwareGain: UInt32 = 0x60 // 96 (75% full-scale kernel safety ceiling)
+
+    var hardwareGain: UInt32 {
+        let clamped = max(0.05, min(1.0, intensity))
+        return max(1, min(Self.maxHardwareGain, UInt32((clamped * Double(Self.maxHardwareGain)).rounded())))
+    }
+
+    /// Packed uint32 for ErhaiButtons "elden-haptic-pulse": (motorMask << 16) | (gain << 8) | wave.
+    var packedCommand: UInt32 {
+        (UInt32(motor.rawValue) << 16) | (hardwareGain << 8) | UInt32(mode.rawValue)
+    }
+
+    var duration: TimeInterval { mode.duration }
+}
+
 struct Shortcut: Codable, Identifiable, Equatable {
     var id = UUID().uuidString
     var name = ""
@@ -548,6 +606,29 @@ struct Preferences: Codable, Equatable {
     var fuzzy = Set<String>()
     var sounds = kEldenKeyboardDefaults.object(forKey: "KeySounds") as? Bool ?? true
     var haptics = kEldenKeyboardDefaults.object(forKey: "KeyHaptics") as? Bool ?? true
+    var hapticMode: HapticMode?
+    var hapticIntensity: Double?
+    var hapticMotor: HapticMotor?
+    var spaceTrackpad2D: Bool?
+    var effectiveHapticMode: HapticMode {
+        get { hapticMode ?? .medium }
+        set { hapticMode = newValue }
+    }
+    var effectiveHapticIntensity: Double {
+        get { max(0.10, min(1.0, hapticIntensity ?? (76.0 / 96.0))) }
+        set { hapticIntensity = max(0.10, min(1.0, newValue)) }
+    }
+    var effectiveHapticMotor: HapticMotor {
+        get { hapticMotor ?? .both }
+        set { hapticMotor = newValue }
+    }
+    var hapticConfig: HapticConfig {
+        HapticConfig(mode: effectiveHapticMode, intensity: effectiveHapticIntensity, motor: effectiveHapticMotor)
+    }
+    var effectiveSpaceTrackpad2D: Bool {
+        get { spaceTrackpad2D == true }
+        set { spaceTrackpad2D = newValue }
+    }
     var auto = kEldenKeyboardDefaults.object(forKey: "AutoShowOnFocus") as? Bool ?? true
     var fullStyle: FullKeyboardStyle?
     var touchStyle: TouchLayoutStyle?
@@ -1531,6 +1612,42 @@ struct KeyboardSettings: View {
                     Section("按键反馈与权限") {
                         Toggle("按键音", isOn: $model.prefs.sounds)
                         Toggle("触感反馈", isOn: $model.prefs.haptics)
+                        if model.prefs.haptics {
+                            LabeledContent("震动模式") {
+                                Picker("震动模式", selection: $model.prefs.effectiveHapticMode) {
+                                    ForEach(HapticMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .frame(width: 260)
+                            }
+                            HStack(spacing: 10) {
+                                Text("震动强度")
+                                Slider(value: $model.prefs.effectiveHapticIntensity, in: 0.10...1.0, step: 0.05) {
+                                    Text("震动强度")
+                                } onEditingChanged: { editing in
+                                    if !editing { model.action?("试震") }
+                                }
+                                .labelsHidden()
+                                Text("\(Int((model.prefs.effectiveHapticIntensity * 100).rounded()))%")
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 38, alignment: .trailing)
+                                Button("试震") { model.action?("试震") }
+                                    .controlSize(.small)
+                            }
+                            LabeledContent("马达选择") {
+                                Picker("马达选择", selection: $model.prefs.effectiveHapticMotor) {
+                                    ForEach(HapticMotor.allCases, id: \.self) { Text($0.title).tag($0) }
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .frame(width: 210)
+                            }
+                            Text("双 AW86937 线性马达 · 驱动内置 3 种 170Hz 硬件波形，强度上限已做 7.0V / 75% 安全保护。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                         HStack {
                             Button("打开系统与App保护覆盖设置…") { model.action?("授权") }
                             Spacer()
@@ -1550,6 +1667,11 @@ struct KeyboardSettings: View {
                         Toggle("英文滑行选词后添加空格", isOn: $model.prefs.autoSpace).disabled(
                             model.mode != .english || !model.canGlide || !model.prefs.glide)
                         Toggle("在空格键上横滑移动光标", isOn: $model.prefs.spaceCursor)
+                        Toggle("长按空格启用 2D 光标触控板（触屏全拼）", isOn: $model.prefs.effectiveSpaceTrackpad2D)
+                            .disabled(!model.prefs.spaceCursor)
+                        Text("开启 2D 光标触控板后，在触屏全拼长按或拖动空格可自由移动光标，双指按住可扩选文本。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                     Section("长按") {
                         Toggle("长按输入键角符号", isOn: $model.prefs.alternate)
@@ -2332,7 +2454,9 @@ private struct WritingGestureInlinePreview: View {
                 HStack(spacing: 4) {
                     Image(systemName: "scribble.variable").font(.system(size: 13, weight: .medium))
                         .foregroundStyle(model.prefs.glide ? Color.accentColor : .secondary)
-                    Image(systemName: "arrow.left.and.right").font(.system(size: 11, weight: .medium))
+                    Image(systemName: model.prefs.spaceCursor && model.prefs.effectiveSpaceTrackpad2D
+                          ? "arrow.up.and.down.and.arrow.left.and.right" : "arrow.left.and.right")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(model.prefs.spaceCursor ? Color.accentColor : .secondary)
                 }
                 RoundedRectangle(cornerRadius: 3)
@@ -2344,8 +2468,11 @@ private struct WritingGestureInlinePreview: View {
             .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.7))
 
             VStack(alignment: .leading, spacing: 2) {
+                let spaceStatus = !model.prefs.spaceCursor
+                    ? "空格横滑移光标已关闭"
+                    : (model.prefs.effectiveSpaceTrackpad2D ? "空格 2D 光标触控板已开启" : "空格横滑移光标已开启")
                 Text("触控手势与长按").font(.system(size: 13, weight: .semibold))
-                Text("滑行输入\(model.prefs.glide ? "已开启" : "已关闭") · 空格横滑移光标\(model.prefs.spaceCursor ? "已开启" : "已关闭") · 长按 \(Int((model.prefs.delay * 1000).rounded()))ms")
+                Text("滑行输入\(model.prefs.glide ? "已开启" : "已关闭") · \(spaceStatus) · 长按 \(Int((model.prefs.delay * 1000).rounded()))ms")
                     .font(.system(size: 11.5)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -2869,5 +2996,82 @@ struct SymbolPanelLayout {
             x += w + gap
         }
         self.bottomRects = bottom
+    }
+}
+
+/// Frame-rate independent damped 2D cursor trackpad physics for optional iOS-style Touch Spacebar Trackpad.
+/// Uses exponential low-pass filtering (consistent damping across 60/120/165Hz), smoothstep velocity
+/// scaling, gentle axis bias to prevent accidental line jumps during horizontal scrubbing, and
+/// direction-reversal residual damping for crisp micro-corrections.
+struct SpaceTrackpadEngine {
+    var dampingTau: TimeInterval = 0.022
+    var stepX: CGFloat = 11.5
+    var stepY: CGFloat = 22.0
+
+    private(set) var active = false
+    private(set) var filteredPoint: CGPoint = .zero
+    private var lastTime: TimeInterval = 0
+    private var accumX: CGFloat = 0
+    private var accumY: CGFloat = 0
+
+    mutating func begin(at point: CGPoint, time: TimeInterval) {
+        active = true
+        filteredPoint = point
+        lastTime = time
+        accumX = 0
+        accumY = 0
+    }
+
+    mutating func reset() {
+        active = false
+        accumX = 0
+        accumY = 0
+        lastTime = 0
+    }
+
+    /// Updates the damped finger position and returns integer (dx, dy) cursor steps.
+    /// Positive dx = right, negative dx = left; positive dy = down (flipped canvas), negative dy = up.
+    mutating func update(to rawPoint: CGPoint, time: TimeInterval) -> (dx: Int, dy: Int) {
+        guard active else { return (0, 0) }
+        let dt = max(0.001, min(0.10, time - lastTime))
+        lastTime = time
+
+        let alpha = CGFloat(1.0 - exp(-dt / dampingTau))
+        let prev = filteredPoint
+        let next = CGPoint(
+            x: prev.x + alpha * (rawPoint.x - prev.x),
+            y: prev.y + alpha * (rawPoint.y - prev.y)
+        )
+        filteredPoint = next
+
+        let dxRaw = next.x - prev.x
+        let dyRaw = next.y - prev.y
+        let speed = hypot(dxRaw, dyRaw) / CGFloat(dt)
+
+        // Smoothstep velocity gain: 1.0x below 180 pt/s for single-char precision,
+        // ramping smoothly up to 1.75x at 650 pt/s for effortless line traversal.
+        let t = max(0, min(1, (speed - 180) / 470))
+        let gain: CGFloat = 1.0 + 0.75 * (t * t * (3 - 2 * t))
+
+        // Gentle axis bias prevents accidental line jumps while scrubbing horizontally.
+        let ax = abs(dxRaw), ay = abs(dyRaw)
+        let yBias: CGFloat = (ax > ay * 2.4 && ax > 0.4) ? 0.25 : 1.0
+        let xBias: CGFloat = (ay > ax * 2.4 && ay > 0.4) ? 0.35 : 1.0
+
+        let effDX = dxRaw * gain * xBias
+        let effDY = dyRaw * gain * yBias
+
+        // Reversal damping clears stale opposite-sign residual so nudging back 1 char feels crisp.
+        if (effDX > 0.6 && accumX < 0) || (effDX < -0.6 && accumX > 0) { accumX *= 0.25 }
+        if (effDY > 0.8 && accumY < 0) || (effDY < -0.8 && accumY > 0) { accumY *= 0.25 }
+
+        accumX += effDX
+        accumY += effDY
+
+        let outX = Int((accumX / stepX).rounded(.towardZero))
+        let outY = Int((accumY / stepY).rounded(.towardZero))
+        if outX != 0 { accumX -= CGFloat(outX) * stepX }
+        if outY != 0 { accumY -= CGFloat(outY) * stepY }
+        return (max(-12, min(12, outX)), max(-8, min(8, outY)))
     }
 }
