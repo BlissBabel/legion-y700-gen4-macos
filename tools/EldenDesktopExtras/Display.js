@@ -260,6 +260,8 @@ function updateExternal() {
         hdLine.stringValue = "桌面 " + screen.width + " × " + screen.height + (screen.retina ? "   ·   2×" : "   ·   1×")
         if (layoutOwner) {
             hdLine.stringValue = ownerHint(layoutOwner)
+        } else if (layoutTrial) {
+            hdLine.stringValue = "请先完成外屏布局切换"
         } else if (screen.mirror) {
             hdLine.stringValue = "请先关闭屏幕镜像"
         } else if (screen.pixels !== 3840 || screen.lines !== 2160) {
@@ -356,28 +358,28 @@ function layoutRefresh(message) {
     try { state = screens(rememberedPanel()) }
     catch(error) { message = String(error.message) }
     var owner = state && state.display ? externalDisplayOwner() : ""
-    if (owner !== layoutOwner) {
+    if (owner) {
+        // A brief takeover can fall between two guard polls. Keep the trial
+        // locked until its helper has finished rollback or handed off the panel.
+        if (layoutTrial) layoutTrial.retiring = true
+        lastDesktop = null
+    }
+    var finished = layoutTrial && !layoutTrial.guard.isRunning
+    if (finished) {
+        layoutTrial = null
+        if (state && state.mode === "extend") message = "已恢复扩展"
+    }
+    if (owner !== layoutOwner || finished) {
         layoutOwner = owner
         updateExternal()
     }
-    if (owner) {
-        layoutTrial = null
-        lastDesktop = null
-    }
-    var ready = !owner && state && state.display && state.mode !== "inactive"
+    var retiring = layoutTrial && layoutTrial.retiring
+    var ready = !owner && !retiring && state && state.display && state.mode !== "inactive"
     var countdown = layoutTrial && Math.ceil((layoutTrial.expiry-Date.now())/1000)
     if (message) {
         layoutNotice = message
         noticeUntil = Date.now()+3500
     } else if (Date.now()<noticeUntil) message = layoutNotice
-    if (layoutTrial && countdown <= 0 && ready && state.mode === "extend") {
-        layoutTrial = null
-        message = "已恢复扩展"
-    } else if (layoutTrial && countdown <= -10) {
-        layoutTrial = null
-    } else if (layoutTrial && countdown <= 0) {
-        message = "正在恢复扩展…"
-    }
     var matched = layoutTrial && ready && state.mode === layoutTrial.mode && state.display === layoutTrial.display
     layoutItems.forEach(function(item,i) {
         var selected = ready && state.mode === layoutModes[i]
@@ -385,7 +387,9 @@ function layoutRefresh(message) {
         item.plate.fillColor = selected ? rgba(0.13,0.44,0.89,0.64) : rgba(0.82,0.90,1,0.10)
         item.text.alphaValue = item.icon.alphaValue = item.button.enabled ? 1 : 0.45
     })
-    if (layoutTrial && countdown>0) message = matched ? "再点一次保留 · " + countdown + " 秒后恢复" : "等待系统确认 · " + countdown + " 秒"
+    if (retiring) message = "正在结束上次切换…"
+    else if (layoutTrial && countdown <= 0) message = "正在恢复扩展…"
+    else if (layoutTrial) message = matched ? "再点一次保留 · " + countdown + " 秒后恢复" : "等待系统确认 · " + countdown + " 秒"
     layoutStatus.stringValue = owner ? ownerHint(owner) : message || (ready ? "" : "请连接外接显示器")
 }
 
@@ -396,12 +400,14 @@ function chooseLayout(sender) {
         if (!state.display || state.mode === "inactive") return layoutRefresh()
         requireFreeDisplay()
         if (layoutTrial) {
-            if (layoutTrial.mode !== mode || state.mode !== mode || state.display !== layoutTrial.display ||
+            if (layoutTrial.retiring || !layoutTrial.guard.isRunning ||
+                layoutTrial.mode !== mode || state.mode !== mode || state.display !== layoutTrial.display ||
                 Date.now() >= layoutTrial.expiry) return layoutRefresh()
             var confirmation = layoutHome() + "keep-" + layoutTrial.token
             if (!$("ok").writeToFileAtomicallyEncodingError(confirmation,true,$.NSUTF8StringEncoding,$()))
                 throw Error("未能保存，请重试")
             layoutTrial = null
+            updateExternal()
             return layoutRefresh("已保留至本次登录结束")
         }
         if (state.mode === mode) return layoutRefresh()
@@ -418,7 +424,8 @@ function chooseLayout(sender) {
             guard.arguments = ["-l","JavaScript",layoutHome()+"guard.js",String(state.panel),String(state.display),mode,token,JSON.stringify(lastDesktop || null)]
             guard.launch
             if (!guard.isRunning) throw Error("未能启动自动恢复")
-            layoutTrial = {mode:mode,display:state.display,token:token,expiry:Date.now()+15000}
+            layoutTrial = {mode:mode,display:state.display,token:token,guard:guard,expiry:Date.now()+15000}
+            updateExternal()
         }
         try { layoutChange(state,mode,false,lastDesktop) }
         catch(error) {
@@ -427,9 +434,10 @@ function chooseLayout(sender) {
         }
         layoutRefresh()
     } catch(error) {
-        if (token && layoutTrial)
+        if (token && layoutTrial) {
+            layoutTrial.retiring = true
             $("cancel").writeToFileAtomicallyEncodingError(layoutHome()+"cancel-"+token,true,$.NSUTF8StringEncoding,$())
-        layoutTrial = null
+        }
         layoutRefresh(String(error.message))
     }
 }
