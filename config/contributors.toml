@@ -132,3 +132,10 @@ highlights = [
   { summary = "fix(pad): fix EldenCenter host check, external mirror master direction, and mirrored trackpad sensitivity", ref = "#120" },
   { summary = "feat(keyboard): add opt-in touch/centered layouts, symbol sidebar, customizable toolbars, and visual settings", ref = "#126" },
 ]
+
+[[contributors]]
+github = "BlissBabel"
+roles = ["code"]
+highlights = [
+  { summary = "新增可选桌面手势、显示缩放和横屏双系统开机主题", ref = "#128" },
+]

@@ -31,6 +31,7 @@ Thank you to everyone contributing code, real-hardware verification, device doss
 | <a href="https://github.com/keanrain"><img src="https://github.com/keanrain.png?size=64" width="40" height="40" alt="@keanrain" /></a> | [@keanrain](https://github.com/keanrain) | 💻 `code` | feat(picker,multiboot): support [ui] rotation = 90 \| 270 for 3K touch boot picker ([#61](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/61)) |
 | 👤 | `17691065702.love` | 🧪 `hw-test` 📖 `docs` | 完成 TB322FC 机内安装器 Apple ID 登录失败根因定位与真机修复验证（Pitfall #158），并完成两轮 Apple 生态（iCloud、钥匙串、AirDrop、IDS/BAA 边界）真机联调取证 |
 | <a href="https://github.com/ssigpoy"><img src="https://github.com/ssigpoy.png?size=64" width="40" height="40" alt="@ssigpoy" /></a> | [@ssigpoy](https://github.com/ssigpoy) | 💻 `code` | fix(pad): fallback external display lookup when WindowServer remaps IOMFBUUID ([#77](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/77))<br/>fix(pad): fix EldenCenter host check, external mirror master direction, and mirrored trackpad sensitivity ([#120](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/120))<br/>feat(keyboard): add opt-in touch/centered layouts, symbol sidebar, customizable toolbars, and visual settings ([#126](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/126)) |
+| <a href="https://github.com/BlissBabel"><img src="https://github.com/BlissBabel.png?size=64" width="40" height="40" alt="@BlissBabel" /></a> | [@BlissBabel](https://github.com/BlissBabel) | 💻 `code` | 新增可选桌面手势、显示缩放和横屏双系统开机主题 ([#128](https://github.com/chenyuhao0628/legion-y700-gen4-macos/issues/128)) |
 
 ---
 
@@ -48,6 +49,7 @@ Thank you to everyone contributing code, real-hardware verification, device doss
   <a href="https://github.com/znc15" title="@znc15"><img src="https://github.com/znc15.png?size=112" width="56" height="56" alt="@znc15" /></a>
   <a href="https://github.com/keanrain" title="@keanrain"><img src="https://github.com/keanrain.png?size=112" width="56" height="56" alt="@keanrain" /></a>
   <a href="https://github.com/ssigpoy" title="@ssigpoy"><img src="https://github.com/ssigpoy.png?size=112" width="56" height="56" alt="@ssigpoy" /></a>
+  <a href="https://github.com/BlissBabel" title="@BlissBabel"><img src="https://github.com/BlissBabel.png?size=112" width="56" height="56" alt="@BlissBabel" /></a>
 </p>
 
 <sub>以上名录与头像墙由 [`config/contributors.toml`](config/contributors.toml) 通过 [`scripts/update_contributors.py`](scripts/update_contributors.py) 自动生成 · [查看 GitHub 完整提交统计 / GitHub Contributors Graph](https://github.com/chenyuhao0628/legion-y700-gen4-macos/graphs/contributors)。</sub>
