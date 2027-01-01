@@ -494,6 +494,21 @@ func padCanPostEvents(requestIfNeeded: Bool,
     return requestIfNeeded && (request() || check())
 }
 
+let padKnownHostBundleIDs = ["org.elden.EldenCenter", "org.elden.EldenStatus"]
+
+// Host identity differs between the unified microkernel (EldenCenter.app) and the legacy
+// standalone menu-bar app (EldenStatus.app). Hosted workers already watch their initial parent
+// pid (including SIGKILL), so compare against initialPpid when spawned directly and only fall
+// back to bundle-id lookup when launched detached via NSWorkspace (initialPpid == 1).
+func padHostIsAlive(initialPpid: pid_t,
+                    currentPpid: pid_t,
+                    hasRunningHostBundle: ([String]) -> Bool) -> Bool {
+    if initialPpid > 1 {
+        return currentPpid == initialPpid
+    }
+    return hasRunningHostBundle(padKnownHostBundleIDs)
+}
+
 struct PadExternalEDID: Equatable {
     let vendor: UInt32
     let model: UInt32
@@ -694,11 +709,11 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     private var device: IOHIDDevice?
     private var manager: IOHIDManager?
     private var parentDeathSource: DispatchSourceProcess?
+    private var initialPpid: pid_t = 1
     private let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity:64)
     private var gesture = PadGesture()
     private var timer: Timer?
     private var holdTimer: Timer?
-    private var hasContact = false
     private var surface = PadSurface(size: .zero, rotation: 0)
     private var bounds = CGRect.zero
     private var displays: [CGRect] = []
@@ -724,8 +739,9 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ n:Notification) {
         // XNU AMP 2P+6E placement: elevate HID forwarding thread QoS without hard-pinning onto 2 Prime cores.
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
-        // If spawned as a hosted worker under EldenStatus, immediately release HID seize and exit on host death (even SIGKILL).
+        // If spawned as a hosted worker under EldenCenter/EldenStatus, immediately release HID seize and exit on host death (even SIGKILL).
         let ppid = getppid()
+        initialPpid = ppid
         if ppid > 1 {
             let src = DispatchSource.makeProcessSource(identifier: ppid, eventMask: .exit, queue: .main)
             src.setEventHandler { [weak self] in
@@ -777,10 +793,6 @@ final class PadDriver: NSObject, NSApplicationDelegate {
                                      userInfo: nil, repeats: true)
         // An external mouse may be used for the entire desktop session.
         if desktop { return }
-        // Never keep a panel that isn't delivering contact reports.
-        DispatchQueue.main.asyncAfter(deadline:.now()+12) { [weak self] in
-            if self?.hasContact == false {self?.stop()}
-        }
         NSCursor.setHiddenUntilMouseMoves(false)
         if panelOnly { move(CGPoint(x: bounds.midX, y: bounds.midY)) }
     }
@@ -790,9 +802,15 @@ final class PadDriver: NSObject, NSApplicationDelegate {
             CGDisplayIsInMirrorSet(panel) == 0 && NSScreen.screens.count == 1
     }
 
+    private var hostRunning: Bool {
+        padHostIsAlive(initialPpid: initialPpid, currentPpid: getppid()) { bundleIDs in
+            bundleIDs.contains { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty }
+        }
+    }
+
     @objc private func checkSession(_ timer: Timer) {
         guard allowed(),
-              !NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenStatus").isEmpty,
+              hostRunning,
               !desktop || refreshDesktop() else {
             stop()
             return
@@ -920,7 +938,6 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     func report(_ p: UnsafePointer<UInt8>, n: Int) {
         guard device != nil && !externalOnly else { return }
         let sample = surface.sample(UnsafeBufferPointer(start: p, count: n))
-        if sample.ids != 0 { hasContact = true }
         post(gesture.frame(sample.center, ids: sample.ids, now: ProcessInfo.processInfo.systemUptime,
                            cancel: sample.cancel, span: sample.span, natural: natural,
                            pointerScale: pointerScale, scrollScale: scrollScale,

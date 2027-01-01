@@ -110,6 +110,7 @@ DAEMON="$OUT_DIR/elden-refreshd"
 cp "$DIR/elden-refreshd.swift" "$ICON_DIR/main.swift"
 swiftc -O -target arm64-apple-macos15.0 \
   -framework Foundation -framework IOKit -framework CoreAudio \
+  -import-objc-header "$DIR/../EldenLockSwitch.h" \
   "$DIR/../EldenKeyboard/FocusPolicy.swift" "$DIR/SleepPolicy.swift" "$DIR/SleepService.swift" \
   "$ICON_DIR/main.swift" -o "$DAEMON"
 codesign --force --sign "$SIGN_ID" "$DAEMON"

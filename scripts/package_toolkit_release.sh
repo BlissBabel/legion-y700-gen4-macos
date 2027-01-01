@@ -11,7 +11,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v1.1.1-elden"
+VERSION="v1.1.2-elden"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 NPU=0
@@ -56,7 +56,7 @@ if (manifest.get("upstream_commit") != "7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0
         manifest.get("npu") != {"abi": 1, "default_enabled": False}):
     raise SystemExit("Expected matching pack-npu archives in --out")
 PYTHON
-  if [ "$VERSION" = "v1.1.1-elden" ]; then VERSION=v1.1.1-elden-toolkit-npu; fi
+  if [ "$VERSION" = "v1.1.2-elden" ]; then VERSION=v1.1.2-elden-toolkit-npu; fi
 fi
 if [[ "$VERSION" == v0.17.* ]]; then
   if [ "$NPU" -eq 1 ]; then
@@ -157,6 +157,12 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     "$STAGE/tools/EldenUnlock/test_elden_unlock_core.dSYM" \
     "$STAGE/tools/EldenUnlock/test_admin_mechanism" \
     "$STAGE/tools/EldenUnlock/test_admin_mechanism.dSYM" \
+    "$STAGE/tools/EldenUnlock/test_unlock_mechanism" \
+    "$STAGE/tools/EldenUnlock/test_unlock_mechanism.dSYM" \
+    "$STAGE/tools/EldenUnlock/test_unlock_daemon" \
+    "$STAGE/tools/EldenUnlock/test_unlock_daemon.dSYM" \
+    "$STAGE/tools/EldenUnlock/test_lockscreen_theme" \
+    "$STAGE/tools/EldenUnlock/test_lockscreen_theme.dSYM" \
     "$STAGE/tools/EldenUnlock/test_display_state" \
     "$STAGE/tools/EldenUnlock/test_display_state.dSYM" \
     "$STAGE/tools/EldenUnlock/test_admin_policy" \
@@ -168,6 +174,7 @@ fi
 echo "==> [2/4] Copying companion LaunchDaemon/Agent plists, read-only diagnostics, board & subsystem patches..."
 cp "$REPO_ROOT/tools/install_elden_toolkit.sh" "$STAGE/tools/"
 cp "$REPO_ROOT/tools/elden_codesign.sh" "$STAGE/tools/"
+cp "$REPO_ROOT/tools/EldenLockSwitch.h" "$STAGE/tools/"
 cp "$REPO_ROOT/tools/EldenCenter/org.elden.EldenCenter.plist" "$STAGE/tools/EldenCenter/"
 cp "$REPO_ROOT/tools/EldenOta/org.elden.boot-healthy.plist" "$STAGE/tools/EldenOta/"
 cp "$REPO_ROOT/tools/EldenOta/elden-self-update.py" "$STAGE/tools/EldenOta/"
@@ -209,6 +216,7 @@ for sc in \
   patch_invariants.py \
   verify_release.py \
   split_elden_patch.py \
+  stage_esp.sh \
   tablet_selfcheck.py \
   restore_android_boot.sh
 do
@@ -216,6 +224,7 @@ do
 done
 cp "$REPO_ROOT/scripts/builder/elden-compile-driver.sh" "$STAGE/scripts/builder/"
 cp "$REPO_ROOT/scripts/builder/elden-pack-boot.sh" "$STAGE/scripts/builder/"
+cp "$REPO_ROOT/scripts/builder/elden_build.py" "$STAGE/scripts/builder/"
 cp "$REPO_ROOT/scripts/builder/elden-pack-prebuilt.py" "$STAGE/scripts/builder/"
 cp "$REPO_ROOT/scripts/installer/"*.py "$STAGE/scripts/installer/"
 cp "$REPO_ROOT/scripts/multiboot/"*.py "$STAGE/scripts/multiboot/"

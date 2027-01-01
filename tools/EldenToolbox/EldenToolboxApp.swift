@@ -303,16 +303,32 @@ final class ToolboxViewModel: ObservableObject {
 
     var plan: AlignmentPlan? {
         guard let catalog = package?.catalog, let snapshot else { return nil }
-        return AlignmentPlan(snapshot.tools, target: catalog)
+        return AlignmentPlan(snapshot, target: catalog)
     }
 
     var busy: Bool {
         scanning || changing != nil || aligning || installingToSystem || checkingComponents || checkingSystem || repairingIdentity || cleaningLegacy
     }
 
+    private func switchToInstalledCenter() async {
+        let installed = URL(fileURLWithPath: "/Applications/EldenCenter.app")
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        do {
+            _ = try await NSWorkspace.shared.openApplication(at: installed, configuration: config)
+            let external = EldenAppBundle.url.appendingPathComponent("Contents/MacOS/EldenCenter").standardizedFileURL
+            for host in NSWorkspace.shared.runningApplications where host.executableURL?.standardizedFileURL == external {
+                host.terminate()
+            }
+            NSApp.terminate(nil)
+        } catch {
+            showBanner("组件已安装，请从「应用程序」重新打开 EldenCenter。", isError: true)
+        }
+    }
+
     func installCenterToSystem() {
         guard !busy else { return }
-        guard let script = snapshot?.system.toolkitScriptPath else {
+        guard let snapshot, let script = snapshot.system.toolkitScriptPath else {
             showBanner("未找到内置安装脚本，请从最新 Releases 下载完整的 EldenCenter 压缩包。", isError: true)
             return
         }
@@ -320,40 +336,59 @@ final class ToolboxViewModel: ObservableObject {
             && EldenAppBundle.url.standardizedFileURL.path != "/Applications/EldenCenter.app"
         let alert = NSAlert()
         alert.messageText = "一键安装并合并至系统（EldenCenter）？"
-        alert.informativeText = "将把 EldenCenter 安装到 /Applications（root:wheel 属主与本机证书封签），自动合并清理旧版分体应用，并同步刷新率守护、机内更新（OTA）与触控锁屏组件，保留原有锁屏与偏好设置。"
+        let first = snapshot.system.initializeCenter
+        let selected = snapshot.tools.filter { first || $0.installed || $0.code == .toolbox }
+        alert.informativeText = first
+            ? "将安装 EldenCenter、刷新率和 NPU 服务、电源键、震动、机内更新和触控锁屏，合并旧版应用并保留现有设置。"
+            : "将更新 EldenCenter 和已安装的配套组件，合并旧版应用并保留现有自启和锁屏设置。"
         alert.addButton(withTitle: "立即安装")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
+        let cmd: String
+        do {
+            cmd = try ComponentPackage.planShellCommand(
+                script: script, tools: selected, uninstall: false, unifiedCenter: true,
+                initializeCenter: first || !snapshot.legacyResidue.unifiedCenterInstalled
+            )
+        } catch {
+            showBanner(error.localizedDescription, isError: true)
+            return
+        }
         installingToSystem = true
         checkedSystem = nil
-        let quoted = script.replacingOccurrences(of: "'", with: "'\\''")
-        let cmd = "/bin/bash '\(quoted)' --yes --install center-all"
         Task {
             let (ok, message) = await Task.detached {
                 ToolboxScanner.runAdminScript(shellCommand: cmd)
             }.value
+            let updated = await Task.detached { ToolboxScanner.scan() }.value
+            self.snapshot = updated
             installingToSystem = false
-            if !ok {
-                showBanner("安装未完成：\(message)", isError: true)
-                refresh()
+            guard ok else {
+                showBanner(message, isError: true)
+                return
+            }
+            if let error = updated.verificationError(for: selected) {
+                showBanner(error, isError: true)
                 return
             }
             if runningExternal && FileManager.default.fileExists(atPath: "/Applications/EldenCenter.app") {
-                showBanner("已安装到 /Applications/EldenCenter.app，正在切换至正式版窗口…")
-                try? await Task.sleep(for: .milliseconds(350))
-                NSApp.terminate(nil)
+                await switchToInstalledCenter()
                 return
             }
-            showBanner("已完成系统安装、权限封签与组件合并，现在可正常使用「解锁设置」与「系统更新」。")
-            refresh()
+            showBanner("已完成系统安装和组件合并。")
         }
     }
 
     func openUnlockSettings() {
         if snapshot?.system.centerInstallIssue != nil {
             selectedSection = .overview
-            showBanner("请先点击首页「一键安装并合并至系统（EldenCenter）」，完成系统目录安装与权限封签后再打开解锁设置。", isError: true)
+            showBanner("请先点击首页「一键安装并合并至系统（EldenCenter）」，完成系统初始化与权限封签后再打开解锁设置。", isError: true)
+            return
+        }
+        if let unlockRec = snapshot?.tools.first(where: { $0.code == .unlock }), !unlockRec.installed {
+            selectedSection = .tools
+            showBanner("尚未安装「EldenUnlock 触控锁屏」，请在此点击「安装…」后再打开解锁设置。", isError: true)
             return
         }
         ToolboxScanner.openTarget(.unlockApp)
@@ -382,6 +417,11 @@ final class ToolboxViewModel: ObservableObject {
 
     func checkSystem() {
         guard !busy else { return }
+        if snapshot?.tools.first(where: { $0.code == .ota })?.installed == false {
+            selectedSection = .tools
+            showBanner("请先在组件页安装「机内 OTA 更新工具」。")
+            return
+        }
         checkingSystem = true
         SystemUpdate.check(expectedUpdater: package?.catalog.revisions[ToolCode.ota.id]) { release in
             self.checkedSystem = release
@@ -398,24 +438,24 @@ final class ToolboxViewModel: ObservableObject {
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         aligning = true
+        let initializeCenter = snapshot?.system.initializeCenter == true
         checkedSystem = nil
         let runningExternal = EldenAppBundle.isHostedByCenter
             && EldenAppBundle.url.standardizedFileURL.path != "/Applications/EldenCenter.app"
         Task {
             do {
-                try await source.apply(plan.changes, aligning: true)
-                if runningExternal && FileManager.default.fileExists(atPath: "/Applications/EldenCenter.app") {
-                    aligning = false
-                    showBanner("已完成组件对齐并安装至 /Applications/EldenCenter.app，正在切换至正式版窗口…")
-                    try? await Task.sleep(for: .milliseconds(350))
-                    NSApp.terminate(nil)
-                    return
-                }
+                try await source.apply(plan.changes, aligning: true, initializeCenter: initializeCenter)
                 let updated = await Task.detached { ToolboxScanner.scan() }.value
                 snapshot = updated
-                let remaining = AlignmentPlan(updated.tools, target: source.catalog)
+                if let error = updated.verificationError(for: plan.changes) { throw UpdateError(error) }
+                let remaining = AlignmentPlan(updated, target: source.catalog)
                 guard remaining.changes.isEmpty else {
                     throw UpdateError("仍需处理 " + remaining.summary)
+                }
+                if runningExternal && FileManager.default.fileExists(atPath: "/Applications/EldenCenter.app") {
+                    aligning = false
+                    await switchToInstalledCenter()
+                    return
                 }
                 aligning = false
                 showBanner("组件已更新。请重新打开正在运行的应用。")
@@ -466,28 +506,45 @@ final class ToolboxViewModel: ObservableObject {
 
     func change(_ tool: ToolRecord, uninstall: Bool = false) {
         guard !busy else { return }
+        if !uninstall && snapshot?.system.initializeCenter == true && [.toolbox, .status, .keyboard].contains(tool.code) {
+            installCenterToSystem()
+            return
+        }
         checkedSystem = nil
         let source = package
         let script = snapshot?.system.toolkitScriptPath
         changing = tool.code
         Task {
-            defer { changing = nil; refresh() }
+            defer { changing = nil }
             do {
                 if let source {
                     try await source.apply([tool], uninstall: uninstall)
                 } else if let script {
-                    let cmd = ComponentPackage.command(script: script, codes: [tool.code], installed: tool.installed, uninstall: uninstall)
+                    let cmd = try ComponentPackage.planShellCommand(
+                        script: script,
+                        tools: [tool],
+                        uninstall: uninstall,
+                        unifiedCenter: EldenAppBundle.isHostedByCenter,
+                        initializeCenter: !FileManager.default.fileExists(atPath: "/Applications/EldenCenter.app")
+                    )
                     let (ok, message) = await Task.detached { ToolboxScanner.runAdminScript(shellCommand: cmd) }.value
                     if !ok { throw UpdateError(message) }
                 } else {
                     throw UpdateError("找不到组件安装脚本。")
                 }
-                let action = uninstall ? "已卸载" : (tool.installed ? "已更新" : "已安装")
+                let updated = await Task.detached { ToolboxScanner.scan() }.value
+                snapshot = updated
+                if let error = updated.verificationError(for: [tool], uninstall: uninstall, target: source?.catalog) {
+                    showBanner(error, isError: true)
+                    return
+                }
+                let action = uninstall ? "已卸载" : (tool.requiresRepair ? "已修复" : (tool.installed ? "已更新" : "已安装"))
                 let restart = !uninstall && tool.running && tool.code.appPath != nil
                 showBanner("\(action)\(tool.code.displayName)。" + (restart ? "重新打开应用后生效。" : ""))
             } catch is CancellationError {
                 showBanner("已取消组件下载。")
             } catch {
+                snapshot = await Task.detached { ToolboxScanner.scan() }.value
                 showBanner(error.localizedDescription, isError: true)
             }
         }
@@ -935,6 +992,22 @@ final class ToolboxViewModel: ObservableObject {
         }
     }
 
+    func enableSystemDaemon(_ service: SystemDaemon?, for tool: ToolCode) {
+        guard !busy else { return }
+        guard let script = snapshot?.system.toolkitScriptPath else {
+            showBanner("未找到内置安装脚本，请从最新 Releases 下载完整的 EldenCenter 压缩包。", isError: true)
+            return
+        }
+        changing = tool
+        Task {
+            defer { changing = nil; refresh() }
+            let (ok, msg) = await Task.detached {
+                ToolboxScanner.enableSystemDaemon(service: service, scriptPath: script)
+            }.value
+            showBanner(msg, isError: !ok)
+        }
+    }
+
     func setRotation(_ deg: Int) {
         Task {
             let (ok, msg) = await Task.detached {
@@ -1217,6 +1290,8 @@ private struct OverviewPage: View {
             return "当前正在临时目录运行，尚未安装到系统"
         case .manuallyDraggedNotRootOwned:
             return "检测到手动拖入的 EldenCenter，需要一键完成系统安装与封签"
+        case .factoryPreinstalledUninitialized:
+            return "首次使用 EldenCenter，需要一键完成系统初始化与组件安装"
         case nil:
             if snap.legacyResidue.hasLegacyResidue {
                 return "检测到旧版分体组件，建议一键合并安装至 EldenCenter"
@@ -1232,6 +1307,8 @@ private struct OverviewPage: View {
             return "当前运行路径：\(path)。请点击右侧按钮一键安装并合并到 /Applications/EldenCenter.app（自动清理旧版分体应用、配置后台服务与解锁权限，完成后自动切换避免菜单栏双开）。"
         case .manuallyDraggedNotRootOwned:
             return "直接从访达拖入 /Applications 会导致属主为普通用户，触发「解锁设置」报 unauthorized 且缺少本机证书封签与后台组件同步；点击右侧按钮一键修复并合并旧版组件。"
+        case .factoryPreinstalledUninitialized:
+            return "系统镜像已预装 EldenCenter.app，但刷新率守护、电源键锁屏桥接、触控锁屏服务与机内更新（OTA）尚未注册到本机；点击右侧按钮一次输入密码即可完成初始化并本机封签。"
         case nil:
             if snap.legacyResidue.hasLegacyResidue {
                 return "已检测到待清理的旧版组件（\(snap.legacyResidue.residueItems.joined(separator: "、"))），一键安装合并后系统设置只需保留 EldenCenter 一项授权。"
@@ -1287,39 +1364,34 @@ private struct OverviewPage: View {
                     )
                 }
 
-                if snap.system.deviceIdentity == .missing || vm.identityRepairedPendingReboot {
+                let identityPendingReboot = vm.identityRepairedPendingReboot || snap.system.identityAutoHealedPendingReboot
+                if snap.system.deviceIdentity == .missing || identityPendingReboot {
                     HStack(alignment: .center, spacing: 14) {
-                        Image(systemName: vm.identityRepairedPendingReboot ? "checkmark.circle.fill" : "person.crop.circle.badge.exclamationmark")
+                        Image(systemName: identityPendingReboot ? "checkmark.circle.fill" : "person.crop.circle.badge.exclamationmark")
                             .font(.system(size: 32))
-                            .foregroundStyle(vm.identityRepairedPendingReboot ? Color.green : Color.orange)
+                            .foregroundStyle(identityPendingReboot ? Color.green : Color.orange)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(vm.identityRepairedPendingReboot
-                                 ? "Apple ID 设备身份已补齐，请重启生效"
+                            Text(identityPendingReboot
+                                 ? "Apple ID 设备身份已自动补齐，请重启生效"
                                  : "检测到设备身份文件（IDENTITY.BIN）缺失")
                                 .font(.headline)
-                            Text(vm.identityRepairedPendingReboot
-                                 ? "已为本机安全写入独立 DRID v2 身份并留存备份；重启后序列号与 Apple ID 登录即恢复正常。"
-                                 : "这会导致序列号显示不可用，且登录 Apple ID 时报「验证失败 发生未知错误」。点击右侧按钮可在本机随机生成独立身份并写入 ESP（不动系统盘数据）。")
+                            Text(identityPendingReboot
+                                 ? "后台已为本机安全写入独立 DRID v2 身份并留存备份；重启后序列号、Apple ID 与安全令牌即自动恢复正常。"
+                                 : "后台自动补齐暂未完成（常见于开机电量不足 50% 或未运行系统守护）；点击右侧按钮可立即补齐，不动系统盘数据。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if vm.identityRepairedPendingReboot {
+                        if identityPendingReboot {
                             Button("查看排障页") { vm.selectedSection = .diagnostics }
                                 .buttonStyle(.bordered)
                         } else if let otaPath = snap.system.ensureIdentityOtaPath {
-                            Button(vm.repairingIdentity ? "正在写入…" : "一键补齐身份…") {
-                                vm.confirmRepairIdentity = true
+                            Button(vm.repairingIdentity ? "正在写入…" : "立即补齐身份") {
+                                vm.repairDeviceIdentity(otaPath: otaPath)
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(.orange)
                             .disabled(vm.repairingIdentity)
-                            .confirmationDialog("确认补齐本机独立设备身份（IDENTITY.BIN）？", isPresented: $vm.confirmRepairIdentity) {
-                                Button("生成并写入 ESP") { vm.repairDeviceIdentity(otaPath: otaPath) }
-                                Button("取消", role: .cancel) {}
-                            } message: {
-                                Text("将在本机现场随机生成 64 字节独立硬件身份（ECID / 序列号 / MLB / Wi-Fi MAC）并安全写入 macos_esp。若已存在有效身份则会原样保留绝不覆盖，全程不触碰系统盘数据。")
-                            }
                         } else {
                             Button("先更新工具箱组件") { vm.selectedSection = .tools }
                                 .buttonStyle(.borderedProminent)
@@ -1330,7 +1402,7 @@ private struct OverviewPage: View {
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke((vm.identityRepairedPendingReboot ? Color.green : Color.orange).opacity(0.45), lineWidth: 1)
+                            .stroke((identityPendingReboot ? Color.green : Color.orange).opacity(0.45), lineWidth: 1)
                     )
                 }
 
@@ -1828,18 +1900,24 @@ private struct PermissionRow: View {
                 }
 
                 if item.status != .notInstalled {
-                    if item.status.needsAttention {
-                        Button(item.target.actionLabel) {
+                    let trigger: () -> Void = {
+                        switch item.target {
+                        case .toolsPage:
+                            vm.selectedSection = .tools
+                        case .enableDaemon(let service):
+                            vm.enableSystemDaemon(service, for: .unlock)
+                        default:
                             ToolboxScanner.openPermission(item) { vm.refresh() }
                         }
+                    }
+                    if item.status.needsAttention {
+                        Button(item.target.actionLabel, action: trigger)
                         .buttonStyle(.borderedProminent)
                         .tint(statusColor)
                         .controlSize(.small)
                         .frame(minWidth: 66)
                     } else {
-                        Button(item.status == .granted ? "查看" : item.target.actionLabel) {
-                            ToolboxScanner.openPermission(item) { vm.refresh() }
-                        }
+                        Button(item.status == .granted ? "查看" : item.target.actionLabel, action: trigger)
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .frame(minWidth: 66)
@@ -1967,7 +2045,8 @@ private struct ToolRowCard: View {
             HStack(spacing: 8) {
                 let status = vm.package?.catalog.status(for: record)
                 if let status {
-                    Text(status.label(online: vm.package?.zipDigest != nil))
+                    Text(status == .repair && !record.needsRepair
+                         ? "后台服务待修复" : status.label(online: vm.package?.zipDigest != nil))
                         .font(.callout.weight(.medium))
                         .foregroundStyle(status == .update || status == .repair ? Color.orange : Color.secondary)
                         .help(record.catalog.map { "\($0.tag) · \(($0.revisions[record.id] ?? "").prefix(10))" } ?? "")
@@ -1989,14 +2068,27 @@ private struct ToolRowCard: View {
                     ProgressView().controlSize(.small)
                     Text("处理中…").font(.caption)
                 } else if vm.package != nil || vm.snapshot?.system.toolkitScriptPath != nil {
-                    if let action = status?.action ?? (status == nil && !record.installed ? "安装…" : nil) {
+                    if record.installed && vm.snapshot?.system.toolkitScriptPath != nil {
+                        ForEach(SystemDaemon.allCases.filter { record.services[$0] == .disabled }, id: \.self) { service in
+                            Button("开启\(service.displayName)服务") {
+                                vm.enableSystemDaemon(service, for: record.code)
+                            }
+                            .controlSize(.small)
+                        }
+                        if record.bootAgentDisabled {
+                            Button("开启启动健康检查") { vm.enableSystemDaemon(nil, for: .ota) }
+                                .controlSize(.small)
+                        }
+                    }
+                    if let action = status?.action ?? (status == nil && !record.installed ? "安装…" : (status == nil && record.requiresRepair ? "修复…" : nil)) {
                         Button(action) {
                             vm.change(record)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                     }
-                    if record.installed, record.code != .toolbox {
+                    if record.installed, record.code != .toolbox,
+                       !(vm.snapshot?.legacyResidue.unifiedCenterInstalled == true && [.status, .keyboard].contains(record.code)) {
                         Button("卸载…") {
                             vm.change(record, uninstall: true)
                         }
@@ -2035,7 +2127,7 @@ private struct DiagnosticsPage: View {
     @ObservedObject var vm: ToolboxViewModel
 
     private var identityStatusLabel: String {
-        if vm.identityRepairedPendingReboot { return "已补齐（重启后生效）" }
+        if vm.identityRepairedPendingReboot || snap.system.identityAutoHealedPendingReboot { return "已自动补齐（重启后生效）" }
         switch snap.system.deviceIdentity {
         case .present: return "已就绪"
         case .missing: return "缺失（将导致 Apple ID 登录失败）"
@@ -2048,9 +2140,12 @@ private struct DiagnosticsPage: View {
             Section("设备与运行环境") {
                 LabeledContent("系统版本", value: snap.system.macOSVersion)
                 LabeledContent("SIP 状态", value: snap.system.sipSummary)
-                LabeledContent("电源键锁屏延迟握手", value: snap.system.powerkeyDeferMs > 0 ? "已就绪 (\(snap.system.powerkeyDeferMs) ms)" : "未开启")
+                LabeledContent("电源键锁屏与休眠", value: snap.system.powerkeyStatus)
                 LabeledContent("机内 OTA 磁盘租约", value: snap.system.espLeaseReady ? "EldenEspDisk 可用" : "未检测到")
                 LabeledContent("Apple ID 设备身份", value: identityStatusLabel)
+                if let status = snap.system.secureTokenStatus {
+                    LabeledContent("本次开机账户授权检查", value: status)
+                }
             }
 
             Section("屏幕方向与自动旋转") {
@@ -2108,41 +2203,34 @@ private struct DiagnosticsPage: View {
 
             Section("救援与诊断工具") {
                 if snap.system.espLeaseReady {
+                    let identityPendingReboot = vm.identityRepairedPendingReboot || snap.system.identityAutoHealedPendingReboot
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Apple ID 设备身份检测与补齐（IDENTITY.BIN）").font(.headline)
-                            Text(snap.system.deviceIdentity == .missing && !vm.identityRepairedPendingReboot
-                                 ? "缺失该文件会导致序列号不可用及 Apple ID 报「验证失败 发生未知错误」；一键生成本机独立身份并安全写入 ESP。"
+                            Text(snap.system.deviceIdentity == .missing && !identityPendingReboot
+                                 ? "缺失该文件会导致序列号不可用及 Apple ID 报「验证失败 发生未知错误」；正常开机会在后台自动补齐，也可点击右侧立即执行。"
                                  : "核验 EFI/DARWIN/IDENTITY.BIN 并同步备份；已有有效身份时严格原样保留，绝不轮换 ECID。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        if snap.system.ensureIdentityOtaPath != nil {
-                            if snap.system.deviceIdentity == .missing && !vm.identityRepairedPendingReboot {
-                                Button(vm.repairingIdentity ? "正在写入…" : "一键补齐…") {
-                                    vm.confirmEnsureIdentity = true
+                        if let otaPath = snap.system.ensureIdentityOtaPath {
+                            if snap.system.deviceIdentity == .missing && !identityPendingReboot {
+                                Button(vm.repairingIdentity ? "正在写入…" : "立即补齐") {
+                                    vm.repairDeviceIdentity(otaPath: otaPath)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .tint(.orange)
                                 .disabled(vm.repairingIdentity)
                             } else {
-                                Button(vm.repairingIdentity ? "核验中…" : "核验并备份…") {
-                                    vm.confirmEnsureIdentity = true
+                                Button(vm.repairingIdentity ? "核验中…" : "核验并备份") {
+                                    vm.repairDeviceIdentity(otaPath: otaPath)
                                 }
                                 .disabled(vm.repairingIdentity)
                             }
                         } else {
                             Button("先更新 OTA 组件") { vm.selectedSection = .tools }
                         }
-                    }
-                    .confirmationDialog("执行 elden-ota ensure-identity？", isPresented: $vm.confirmEnsureIdentity) {
-                        if let otaPath = snap.system.ensureIdentityOtaPath {
-                            Button("确认执行") { vm.repairDeviceIdentity(otaPath: otaPath) }
-                        }
-                        Button("取消", role: .cancel) {}
-                    } message: {
-                        Text("通过 EldenEspDisk 读写租约安全检查 EFI/DARWIN/IDENTITY.BIN：若缺失则本机随机生成 64 字节独立身份并写入；若已存在有效身份则原样保留不轮换。")
                     }
                 }
                 if let restore = snap.system.restoreAuthDbPath {
