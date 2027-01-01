@@ -139,7 +139,7 @@ github = "BlissBabel"
 roles = ["code", "hw-test", "docs"]
 highlights = [
   { summary = "优化外接显示器的分辨率匹配与模式兼容性，切换 4K HiDPI 时保持刷新率，支持扩展、镜像和仅外屏", ref = "#128" },
-  { summary = "[.073 实测](https://github.com/BlissBabel/Y700Gen4-Update/blob/7de03addf144bc1cc3ed33643bfb6c6f9b637099/CHANGELOG.md#L33-L63) 外接链路带宽满足 4K 120 Hz SDR 输出，HiDPI 2× 桌面为 1920×1080。另验证底座性能档、4K 硬件编解码和达芬奇播放", ref = "" },
+  { summary = "[.073 实测](https://github.com/BlissBabel/Y700Gen4-Update/blob/7de03addf144bc1cc3ed33643bfb6c6f9b637099/CHANGELOG.md#L33-L63) 外接链路带宽满足 4K 120 Hz SDR 输出，HiDPI 2× 桌面为 1920×1080。另优化底座性能档、4K 硬件编解码和达芬奇播放", ref = "" },
   { summary = "为内屏提供三档缩放与超时回退、P3 / sRGB 色彩配置及原彩自动调节", ref = "#128" },
   { summary = "新增九种触摸手势、窗口管理和横屏双系统触控开机菜单，编写安装与构建指南", ref = "#128" },
   { summary = "修复左上角关闭键失效，实测独立手势服务的全屏窗口关闭、Steam 主窗关闭和 QQ 登录窗最小化", ref = "#135" },
