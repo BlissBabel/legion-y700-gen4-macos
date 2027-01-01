@@ -745,13 +745,13 @@ final class ToolboxViewModel: ObservableObject {
                 let session = URLSession(configuration: cfg)
                 let decoder = JSONDecoder()
                 for feed in activeFeeds {
-                    let candidates = EldenPluginFeedURLResolver.candidateURLs(for: feed.url)
+                    let candidates = EldenPluginFeedURLResolver.feedURLs(feed)
                     var fetched = false
                     for cand in candidates {
                         if let (data, resp) = try? await session.data(from: cand),
                            let http = resp as? HTTPURLResponse,
                            (200...299).contains(http.statusCode),
-                           let catalog = try? decoder.decode(EldenStoreCatalog.self, from: data) {
+                           let catalog = try? decoder.decode(EldenStoreCatalog.self, from: data), catalog.schemaVersion == 2 {
                             for item in catalog.items {
                                 collected.append((catalog.feedName, item))
                             }
@@ -791,6 +791,7 @@ final class ToolboxViewModel: ObservableObject {
                 cfg.timeoutIntervalForRequest = 15
                 cfg.timeoutIntervalForResource = 60
                 let session = URLSession(configuration: cfg)
+                var checksumFailure: String?
                 for cand in candidates {
                     if let (tmpURL, resp) = try? await session.download(from: cand),
                        let http = resp as? HTTPURLResponse,
@@ -808,11 +809,16 @@ final class ToolboxViewModel: ObservableObject {
                         case .success(let res):
                             return (res, nil)
                         case .failure(let err):
-                            return (nil, Self.describePackError(err))
+                            let message = Self.describePackError(err)
+                            if case .sha256Mismatch = err {
+                                checksumFailure = message
+                                continue
+                            }
+                            return (nil, [checksumFailure, message].compactMap { $0 }.joined(separator: "；"))
                         }
                     }
                 }
-                return (nil, "全部镜像均下载失败，请检查网络或手动拖入 .eldenpack")
+                return (nil, checksumFailure ?? "全部镜像均下载失败，请检查网络或手动拖入 .eldenpack")
             }.value
             self.installingStoreItemId = nil
             if let res = installed {
