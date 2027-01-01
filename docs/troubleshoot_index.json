@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "scripts/elden_kb.py",
   "counts": {
-    "total": 227,
+    "total": 228,
     "troubleshooting": 38,
-    "pitfalls": 166,
+    "pitfalls": 167,
     "playbook": 23
   },
   "entries": [
@@ -4824,7 +4824,7 @@
       "section": "#166",
       "anchor": "",
       "start_line": 2278,
-      "end_line": 2292,
+      "end_line": 2293,
       "title": "Pitfall #166 [P0] installer_ui_stale_binary_repack",
       "display_title": "installer_ui_stale_binary_repack",
       "severity": "P0",
@@ -4839,6 +4839,28 @@
         "ELDEN_UI_SRC_SHA256"
       ],
       "excerpt": "Fast installer relinking reused a stale v1.0.5 erhai-installer-ui binary (f9c837775886, compiled before PR #75 diagnostics and c361dd3 done-screen fixes) alongside updated elden_setup_server.py (ask_diagnostics=True), leaving a blank conte…"
+    },
+    {
+      "id": "pitfall:167",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#167",
+      "anchor": "",
+      "start_line": 2295,
+      "end_line": 2307,
+      "title": "Pitfall #167 [P0] installer_wifi_ath12k_dhcp_resilience",
+      "display_title": "installer_wifi_ath12k_dhcp_resilience",
+      "severity": "P0",
+      "subsystem": "installer_wifi_ath12k_dhcp_resilience",
+      "pitfalls": [
+        167
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "installer_wifi_ath12k_dhcp_resilience"
+      ],
+      "excerpt": "The on-device installer kernel (7.4.0-rc6-elden-inst) lacked the TB322FC-verified ath12k post-authorization 200 ms off-channel retune workaround (causing WMI_ROAM_REASON_BEACON_MISS / 6.3 s drops before DHCP completes on some APs), bin/erh…"
     },
     {
       "id": "playbook:playbook",

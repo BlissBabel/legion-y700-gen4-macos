@@ -218,6 +218,10 @@ class EldenSetupServer:
         self.wifi_standalone: bool = False
         self.worker: threading.Thread | None = None
         self.net_worker: threading.Thread | None = None
+        self._net_lock = threading.Lock()
+        self._scan_proc: subprocess.Popen | None = None
+        self._connecting_ssid: str | None = None
+        self._connect_gen: int = 0
         self.stopping = False
         self.ask_diagnostics = False
         self.consent = False
@@ -341,10 +345,51 @@ class EldenSetupServer:
             "regions": REGIONS,
         }
 
+    def _cancel_scan_proc(self) -> None:
+        with self.lock:
+            proc = self._scan_proc
+            self._scan_proc = None
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
     def _erhai_net(self, *args: str, timeout: float = 45.0) -> str:
+        env = dict(os.environ, ELDEN_SETUP_MANAGES_CLOCK="1")
+        if args and args[0] == "scan":
+            proc = subprocess.Popen(
+                [self.net_bin, *args],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            with self.lock:
+                self._scan_proc = proc
+            try:
+                out, _ = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                proc.communicate()
+                raise
+            finally:
+                with self.lock:
+                    if self._scan_proc is proc:
+                        self._scan_proc = None
+            if proc.returncode != 0:
+                raise RuntimeError((out or "").strip() or f"erhai-net exit {proc.returncode}")
+            return out or ""
         res = subprocess.run(
             [self.net_bin, *args],
-            env=dict(os.environ, ELDEN_SETUP_MANAGES_CLOCK="1"),
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -391,25 +436,37 @@ class EldenSetupServer:
         self._start_scan_async()
 
     def _do_scan(self) -> None:
-        nets: list[dict] = []
+        if self._connecting_ssid:
+            return
+        if not self._net_lock.acquire(blocking=False):
+            return
         try:
-            for line in self._erhai_net("scan", timeout=20.0).splitlines():
-                if line.strip():
-                    item = json.loads(line)
-                    nets.append({
-                        "ssid": item["ssid"],
-                        "signal": item.get("signal", 0),
-                        "secure": item.get("secure", True),
-                    })
-        except (OSError, RuntimeError, KeyError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
-            _log_warn("erhai-net scan", exc)
-        self.wifi_networks = nets
-        with self.lock:
-            cur = self.current()
-            if cur and cur.get("screen") == "wifi" and not cur.get("connecting"):
-                self.send(self._wifi_msg(scanning=False))
+            if self._connecting_ssid:
+                return
+            nets: list[dict] = []
+            try:
+                for line in self._erhai_net("scan", timeout=20.0).splitlines():
+                    if line.strip():
+                        item = json.loads(line)
+                        nets.append({
+                            "ssid": item["ssid"],
+                            "signal": item.get("signal", 0),
+                            "secure": item.get("secure", True),
+                        })
+            except (OSError, RuntimeError, KeyError, json.JSONDecodeError, subprocess.SubprocessError) as exc:
+                _log_warn("erhai-net scan", exc)
+            if nets or not self._connecting_ssid:
+                self.wifi_networks = nets
+            with self.lock:
+                cur = self.current()
+                if cur and cur.get("screen") == "wifi" and not cur.get("connecting"):
+                    self.send(self._wifi_msg(scanning=False))
+        finally:
+            self._net_lock.release()
 
     def _start_scan_async(self) -> None:
+        if self._connecting_ssid:
+            return
         if not self.async_net:
             self._do_scan()
             return
@@ -418,57 +475,70 @@ class EldenSetupServer:
         self.net_worker = threading.Thread(target=self._do_scan, daemon=True)
         self.net_worker.start()
 
-    def _do_connect(self, ssid: str, psk: str, proxy: str) -> None:
-        proxy_clean = proxy.strip()
-        if proxy_clean:
-            m = PROXY_RE.match(proxy_clean)
-            if not m:
-                self.send(self._wifi_msg(error="proxy"))
-                return
-            url = f"http://{m.group(1)}:{m.group(2)}"
-            os.environ["http_proxy"] = url
-            os.environ["https_proxy"] = url
-            os.environ["HTTP_PROXY"] = url
-            os.environ["HTTPS_PROXY"] = url
-        else:
-            for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
-                os.environ.pop(k, None)
+    def _do_connect(self, ssid: str, psk: str, proxy: str, *, gen: int | None = None) -> None:
         try:
-            args = ["connect", ssid] + ([psk] if psk else [])
-            self._erhai_net(*args, timeout=45.0)
-            try:
-                self.clock_sync_fn(force=True)
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-                _log_warn("post-connect clock sync", exc)
-            self._refresh_net_status_quick()
-            if not self.wifi_ssid:
-                self.wifi_ssid = ssid
-            with self.lock:
-                cur = self.current() or {}
-                if cur.get("screen") != "wifi" or cur.get("connecting") != ssid:
+            proxy_clean = proxy.strip()
+            if proxy_clean:
+                m = PROXY_RE.match(proxy_clean)
+                if not m:
+                    self.send(self._wifi_msg(error="proxy"))
                     return
-                if self.wifi_standalone:
-                    self.send(self._wifi_msg())
-                else:
-                    self._after_wifi(self._confirm_msg())
-        except Exception as exc:
-            msg = str(exc).lower()
-            reason = "timeout"
-            for key in ("auth", "dhcp", "dns", "proxy", "timeout"):
-                if key in msg:
-                    reason = key
-                    break
+                url = f"http://{m.group(1)}:{m.group(2)}"
+                os.environ["http_proxy"] = url
+                os.environ["https_proxy"] = url
+                os.environ["HTTP_PROXY"] = url
+                os.environ["HTTPS_PROXY"] = url
+            else:
+                for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+                    os.environ.pop(k, None)
+            with self._net_lock:
+                try:
+                    args = ["connect", ssid] + ([psk] if psk else [])
+                    self._erhai_net(*args, timeout=90.0)
+                    try:
+                        self.clock_sync_fn(force=True)
+                    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                        _log_warn("post-connect clock sync", exc)
+                    self._refresh_net_status_quick()
+                    if not self.wifi_ssid:
+                        self.wifi_ssid = ssid
+                    with self.lock:
+                        cur = self.current() or {}
+                        if cur.get("screen") != "wifi" or cur.get("connecting") != ssid:
+                            return
+                        if self.wifi_standalone:
+                            self.send(self._wifi_msg())
+                        else:
+                            self._after_wifi(self._confirm_msg())
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    reason = "timeout"
+                    for key in ("auth", "dhcp", "dns", "proxy", "timeout"):
+                        if key in msg:
+                            reason = key
+                            break
+                    with self.lock:
+                        cur = self.current() or {}
+                        if cur.get("screen") == "wifi" and cur.get("connecting") == ssid:
+                            self.send(self._wifi_msg(error=reason))
+        finally:
             with self.lock:
-                cur = self.current() or {}
-                if cur.get("screen") == "wifi" and cur.get("connecting") == ssid:
-                    self.send(self._wifi_msg(error=reason))
+                if gen is None or self._connect_gen == gen:
+                    self._connecting_ssid = None
 
     def _start_connect_async(self, ssid: str, psk: str, proxy: str) -> None:
+        with self.lock:
+            if self._connecting_ssid == ssid and self.net_worker and self.net_worker.is_alive():
+                return
+            self._connecting_ssid = ssid
+            self._connect_gen += 1
+            gen = self._connect_gen
+        self._cancel_scan_proc()
         self.send(self._wifi_msg(connecting=ssid))
         if not self.async_net:
-            self._do_connect(ssid, psk, proxy)
+            self._do_connect(ssid, psk, proxy, gen=gen)
             return
-        self.net_worker = threading.Thread(target=self._do_connect, args=(ssid, psk, proxy), daemon=True)
+        self.net_worker = threading.Thread(target=self._do_connect, args=(ssid, psk, proxy), kwargs={"gen": gen}, daemon=True)
         self.net_worker.start()
 
     def _confirm_msg(self) -> dict:
