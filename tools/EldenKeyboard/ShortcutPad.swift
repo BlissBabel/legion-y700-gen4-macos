@@ -140,7 +140,7 @@ struct ShortcutConfiguration: View {
                     Spacer()
                     Button("配置语音…") { model.editing = voice }
                 }
-                Text("仅顶栏「语音」自动切换到豆包。下方按钮直接作用于当前应用。").foregroundStyle(.secondary)
+                Text("顶栏或底部栏「语音」会自动切换到豆包。下方按钮直接作用于当前应用。").foregroundStyle(.secondary)
             }
         }
         Section("快捷键面板") {

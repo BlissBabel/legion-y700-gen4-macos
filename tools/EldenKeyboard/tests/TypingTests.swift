@@ -300,12 +300,94 @@ struct TypingTests {
         print("PASS adaptive keyboard frames, independent presets and saved sizes")
     }
 
+    static func checkOptInLayoutsAndToolbars() {
+        // Strict opt-in defaults: every layout/style/toolbar change defaults to classic/off.
+        var customPrefs = Preferences()
+        precondition(customPrefs.effectiveFullStyle == .standard)
+        precondition(customPrefs.effectiveTouchStyle == .classic)
+        precondition(customPrefs.effectiveSymbolStyle == .classic)
+        precondition(customPrefs.effectiveSelectionStyle == .classic)
+        precondition(!customPrefs.effectiveCustomTopBar)
+        precondition(!customPrefs.showsAccessBadge)
+
+        // Phone/tablet 26-key touch geometry (when TouchLayoutStyle.phone is opted in).
+        let touchCompact = PanelSizePreset.compact.size(for: CGSize(width: 762, height: 1125), nine: false, touch: true, numberRow: false)
+        precondition(touchCompact == CGSize(width: 416, height: 286))
+        let touchCompactLand = PanelSizePreset.compact.size(for: CGSize(width: 1217, height: 670), nine: false, touch: true, numberRow: false)
+        precondition(touchCompactLand.width == 416 && touchCompactLand.height <= 286)
+        let phoneRows = TouchKeyboardLayout.rowFrames(in: CGRect(x: 0, y: 0, width: 416, height: 242), hasNumberRow: false)
+        precondition(phoneRows.map(\.count) == [10, 9, 9, 6, 3] && phoneRows[0][0].width == 37)
+        precondition(abs(phoneRows[2][0].width - phoneRows[2][8].width) <= 1)
+        let compactSpace = phoneRows[3][3]
+        let compactRowMidX = (phoneRows[0][0].minX + phoneRows[0][9].maxX) / 2
+        precondition(compactSpace.width >= 160 && abs(compactSpace.midX - compactRowMidX) <= 3)
+        precondition(phoneRows[4][0].minY > phoneRows[3][0].maxY)
+        let noChinRows = TouchKeyboardLayout.rowFrames(in: CGRect(x: 0, y: 0, width: 416, height: 242),
+                                                       hasNumberRow: false, leftChinHasGlobe: false,
+                                                       leftChinCount: 0, rightChinCount: 0)
+        precondition(noChinRows.map(\.count) == [10, 9, 9, 6])
+
+        let touchPortrait = PanelSizePreset.standard.size(for: CGSize(width: 762, height: 1125), nine: false, touch: true, numberRow: false)
+        precondition(touchPortrait == CGSize(width: 746, height: 314))
+        let touchPortraitNum = PanelSizePreset.standard.size(for: CGSize(width: 762, height: 1125), nine: false, touch: true, numberRow: true)
+        precondition(touchPortraitNum == CGSize(width: 746, height: 354))
+        let touchRows = TouchKeyboardLayout.rowFrames(in: CGRect(x: 0, y: 0, width: 746, height: 270), hasNumberRow: false)
+        let wQ = touchRows[0][0].width
+        precondition(touchRows[0].allSatisfy { $0.width == wQ } && touchRows[1].allSatisfy { $0.width == wQ })
+        precondition(touchRows[2][1...7].allSatisfy { $0.width == wQ })
+
+        // Vertical left-sidebar SymbolPanelLayout.
+        for sz in [CGSize(width: 416, height: 242), CGSize(width: 746, height: 270)] {
+            let bounds = CGRect(origin: .zero, size: sz)
+            let symGrid = SymbolPanelLayout(in: bounds, tabCount: 6, itemCount: 32, columns: 8)
+            precondition(symGrid.tabRects.count == 6 && symGrid.itemRects.count == 32 && symGrid.bottomRects.count == 5)
+            precondition(symGrid.itemRects.allSatisfy { $0.minX > symGrid.tabRects[0].maxX && bounds.contains($0) })
+            let emailGrid = SymbolPanelLayout(in: bounds, tabCount: 6, itemCount: 12, columns: 3)
+            precondition(emailGrid.itemRects.count == 12 && emailGrid.itemRects.allSatisfy { $0.width >= 100 })
+        }
+
+        // Customizable top bar, More strip, and bottom chin bar + Codable persistence.
+        precondition(customPrefs.toolbarLayouts(compact: false) == [.full, .nine])
+        customPrefs.setPinnedLayout(.touch, shown: true)
+        precondition(customPrefs.toolbarLayouts(compact: false) == [.full, .touch, .nine])
+        customPrefs.board = .touch
+        precondition(customPrefs.toolbarLayouts(compact: true) == [.touch, .nine])
+        customPrefs.effectiveFullStyle = .centered
+        customPrefs.effectiveTouchStyle = .phone
+        customPrefs.effectiveSymbolStyle = .sidebar
+        customPrefs.effectiveSelectionStyle = .icons
+        customPrefs.effectiveCustomTopBar = true
+        precondition(customPrefs.enabledLeftChinIDs == ["中/英", "表情"])
+        precondition(customPrefs.enabledRightChinIDs == ["切换全拼尺寸"])
+        customPrefs.setChinTool("表情", on: .right, enabled: true)
+        customPrefs.setChinTool("收起", on: .right, enabled: true)
+        customPrefs.moveChinTool("收起", on: .right, by: -1)
+        precondition(customPrefs.enabledRightChinIDs == ["切换全拼尺寸", "收起", "表情"])
+        for id in ["复制", "粘贴", "撤销", "重做", "剪切", "全选"] {
+            customPrefs.setChinTool(id, on: .left, enabled: true)
+        }
+        precondition(customPrefs.chinTotalCount == Preferences.maxChinTotal)
+        precondition(!customPrefs.canAddChinTool("设置", on: .right))
+        customPrefs.setMoreItemEnabled("Fn", false)
+        customPrefs.moveMoreItem("声音", by: -1)
+        precondition(customPrefs.effectiveMoreItems[0].id == "声音")
+        customPrefs.swapTopEntrySide("收起", from: .right)
+        precondition(customPrefs.effectiveTopLeft.contains("收起") && !customPrefs.effectiveTopRight.contains("收起"))
+        let encoded = try! JSONEncoder().encode(customPrefs)
+        let decoded = try! JSONDecoder().decode(Preferences.self, from: encoded)
+        precondition(decoded.effectiveFullStyle == .centered && decoded.effectiveTouchStyle == .phone)
+        precondition(decoded.effectiveSymbolStyle == .sidebar && decoded.effectiveSelectionStyle == .icons)
+        precondition(decoded.effectiveCustomTopBar && decoded.effectiveMoreItems[0].id == "声音")
+        print("PASS opt-in touch/centered/sidebar/selection styles and customizable toolbars")
+    }
+
     @MainActor static func main() async throws {
         setbuf(stdout, nil)
         try await checkShortcuts()
         checkCandidateInsertion()
         checkPanelSizes()
         checkPlacements()
+        checkOptInLayoutsAndToolbars()
         try checkSplit()
         try PackTests.run()
         checkNumberPad()
