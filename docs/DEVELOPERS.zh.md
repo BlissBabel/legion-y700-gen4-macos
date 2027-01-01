@@ -66,4 +66,4 @@
 3. 实机验证后向 `config/experiments.jsonl` 追加一行 JSON 记录；
 4. 严禁向 `boards/elden/`、`config/`、`patches/` 或文档中泄露个人路径、设备序列号、Wi-Fi 名称或局域网 IP。
 
-稳定版双击亮屏可选 `elden-double-tap=1`，默认关闭。整机睡眠仍停用触控。
+双击亮屏：`elden-double-tap=1` 默认关（`v1.0.0`/`v1.1.0`），睡眠/合盖停触控。

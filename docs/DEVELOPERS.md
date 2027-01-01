@@ -66,4 +66,4 @@ This repository enforces hardware invariants via **executable configs, pre-flash
 3. Append one JSON line to `config/experiments.jsonl` after real-hardware verification.
 4. Keep `boards/elden/`, `config/elden_config.toml`, and `patches/` strictly free of personal paths, serials, SSIDs, or LAN IPs.
 
-NT36536 display wake is opt-in (`elden-double-tap=1`, stable patch only). System sleep parks touch. Check standby drain before enabling by default.
+Double-tap wake: opt-in `elden-double-tap=1` (`v1.0.0`/`v1.1.0`). Sleep/cover park touch.

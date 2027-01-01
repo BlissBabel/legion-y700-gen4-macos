@@ -42,7 +42,7 @@ BOOT_PARTITION_BYTES = 100_663_296  # 96 MiB (24,576 x 4096 B)
 MAX_PAYLOAD_BYTES = BOOT_PARTITION_BYTES - 65_536
 
 DEFAULT_RELEASE_URL = (
-    "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v1.0.6-elden"
+    "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v1.1.1-elden"
 )
 
 # Strictly banned patterns inside the zero-proprietary-firmware initramfs staging tree

@@ -1,24 +1,3 @@
-diff --git a/drivers/soc/thermal/tests/envelope_governor.cpp b/drivers/soc/thermal/tests/envelope_governor.cpp
-index 5cd4d2b..e879bd0 100644
---- a/drivers/soc/thermal/tests/envelope_governor.cpp
-+++ b/drivers/soc/thermal/tests/envelope_governor.cpp
-@@ -239,12 +239,11 @@ void testHotTripsReport()
-     z.sample(z.tsens[3][2], 114900, 300);
-     CHECK(z.stage() == Stage::Nominal);
- 
--    CHECK(iopmThermalWarningLevel(Stage::Nominal) == 0u);
--    CHECK(iopmThermalWarningLevel(Stage::Fair) == 5u && iopmThermalWarningLevel(Stage::Serious) == 5u);
--    CHECK(iopmThermalWarningLevel(Stage::Critical) == 10u);
--    // Warning (100) and Trap (110) start ThermalTrap's sleep and screen trap: never sent.
-+    // Never publish non-zero Thermal_Level_Warning (5/10/100/110): macOS 27.3 powerd latches
-+    // emergency sleep on any value != 0 && != 0xff during kIOMessageCanSystemSleep, which permanently
-+    // blocks FullWake display-on while in DarkWake (Pitfall #164).
-     for (Stage s : {Stage::Nominal, Stage::Fair, Stage::Serious, Stage::Critical})
--        CHECK(iopmThermalWarningLevel(s) < 100u);
-+        CHECK(iopmThermalWarningLevel(s) == 0u);
- }
- 
- // Each branch of Linux's get_target_state (gov_step_wise.c), on a 16-level device.
 diff --git a/drivers/common/platform/DiagnosticDataReadOnly.cpp b/drivers/common/platform/DiagnosticDataReadOnly.cpp
 index af9b92a..6c83851 100644
 --- a/drivers/common/platform/DiagnosticDataReadOnly.cpp
@@ -5656,6 +5635,27 @@ index 48d74da..1a225ba 100644
 +};
 +
  }  // namespace sm8750thermal::envelope
+diff --git a/drivers/soc/thermal/tests/envelope_governor.cpp b/drivers/soc/thermal/tests/envelope_governor.cpp
+index 5cd4d2b..e879bd0 100644
+--- a/drivers/soc/thermal/tests/envelope_governor.cpp
++++ b/drivers/soc/thermal/tests/envelope_governor.cpp
+@@ -239,12 +239,11 @@ void testHotTripsReport()
+     z.sample(z.tsens[3][2], 114900, 300);
+     CHECK(z.stage() == Stage::Nominal);
+ 
+-    CHECK(iopmThermalWarningLevel(Stage::Nominal) == 0u);
+-    CHECK(iopmThermalWarningLevel(Stage::Fair) == 5u && iopmThermalWarningLevel(Stage::Serious) == 5u);
+-    CHECK(iopmThermalWarningLevel(Stage::Critical) == 10u);
+-    // Warning (100) and Trap (110) start ThermalTrap's sleep and screen trap: never sent.
++    // Never publish non-zero Thermal_Level_Warning (5/10/100/110): macOS 27.3 powerd latches
++    // emergency sleep on any value != 0 && != 0xff during kIOMessageCanSystemSleep, which permanently
++    // blocks FullWake display-on while in DarkWake (Pitfall #164).
+     for (Stage s : {Stage::Nominal, Stage::Fair, Stage::Serious, Stage::Critical})
+-        CHECK(iopmThermalWarningLevel(s) < 100u);
++        CHECK(iopmThermalWarningLevel(s) == 0u);
+ }
+ 
+ // Each branch of Linux's get_target_state (gov_step_wise.c), on a 16-level device.
 diff --git a/drivers/soc/thermal/tests/pressure_filter.cpp b/drivers/soc/thermal/tests/pressure_filter.cpp
 new file mode 100644
 index 0000000..d5b1f61

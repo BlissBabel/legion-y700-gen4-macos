@@ -11,7 +11,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="v1.1.0-elden"
+VERSION="v1.1.1-elden"
 OUT_DIR="$REPO_ROOT/.build/release"
 SKIP_BUILD=0
 NPU=0
@@ -56,7 +56,7 @@ if (manifest.get("upstream_commit") != "7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0
         manifest.get("npu") != {"abi": 1, "default_enabled": False}):
     raise SystemExit("Expected matching pack-npu archives in --out")
 PYTHON
-  if [ "$VERSION" = "v1.1.0-elden" ]; then VERSION=v1.1.0-elden-toolkit-npu; fi
+  if [ "$VERSION" = "v1.1.1-elden" ]; then VERSION=v1.1.1-elden-toolkit-npu; fi
 fi
 if [[ "$VERSION" == v0.17.* ]]; then
   if [ "$NPU" -eq 1 ]; then

@@ -1593,7 +1593,7 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
         self.assertEqual(ENG.userdata_gib_for_layout("macos", 1024), 1)
 
         # 2. DEFAULT_RELEASE_URL targets latest release & write_gki_v4_boot passes PREP inspector
-        self.assertIn("v1.0.6-elden", BLD.DEFAULT_RELEASE_URL)
+        self.assertIn("v1.1.1-elden", BLD.DEFAULT_RELEASE_URL)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             fake_img = bytearray(8192)
