@@ -554,6 +554,9 @@ struct Preferences: Codable, Equatable {
     var symbolStyle: SymbolPanelStyle?
     var selectionStyle: SelectionPadStyle?
     var showAccessBadge: Bool?
+    var appearanceMode: KeyboardAppearanceMode?
+    var darkStartMinutes: Int?
+    var darkEndMinutes: Int?
     var effectiveFullStyle: FullKeyboardStyle {
         get { fullStyle ?? .standard }
         set { fullStyle = newValue }
@@ -573,6 +576,18 @@ struct Preferences: Codable, Equatable {
     var showsAccessBadge: Bool {
         get { showAccessBadge == true }
         set { showAccessBadge = newValue }
+    }
+    var effectiveAppearanceMode: KeyboardAppearanceMode {
+        get { appearanceMode ?? .system }
+        set { appearanceMode = newValue }
+    }
+    var effectiveDarkStartMinutes: Int {
+        get { AppearanceSchedule.clampMinutes(darkStartMinutes ?? AppearanceSchedule.defaultDarkStartMinutes) }
+        set { darkStartMinutes = AppearanceSchedule.clampMinutes(newValue) }
+    }
+    var effectiveDarkEndMinutes: Int {
+        get { AppearanceSchedule.clampMinutes(darkEndMinutes ?? AppearanceSchedule.defaultDarkEndMinutes) }
+        set { darkEndMinutes = AppearanceSchedule.clampMinutes(newValue) }
     }
     // Keep number/symbol pages distinct for each originating keyboard.
     var geometryBase: String { (split ? "split." : "single.") + activeLetters.rawValue }
@@ -1362,6 +1377,16 @@ struct KeyboardSettings: View {
         }
     }
 
+    private func minutesBinding(_ get: @escaping () -> Int, _ set: @escaping (Int) -> Void) -> Binding<Date> {
+        Binding(
+            get: { AppearanceSchedule.pickerDate(forMinutes: get()) },
+            set: { date in
+                let comps = Calendar.current.dateComponents([.hour, .minute], from: date)
+                set((comps.hour ?? 0) * 60 + (comps.minute ?? 0))
+            }
+        )
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if model.previewText == nil {
@@ -1493,6 +1518,51 @@ struct KeyboardSettings: View {
                             }
                         }
                         .accessibilityValue("\(Int(model.transparency.rounded()))%")
+                    }
+                    Section("外观与深色模式") {
+                        AppearanceInlinePreview(model: model)
+                        Picker("键盘外观", selection: $model.prefs.effectiveAppearanceMode) {
+                            ForEach(KeyboardAppearanceMode.allCases, id: \.self) { mode in
+                                Text(mode.shortTitle).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        if model.prefs.effectiveAppearanceMode == .custom {
+                            HStack(spacing: 18) {
+                                DatePicker(
+                                    "进入深色",
+                                    selection: minutesBinding(
+                                        { model.prefs.effectiveDarkStartMinutes },
+                                        { model.prefs.effectiveDarkStartMinutes = $0 }
+                                    ),
+                                    displayedComponents: .hourAndMinute
+                                )
+                                DatePicker(
+                                    "恢复浅色",
+                                    selection: minutesBinding(
+                                        { model.prefs.effectiveDarkEndMinutes },
+                                        { model.prefs.effectiveDarkEndMinutes = $0 }
+                                    ),
+                                    displayedComponents: .hourAndMinute
+                                )
+                            }
+                        } else if model.prefs.effectiveAppearanceMode == .solar {
+                            let region = AppearanceSchedule.resolveRegion()
+                            let cycle = AppearanceSchedule.solarCycle(for: Date(), region: region)
+                            LabeledContent("系统地区") {
+                                Text(region.sourceLabel)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            if case .regular(let rise, let set) = cycle {
+                                LabeledContent("今日日出 / 日落") {
+                                    Text("\(AppearanceSchedule.formatMinutes(rise)) / \(AppearanceSchedule.formatMinutes(set))")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
                     }
                     Section("外观皮肤与布局包") {
                         Picker("键盘皮肤", selection: Binding(
@@ -2869,5 +2939,98 @@ struct SymbolPanelLayout {
             x += w + gap
         }
         self.bottomRects = bottom
+    }
+}
+
+private struct AppearanceInlinePreview: View {
+    @ObservedObject var model: KeyboardState
+    @Environment(\.colorScheme) private var systemScheme
+
+    var body: some View {
+        let p = model.prefs
+        let info = AppearanceSchedule.statusSummary(
+            mode: p.effectiveAppearanceMode,
+            darkStartMinutes: p.effectiveDarkStartMinutes,
+            darkEndMinutes: p.effectiveDarkEndMinutes
+        )
+        let previewDark = info.isDark ?? (systemScheme == .dark)
+
+        HStack(spacing: 12) {
+            ZStack(alignment: .topTrailing) {
+                VStack(spacing: 3) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(previewDark ? Color.white.opacity(0.14) : Color.black.opacity(0.10))
+                        .frame(height: 5)
+                    ForEach(0..<2, id: \.self) { _ in
+                        HStack(spacing: 2.5) {
+                            ForEach(0..<5, id: \.self) { _ in
+                                RoundedRectangle(cornerRadius: 2)
+                                    .fill(previewDark ? Color.white.opacity(0.22) : Color.white.opacity(0.92))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 2)
+                                            .strokeBorder(previewDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10), lineWidth: 0.5)
+                                    )
+                                    .frame(height: 8)
+                            }
+                        }
+                    }
+                    HStack(spacing: 2.5) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(previewDark ? Color.white.opacity(0.15) : Color.black.opacity(0.08))
+                            .frame(width: 14, height: 8)
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(previewDark ? Color.white.opacity(0.24) : Color.white.opacity(0.92))
+                            .frame(height: 8)
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(Color.accentColor.opacity(previewDark ? 0.72 : 0.60))
+                            .frame(width: 14, height: 8)
+                    }
+                }
+                .padding(6)
+                .frame(width: 82, height: 60)
+                .background(
+                    LinearGradient(
+                        colors: previewDark
+                            ? [Color(white: 0.14), Color(white: 0.08)]
+                            : [Color(white: 0.94), Color(white: 0.86)],
+                        startPoint: .top, endPoint: .bottom
+                    ),
+                    in: RoundedRectangle(cornerRadius: 7)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .strokeBorder(previewDark ? Color.white.opacity(0.18) : Color.black.opacity(0.16), lineWidth: 0.8)
+                )
+
+                Image(systemName: previewDark ? "moon.stars.fill" : "sun.max.fill")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(previewDark ? Color.indigo : Color.orange)
+                    .padding(3.5)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .padding(3)
+            }
+            .animation(.easeOut(duration: 0.16), value: previewDark)
+
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 6) {
+                    Text(info.headline)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                    Text(info.badge)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .padding(.horizontal, 6).padding(.vertical, 1.5)
+                        .background(
+                            (previewDark ? Color.indigo : Color.orange).opacity(0.14),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(previewDark ? Color.indigo : Color.orange)
+                }
+                Text(info.detail)
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 2)
     }
 }

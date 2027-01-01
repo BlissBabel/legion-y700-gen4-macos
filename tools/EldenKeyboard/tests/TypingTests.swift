@@ -381,6 +381,113 @@ struct TypingTests {
         print("PASS opt-in touch/centered/sidebar/selection styles and customizable toolbars")
     }
 
+    static func checkAppearanceSchedule() {
+        func makeDate(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int, tz: TimeZone) -> Date {
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = tz
+            return cal.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))!
+        }
+        let shTZ = TimeZone(identifier: "Asia/Shanghai")!
+        let cnLocale = Locale(identifier: "zh_CN")
+        let noonJan = makeDate(2027, 1, 1, 12, 0, tz: shTZ)
+        precondition(AppearanceSchedule.resolveDark(mode: .system, date: noonJan, timeZone: shTZ, locale: cnLocale) == nil)
+        precondition(AppearanceSchedule.resolveDark(mode: .light, date: noonJan, timeZone: shTZ, locale: cnLocale) == false)
+        precondition(AppearanceSchedule.resolveDark(mode: .dark, date: noonJan, timeZone: shTZ, locale: cnLocale) == true)
+
+        // Custom wrap-around schedule: 19:00 -> 07:00
+        let start19 = 19 * 60, end07 = 7 * 60
+        precondition(AppearanceSchedule.resolveDark(mode: .custom, darkStartMinutes: start19, darkEndMinutes: end07,
+                                                    date: makeDate(2027, 1, 1, 18, 59, tz: shTZ), timeZone: shTZ) == false)
+        precondition(AppearanceSchedule.resolveDark(mode: .custom, darkStartMinutes: start19, darkEndMinutes: end07,
+                                                    date: makeDate(2027, 1, 1, 19, 0, tz: shTZ), timeZone: shTZ) == true)
+        precondition(AppearanceSchedule.resolveDark(mode: .custom, darkStartMinutes: start19, darkEndMinutes: end07,
+                                                    date: makeDate(2027, 1, 1, 0, 5, tz: shTZ), timeZone: shTZ) == true)
+        precondition(AppearanceSchedule.resolveDark(mode: .custom, darkStartMinutes: start19, darkEndMinutes: end07,
+                                                    date: makeDate(2027, 1, 1, 6, 59, tz: shTZ), timeZone: shTZ) == true)
+        precondition(AppearanceSchedule.resolveDark(mode: .custom, darkStartMinutes: start19, darkEndMinutes: end07,
+                                                    date: makeDate(2027, 1, 1, 7, 0, tz: shTZ), timeZone: shTZ) == false)
+        // Custom daytime schedule: 12:00 -> 14:00
+        precondition(AppearanceSchedule.resolveDark(mode: .custom, darkStartMinutes: 12 * 60, darkEndMinutes: 14 * 60,
+                                                    date: makeDate(2027, 1, 1, 13, 0, tz: shTZ), timeZone: shTZ) == true)
+        precondition(AppearanceSchedule.resolveDark(mode: .custom, darkStartMinutes: 12 * 60, darkEndMinutes: 14 * 60,
+                                                    date: makeDate(2027, 1, 1, 14, 0, tz: shTZ), timeZone: shTZ) == false)
+
+        // Seasonal variation in Shanghai (CN)
+        let shRegion = AppearanceSchedule.resolveRegion(timeZone: shTZ, locale: cnLocale, date: noonJan)
+        precondition(shRegion.latitude > 30 && shRegion.longitude > 120)
+        let winterCycle = AppearanceSchedule.solarCycle(for: makeDate(2027, 1, 1, 12, 0, tz: shTZ), region: shRegion, timeZone: shTZ)
+        let summerCycle = AppearanceSchedule.solarCycle(for: makeDate(2027, 6, 21, 12, 0, tz: shTZ), region: shRegion, timeZone: shTZ)
+        guard case .regular(let wRise, let wSet) = winterCycle,
+              case .regular(let sRise, let sSet) = summerCycle else {
+            preconditionFailure("Expected regular solar cycles for Shanghai")
+        }
+        precondition(wRise >= 6 * 60 + 40 && wRise <= 7 * 60 + 10)
+        precondition(wSet >= 16 * 60 + 50 && wSet <= 17 * 60 + 20)
+        precondition(sRise >= 4 * 60 + 35 && sRise <= 5 * 60 + 10)
+        precondition(sSet >= 18 * 60 + 45 && sSet <= 19 * 60 + 20)
+        precondition((sSet - sRise) - (wSet - wRise) > 180)
+        precondition(AppearanceSchedule.resolveDark(mode: .solar, date: makeDate(2027, 1, 1, 6, 0, tz: shTZ), timeZone: shTZ, locale: cnLocale) == true)
+        precondition(AppearanceSchedule.resolveDark(mode: .solar, date: makeDate(2027, 1, 1, 12, 0, tz: shTZ), timeZone: shTZ, locale: cnLocale) == false)
+        precondition(AppearanceSchedule.resolveDark(mode: .solar, date: makeDate(2027, 1, 1, 18, 0, tz: shTZ), timeZone: shTZ, locale: cnLocale) == true)
+        precondition(AppearanceSchedule.resolveDark(mode: .solar, date: makeDate(2027, 6, 21, 18, 0, tz: shTZ), timeZone: shTZ, locale: cnLocale) == false)
+
+        // DST transition day (Europe/London 2027-03-28): 00:30 GMT and 12:00 BST must agree on sunrise/sunset!
+        let londonTZ = TimeZone(identifier: "Europe/London")!
+        let londonRegion = AppearanceSchedule.resolveRegion(timeZone: londonTZ, locale: Locale(identifier: "en_GB"), date: noonJan)
+        let dstBefore = AppearanceSchedule.solarCycle(for: makeDate(2027, 3, 28, 0, 30, tz: londonTZ), region: londonRegion, timeZone: londonTZ)
+        let dstAfter = AppearanceSchedule.solarCycle(for: makeDate(2027, 3, 28, 12, 0, tz: londonTZ), region: londonRegion, timeZone: londonTZ)
+        precondition(dstBefore == dstAfter)
+        if case .regular(let lRise, let lSet) = dstBefore {
+            precondition(lRise >= 6 * 60 + 35 && lRise <= 7 * 60 + 0)
+            precondition(lSet >= 19 * 60 + 15 && lSet <= 19 * 60 + 40)
+        } else {
+            preconditionFailure("Expected regular solar cycle for London")
+        }
+
+        // Cross-midnight sunset preservation (fi_FI + GMT+04:30 on 2027-06-20 -> sunset ~00:19, not clamped to 23:59).
+        let tzPlus430 = TimeZone(secondsFromGMT: 4 * 3600 + 30 * 60)!
+        let fiLocale = Locale(identifier: "fi_FI")
+        let fiDate = makeDate(2027, 6, 20, 12, 0, tz: tzPlus430)
+        let fiRegion = AppearanceSchedule.resolveRegion(timeZone: tzPlus430, locale: fiLocale, date: fiDate)
+        let fiCycle = AppearanceSchedule.solarCycle(for: fiDate, region: fiRegion, timeZone: tzPlus430)
+        guard case .regular(let fiRise, let fiSet) = fiCycle else {
+            preconditionFailure("Expected regular cross-midnight cycle for fi_FI")
+        }
+        precondition(fiSet < 60 && fiRise > fiSet)
+        precondition(!fiCycle.isDark(atMinuteOfDay: max(0, fiSet - 5)))
+        precondition(fiCycle.isDark(atMinuteOfDay: fiSet + 5))
+        precondition(!fiCycle.isDark(atMinuteOfDay: 12 * 60))
+
+        // Region override within UTC+8 & polar safety.
+        let sgRegion = AppearanceSchedule.resolveRegion(timeZone: shTZ, locale: Locale(identifier: "en_SG"), date: noonJan)
+        precondition(abs(sgRegion.latitude) < 5.0)
+        let arctic = SolarRegion(name: "Svalbard", latitude: 78.22, longitude: 15.65, sourceLabel: "Arctic")
+        let utc = TimeZone(secondsFromGMT: 0)!
+        precondition(AppearanceSchedule.solarCycle(for: makeDate(2027, 6, 21, 12, 0, tz: utc), region: arctic, timeZone: utc) == .polarDay)
+        precondition(AppearanceSchedule.solarCycle(for: makeDate(2027, 12, 21, 12, 0, tz: utc), region: arctic, timeZone: utc) == .polarNight)
+
+        // DST spring-forward safety: pickerDate preserves exact hour/minute even for DST gap hours (02:30 in America/New_York).
+        var nyCal = Calendar(identifier: .gregorian)
+        nyCal.timeZone = TimeZone(identifier: "America/New_York")!
+        let nyPicker = AppearanceSchedule.pickerDate(forMinutes: 2 * 60 + 30, calendar: nyCal)
+        let nyComps = nyCal.dateComponents([.hour, .minute], from: nyPicker)
+        precondition(nyComps.hour == 2 && nyComps.minute == 30)
+
+        // Opt-in default (.system) and Codable round-trip.
+        var appPrefs = Preferences()
+        precondition(appPrefs.effectiveAppearanceMode == .system)
+        precondition(appPrefs.effectiveDarkStartMinutes == 19 * 60 && appPrefs.effectiveDarkEndMinutes == 7 * 60)
+        appPrefs.effectiveAppearanceMode = .solar
+        appPrefs.effectiveDarkStartMinutes = 20 * 60 + 30
+        appPrefs.effectiveDarkEndMinutes = 6 * 60 + 45
+        let encodedApp = try! JSONEncoder().encode(appPrefs)
+        let decodedApp = try! JSONDecoder().decode(Preferences.self, from: encodedApp)
+        precondition(decodedApp.effectiveAppearanceMode == .solar)
+        precondition(decodedApp.effectiveDarkStartMinutes == 20 * 60 + 30)
+        precondition(decodedApp.effectiveDarkEndMinutes == 6 * 60 + 45)
+        print("PASS scheduled & solar dark mode (DST, cross-midnight, polar safety, opt-in system default)")
+    }
+
     @MainActor static func main() async throws {
         setbuf(stdout, nil)
         try await checkShortcuts()
@@ -388,6 +495,7 @@ struct TypingTests {
         checkPanelSizes()
         checkPlacements()
         checkOptInLayoutsAndToolbars()
+        checkAppearanceSchedule()
         try checkSplit()
         try PackTests.run()
         checkNumberPad()
