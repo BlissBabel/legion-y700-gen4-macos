@@ -62,6 +62,7 @@ private enum KeyStyle {
     case function
     case accent
     case space
+    case chin
 }
 
 // The legend and its physical key chord travel together. Let the current
@@ -805,6 +806,32 @@ private enum FullMacLayout {
             KeyDef("right", symbol: "arrow.right", w: 0.85, action: .vk(CGKeyCode(kVK_RightArrow)), style: .function, repeat: true),
         ],
     ]
+
+    /// Tablet-centered 6-row layout (opt-in via FullKeyboardStyle.centered).
+    static let centeredRows: [[KeyDef]] = {
+        func adjust(_ row: [KeyDef], widths: [String: CGFloat]) -> [KeyDef] {
+            row.map { k in
+                guard let w = widths[k.id] else { return k }
+                return KeyDef(
+                    k.id, k.label, shift: k.shiftLabel, hold: k.hold, sub: k.subLabel,
+                    fnVk: k.fnVk, symbol: k.sfSymbol, activeSymbol: k.activeSfSymbol,
+                    w: w, action: k.action, style: k.style, repeat: k.repeatable
+                )
+            }
+        }
+        return [
+            rows[0],
+            adjust(rows[1], widths: ["grave": 1.35, "minus": 0.90, "equal": 0.90, "bs": 1.55]),
+            adjust(rows[2], widths: ["tab": 1.85, "lb": 0.92, "rb": 0.92, "bsl": 1.01]),
+            adjust(rows[3], widths: ["caps": 2.15, "semi": 0.92, "quot": 0.92, "ret": 1.71]),
+            adjust(rows[4], widths: ["lshift": 2.50, "comma": 0.95, "dot": 0.95, "slash": 0.95, "rshift": 2.35]),
+            adjust(rows[5], widths: [
+                "globe": 1.25, "lctrl": 1.10, "lopt": 1.10, "lcmd": 1.30,
+                "space": 5.00, "rcmd": 1.10, "ropt": 1.00,
+                "left": 0.95, "up": 0.95, "down": 0.0, "right": 0.95,
+            ]),
+        ]
+    }()
 }
 
 // MARK: - Non-Activating Floating Panel & Vector Callout Overlay
@@ -959,6 +986,7 @@ private final class ActiveTouchSlot {
     var didAutoRepeat: Bool = false
     var holdTimer: Timer?
     var holdReady = false
+    var holdShortcutOwner: UUID?
     var repeatTickTimer: Timer?
 
     init(token: Int, key: KeyDef?, rect: CGRect) {
@@ -1049,6 +1077,7 @@ private final class FullKeyboardCanvasView: NSView {
     private var group = 0, selecting = false
     private var symbolPage = 0
     private var imeRequestGen: UInt64 = 0
+    private var symbolExtra: Int? = nil
     private var showingSymbols: Bool { model.board == .symbols && model.panel.isEmpty }
     private let trail = CAShapeLayer()
     private let injector: KeyInjector?
@@ -1148,6 +1177,14 @@ private final class FullKeyboardCanvasView: NSView {
         model.sourceMode = source.mode
         // Nine-key Pinyin is independent of the system input source.
         if model.board == .nine && model.panel.isEmpty && !model.raw.isEmpty { return }
+        // Preserve an in-flight bottom-bar voice hold while switching input source to Doubao.
+        if activeSlots.values.contains(where: { slot in
+            guard let ownerID = slot.holdShortcutOwner else { return false }
+            return model.shortcutPress.owner == .gesture(ownerID) && model.shortcutPress.id == Shortcut.voice.id
+        }) {
+            redraw()
+            return
+        }
         switchPage()
     }
 
@@ -1156,7 +1193,9 @@ private final class FullKeyboardCanvasView: NSView {
         InputSourceHelper.cycleInputSource()
         inputSourceChanged()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-            self?.inputSourceChanged()
+            guard let self else { return }
+            self.inputSourceChanged()
+            self.external?("输入源提示")
         }
     }
 
@@ -1257,8 +1296,110 @@ private final class FullKeyboardCanvasView: NSView {
             keyRects = NumberPadLayout(in: bounds).cells.map { ($0.key.definition, $0.rect) }
             return
         }
+        if showingSymbols && model.prefs.effectiveSymbolStyle == .sidebar {
+            let compact = bounds.width < 500
+            let padX: CGFloat = compact ? 6 : 10
+            let padY: CGFloat = compact ? 6 : 8
+            let gapX: CGFloat = compact ? 3 : 5
+            let gapY: CGFloat = compact ? 4 : 5
+            let tabGap: CGFloat = compact ? 2.5 : 3.5
+            let sidebarW: CGFloat = compact ? 48 : 66
+            let availW = max(120, bounds.width - padX * 2)
+            let availH = max(80, bounds.height - padY * 2)
+
+            let tabs = Self.symbolSidebarTabs
+            let tabStep = (availH + tabGap) / CGFloat(tabs.count)
+            for (i, tab) in tabs.enumerated() {
+                let y0 = floor(CGFloat(i) * tabStep)
+                let y1 = (i == tabs.count - 1) ? availH : floor(CGFloat(i + 1) * tabStep) - tabGap
+                let isSelected = tab.extra != nil ? (symbolExtra == tab.extra) : (symbolExtra == nil && symbolPage == tab.page)
+                let def = KeyDef("symtab-\(tab.title)", tab.title, action: .tool("symtab-\(tab.title)"),
+                                 style: isSelected ? .accent : .function)
+                keyRects.append((def, CGRect(x: padX, y: padY + y0, width: sidebarW, height: max(14, y1 - y0))))
+            }
+
+            let gridX = padX + sidebarW + gapX
+            let gridW = max(60, availW - sidebarW - gapX)
+            if let extraIdx = symbolExtra, Self.symbolExtraChips.indices.contains(extraIdx) {
+                let chips = Self.symbolExtraChips[extraIdx]
+                let rows = 4
+                let footerH = max(34, min(44, floor(availH * 0.21)))
+                let gridH = max(60, availH - footerH - gapY)
+                let cols = 3
+                let colStep = (gridW + gapX) / CGFloat(cols)
+                let rowStep = (gridH + gapY) / CGFloat(rows)
+                for (idx, item) in chips.enumerated() {
+                    let r = idx / cols, c = idx % cols
+                    let x0 = floor(CGFloat(c) * colStep)
+                    let x1 = (c == cols - 1) ? gridW : floor(CGFloat(c + 1) * colStep) - gapX
+                    let y0 = floor(CGFloat(r) * rowStep)
+                    let y1 = (r == rows - 1) ? gridH : floor(CGFloat(r + 1) * rowStep) - gapY
+                    keyRects.append((KeyDef("chip-\(idx)-\(item)", item, action: .text(item)),
+                                     CGRect(x: gridX + x0, y: padY + y0, width: max(16, x1 - x0), height: max(16, y1 - y0))))
+                }
+                let backToSource = KeyDef("返回", "返回", action: .tool(model.symbolsFromDigits ? "123" : "ABC"), style: .function)
+                var footer: [KeyDef] = [backToSource]
+                if !model.symbolsFromDigits { footer.append(KeyDef("123", "123", action: .tool("123"), style: .function)) }
+                footer.append(KeyDef("space", "空格", w: 2.4, action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true))
+                footer.append(KeyDef("bs", symbol: "delete.left", w: 1.2, action: .vk(CGKeyCode(kVK_Delete)), style: .function, repeat: true))
+                footer.append(KeyDef("ret", symbol: "return", w: 1.3, action: .vk(CGKeyCode(kVK_Return)), style: .accent))
+                let botY = padY + gridH + gapY
+                let botH = max(24, padY + availH - botY)
+                let totalW = footer.reduce(CGFloat(0)) { $0 + $1.weight }
+                let usableW = gridW - gapX * CGFloat(footer.count - 1)
+                var x = gridX
+                for (kIdx, key) in footer.enumerated() {
+                    let kw = (kIdx == footer.count - 1) ? max(16, gridX + gridW - x) : floor(usableW * (key.weight / totalW))
+                    keyRects.append((key, CGRect(x: x, y: botY, width: kw, height: botH)))
+                    x += kw + gapX
+                }
+                return
+            }
+
+            if layoutRows.isEmpty { layoutRows = rows() }
+            let rows = layoutRows
+            let usableH = availH - gapY * CGFloat(max(0, rows.count - 1))
+            var y = padY
+            for (rIdx, row) in rows.enumerated() {
+                let rh = (rIdx == rows.count - 1)
+                    ? max(16, padY + availH - y)
+                    : floor(usableH / CGFloat(rows.count))
+                let totalKeyW = row.reduce(CGFloat(0)) { $0 + $1.weight }
+                let usableW = gridW - gapX * CGFloat(max(0, row.count - 1))
+                var x = gridX
+                for (kIdx, key) in row.enumerated() {
+                    let kw = (kIdx == row.count - 1)
+                        ? max(12, gridX + gridW - x)
+                        : floor(usableW * (key.weight / totalKeyW))
+                    keyRects.append((key, CGRect(x: x, y: y, width: kw, height: rh)))
+                    x += kw + gapX
+                }
+                y += rh + gapY
+            }
+            return
+        }
         if layoutRows.isEmpty { layoutRows = rows() }
         let rows = layoutRows
+        if model.board == .touch && !model.prefs.split && model.panel.isEmpty
+            && model.activeCustomLayout == nil && model.prefs.effectiveTouchStyle == .phone
+        {
+            let leftTools = model.prefs.enabledLeftChinIDs
+            let rightTools = model.prefs.enabledRightChinIDs
+            let frames = TouchKeyboardLayout.rowFrames(
+                in: bounds, hasNumberRow: model.prefs.numberRow,
+                leftChinHasGlobe: leftTools.first == "中/英",
+                leftChinCount: leftTools.count,
+                rightChinCount: rightTools.count
+            )
+            if frames.count == rows.count {
+                for (row, rects) in zip(rows, frames) where row.count == rects.count {
+                    for (key, rect) in zip(row, rects) {
+                        keyRects.append((key, rect))
+                    }
+                }
+                if !keyRects.isEmpty { return }
+            }
+        }
         let padX: CGFloat = 10
         let padY: CGFloat = 8
         let gapX: CGFloat = activeTheme.resolvedGapX
@@ -1271,8 +1412,12 @@ private final class FullKeyboardCanvasView: NSView {
            customRW.count == rows.count,
            customRW.allSatisfy({ $0.isFinite && $0 > 0 }) {
             rowWeights = customRW.map { CGFloat($0) }
+        } else if rows.count == 6 {
+            rowWeights = [0.76, 1.0, 1.0, 1.0, 1.0, 1.05]
+        } else if model.panel == "选择" && model.prefs.effectiveSelectionStyle == .icons && rows.count == 4 {
+            rowWeights = [0.88, 1.0, 1.0, 1.0]
         } else {
-            rowWeights = rows.count == 6 ? [0.76, 1.0, 1.0, 1.0, 1.0, 1.05] : Array(repeating: 1, count: rows.count)
+            rowWeights = Array(repeating: 1, count: rows.count)
         }
         let totalRowW = rowWeights.reduce(0, +)
         let usableH = availH - gapY * CGFloat(rows.count - 1)
@@ -1308,13 +1453,33 @@ private final class FullKeyboardCanvasView: NSView {
                 }
             } else {
                 let totalKeyW = row.reduce(0) { $0 + $1.weight }
-                let usableW = availW - gapX * CGFloat(row.count - 1)
                 var x = padX
+                let stackedArrows = model.board == .full && model.panel.isEmpty && model.activeCustomLayout == nil
+                    && model.prefs.effectiveFullStyle == .centered && rIdx == 5
+                    && row.contains(where: { $0.id == "up" }) && row.contains(where: { $0.id == "down" })
+                let visibleCount = stackedArrows ? max(1, row.count - 1) : row.count
+                let usableW = availW - gapX * CGFloat(visibleCount - 1)
+                var upRect: CGRect?
                 for (kIdx, key) in row.enumerated() {
+                    if stackedArrows && key.id == "down", let ur = upRect {
+                        let halfGap: CGFloat = 2
+                        let halfH = floor((rh - halfGap) / 2)
+                        let downRect = CGRect(x: ur.minX, y: y + halfH + halfGap, width: ur.width, height: rh - halfH - halfGap)
+                        keyRects.append((key, downRect))
+                        continue
+                    }
                     let kw = (kIdx == row.count - 1)
                         ? max(12, padX + availW - x)
                         : floor(usableW * (key.weight / totalKeyW))
-                    keyRects.append((key, CGRect(x: x, y: y, width: kw, height: rh)))
+                    if stackedArrows && key.id == "up" {
+                        let halfGap: CGFloat = 2
+                        let halfH = floor((rh - halfGap) / 2)
+                        let r = CGRect(x: x, y: y, width: kw, height: halfH)
+                        upRect = r
+                        keyRects.append((key, r))
+                    } else {
+                        keyRects.append((key, CGRect(x: x, y: y, width: kw, height: rh)))
+                    }
                     x += kw + gapX
                 }
             }
@@ -1401,8 +1566,13 @@ private final class FullKeyboardCanvasView: NSView {
     private func flashKeyBriefly(_ key: KeyDef, _ rect: CGRect) {
         guard releaseFlashKeyIds.insert(key.id).inserted else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.065) { [weak self] in
-            self?.releaseFlashKeyIds.remove(key.id)
-            self?.invalidateKey(key, rect)
+            guard let self else { return }
+            self.releaseFlashKeyIds.remove(key.id)
+            if let current = self.keyRects.first(where: { $0.0.id == key.id })?.1, current == rect {
+                self.invalidateKey(key, rect)
+            } else {
+                self.redraw()
+            }
         }
     }
 
@@ -1494,6 +1664,11 @@ private final class FullKeyboardCanvasView: NSView {
         RunLoop.main.add(timer, forMode: .common)
     }
 
+    private func shortcut(forToolID id: String) -> Shortcut? {
+        if id == Shortcut.voice.id { return model.prefs.voiceShortcut }
+        return model.prefs.shortcuts.first(where: { $0.id == id })
+    }
+
     private func startPress(token: Int) {
         guard let slot = activeSlots[token] else { return }
         slot.stopRepeat()
@@ -1549,11 +1724,29 @@ private final class FullKeyboardCanvasView: NSView {
         slot.path = [point]
         activeSlots[token] = slot
         invalidateKey(key,rect)
+        if case .tool(let tid) = key.action, let sc = shortcut(forToolID: tid), sc.isHold {
+            let ownerID = UUID()
+            slot.holdShortcutOwner = ownerID
+            model.shortcutDown?(sc, .gesture(ownerID))
+            haptics.pulse()
+            sound.playClick()
+            return
+        }
         startPress(token: token)
     }
 
     private func pointerMoved(token: Int, point: CGPoint) {
         guard let slot = activeSlots[token] else { return }
+        if let ownerID = slot.holdShortcutOwner {
+            if !slot.rect.insetBy(dx: -24, dy: -24).contains(point) {
+                slot.holdShortcutOwner = nil
+                if model.shortcutPress.owner == .gesture(ownerID) {
+                    model.shortcutPress.stop()
+                }
+                invalidateKey(slot.key, slot.rect)
+            }
+            return
+        }
         if track(slot,point) || slot.gliding || slot.scrubbing { return }
         if let cur = slot.key {
             if case .modifier = cur.action { return }
@@ -1583,6 +1776,14 @@ private final class FullKeyboardCanvasView: NSView {
         slot.stopRepeat()
         invalidateKey(slot.key, slot.rect)
 
+        if let ownerID = slot.holdShortcutOwner {
+            slot.holdShortcutOwner = nil
+            if model.shortcutPress.owner == .gesture(ownerID) {
+                if cancelled { model.shortcutPress.stop() } else { model.shortcutPress.finish() }
+            }
+            redraw()
+            return
+        }
         if slot.symbolPaging {
             if !cancelled, let first = slot.path.first {
                 let destination = SymbolPager.destination(current: symbolPage, from: first, to: point)
@@ -1696,13 +1897,25 @@ private final class FullKeyboardCanvasView: NSView {
             if case .tool = key.action,key.style == .accent { sticky = .locked }
             let palette = activeTheme.palette(isDark: isDark)
             let drawRect = pressed ? rect.insetBy(dx: 1.0, dy: 1.0) : rect
-            let baseRadius = model.prefs.split ? max(activeTheme.clampedKeyCornerRadius, 12.0) : activeTheme.clampedKeyCornerRadius
+            let baseRadius = model.prefs.split
+                ? max(activeTheme.clampedKeyCornerRadius, 12.0)
+                : (model.usesTouchSize ? max(activeTheme.clampedKeyCornerRadius, 9.5) : activeTheme.clampedKeyCornerRadius)
             let radius: CGFloat = min(baseRadius, drawRect.height * 0.24)
             let path = NSBezierPath(roundedRect: drawRect, xRadius: radius, yRadius: radius)
 
-            // Theme-driven keycap fills (defaults to native macOS Liquid Glass palette)
+            let isChin = key.style == .chin
+            let chinToolID: String? = {
+                if case .tool(let tid) = key.action { return tid }
+                return nil
+            }()
+            let isChinActive = isChin && chinToolID != nil && (
+                (chinToolID == model.panel && !model.panel.isEmpty)
+                || (chinToolID == model.shortcutPress.id && model.shortcutPress.id != nil)
+            )
             let bg: NSColor
-            if pressed || modHeld {
+            if isChin {
+                bg = (pressed || modHeld || isChinActive) ? NSColor.controlAccentColor.withAlphaComponent(0.14) : .clear
+            } else if pressed || modHeld {
                 bg = palette.pressedFill.nsColor
             } else if sticky == .locked {
                 bg = palette.stickyLockedFill.nsColor
@@ -1716,43 +1929,76 @@ private final class FullKeyboardCanvasView: NSView {
                     bg = palette.functionKeyFill.nsColor
                 case .normal, .space:
                     bg = palette.keyFill.nsColor
+                case .chin:
+                    bg = .clear
                 }
             }
-            let base = (model.prefs.split && activeTheme.material == .glass) ? bg.withAlphaComponent(1) : bg
-            (pressed || modHeld || sticky != .off ? bg : base).setFill()
-            path.fill()
-
-            let border = (pressed || modHeld)
-                ? palette.pressedBorderColor.nsColor
-                : palette.borderColor.nsColor
-            let borderW = (pressed || modHeld) ? max(1.0, activeTheme.clampedBorderWidth) : activeTheme.clampedBorderWidth
-            if borderW > 0 {
-                border.setStroke()
-                path.lineWidth = borderW
-                path.stroke()
+            if bg != .clear {
+                let base = (model.prefs.split && activeTheme.material == .glass) ? bg.withAlphaComponent(1) : bg
+                (pressed || modHeld || sticky != .off ? bg : base).setFill()
+                path.fill()
             }
 
-            let active = pressed || modHeld || sticky != .off
-            let fg: NSColor = active ? palette.activeLabelColor.nsColor : palette.labelColor.nsColor
+            if !isChin {
+                let border = (pressed || modHeld)
+                    ? palette.pressedBorderColor.nsColor
+                    : palette.borderColor.nsColor
+                let borderW = (pressed || modHeld) ? max(1.0, activeTheme.clampedBorderWidth) : activeTheme.clampedBorderWidth
+                if borderW > 0 {
+                    border.setStroke()
+                    path.lineWidth = borderW
+                    path.stroke()
+                }
+            }
+
+            let active = pressed || modHeld || sticky != .off || isChinActive
+            let fg: NSColor = isChin
+                ? (active ? NSColor.controlAccentColor : palette.labelColor.nsColor)
+                : (active ? palette.activeLabelColor.nsColor : palette.labelColor.nsColor)
             let secondaryFg: NSColor = active ? palette.activeLabelColor.nsColor.withAlphaComponent(0.86) : palette.secondaryLabelColor.nsColor
 
             if case .globe = key.action {
-                // Monochrome SF Symbol globe + compact EN/中 indicator
-                let iconRect = CGRect(x: drawRect.minX + 6, y: drawRect.minY, width: drawRect.width * 0.45, height: drawRect.height)
-                renderSymbol("globe", in: iconRect, pointSize: min(14.5, drawRect.height * 0.36), weight: .regular, color: fg)
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: NSFont.systemFont(ofSize: min(11.5, drawRect.height * 0.28), weight: .medium),
-                    .foregroundColor: fg.withAlphaComponent(0.85),
-                ]
-                let globeBadge = model.badge
-                let bsz = (globeBadge as NSString).size(withAttributes: attrs)
-                (globeBadge as NSString).draw(
-                    at: NSPoint(x: drawRect.midX + 2, y: drawRect.midY - bsz.height / 2),
-                    withAttributes: attrs
-                )
+                if isChin {
+                    renderSymbol("globe", in: drawRect, pointSize: 16.0, weight: .medium, color: fg)
+                } else {
+                    let iconRect = CGRect(x: drawRect.minX + 6, y: drawRect.minY, width: drawRect.width * 0.45, height: drawRect.height)
+                    renderSymbol("globe", in: iconRect, pointSize: min(14.5, drawRect.height * 0.36), weight: .regular, color: fg)
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.systemFont(ofSize: min(11.5, drawRect.height * 0.28), weight: .medium),
+                        .foregroundColor: fg.withAlphaComponent(0.85),
+                    ]
+                    let globeBadge = model.badge
+                    let bsz = (globeBadge as NSString).size(withAttributes: attrs)
+                    (globeBadge as NSString).draw(
+                        at: NSPoint(x: drawRect.midX + 2, y: drawRect.midY - bsz.height / 2),
+                        withAttributes: attrs
+                    )
+                }
             } else if let sym = (sticky == .locked ? (key.activeSfSymbol ?? key.sfSymbol) : key.sfSymbol) {
-                if let sub = key.subLabel, fnMode || drawRect.height >= 28 {
-                    if fnMode {
+                let isIconSelectPad = model.panel == "选择" && model.prefs.effectiveSelectionStyle == .icons
+                if let sub = key.subLabel, (isIconSelectPad || fnMode || drawRect.height >= 28) {
+                    if isIconSelectPad {
+                        let iconRect = CGRect(x: drawRect.minX, y: drawRect.minY + max(2.0, drawRect.height * 0.06),
+                                              width: drawRect.width, height: drawRect.height * 0.50)
+                        let pt = min(15.5, max(11.5, drawRect.height * 0.30))
+                        renderSymbol(sym, in: iconRect, pointSize: pt, weight: active ? .semibold : .medium, color: fg)
+                        var subPt = min(11.5, max(9.0, drawRect.height * 0.22))
+                        var subAttrs: [NSAttributedString.Key: Any] = [
+                            .font: NSFont.systemFont(ofSize: subPt, weight: .medium),
+                            .foregroundColor: fg.withAlphaComponent(active ? 0.96 : 0.85),
+                        ]
+                        var ssz = (sub as NSString).size(withAttributes: subAttrs)
+                        let maxW = max(12, drawRect.width - 6)
+                        if ssz.width > maxW {
+                            subPt = max(8.0, floor(subPt * (maxW / ssz.width)))
+                            subAttrs[.font] = NSFont.systemFont(ofSize: subPt, weight: .medium)
+                            ssz = (sub as NSString).size(withAttributes: subAttrs)
+                        }
+                        (sub as NSString).draw(
+                            at: NSPoint(x: drawRect.midX - ssz.width / 2, y: drawRect.maxY - ssz.height - max(3.0, drawRect.height * 0.09)),
+                            withAttributes: subAttrs
+                        )
+                    } else if fnMode {
                         // In fn mode, emphasize F1..F12 in center
                         let attrs: [NSAttributedString.Key: Any] = [
                             .font: NSFont.systemFont(ofSize: min(13.5, drawRect.height * 0.36), weight: .medium),
@@ -1779,8 +2025,12 @@ private final class FullKeyboardCanvasView: NSView {
                         )
                     }
                 } else {
-                    let pt = min(model.prefs.split ? 23 : 15.5, max(11.0, drawRect.height * 0.36))
-                    renderSymbol(sym, in: drawRect, pointSize: pt, weight: active ? .semibold : .regular, color: fg)
+                    let isIconSelectPad = model.panel == "选择" && model.prefs.effectiveSelectionStyle == .icons
+                    let pt: CGFloat = isChin ? 16.0
+                        : isIconSelectPad ? min(18.0, max(13.0, drawRect.height * 0.40))
+                        : min(model.prefs.split ? 23 : 15.5, max(11.0, drawRect.height * 0.36))
+                    let w: NSFont.Weight = isChin ? .medium : (isIconSelectPad && key.style == .normal ? .semibold : (active ? .semibold : .regular))
+                    renderSymbol(sym, in: drawRect, pointSize: pt, weight: w, color: fg)
                 }
             } else {
                 let alternate = heldIds.contains(key.id)
@@ -1856,11 +2106,30 @@ private extension FullKeyboardCanvasView {
         ("物品", "⌚️📱💻⌨️🖥️🖨️🖱️📷🎥☎️💡🔦🔋💰💎🔧🔨🧲🔑🔒🎁🎈🎉🎊📦📚📖📝✏️📌📎✂️📅📈🔍💌📢🔔⏰🧸"),
         ("符号", "❤️🧡💛💚💙💜🖤🤍🤎💔💕💞💖💘💝💯💢💥💫💦💨💬💭✨✅❌⭕️❗️❓⚠️🚫🔴🟡🟢🔵⬆️⬇️⬅️➡️♻️"),
     ]
+    static let symbolSidebarTabs: [(title: String, page: Int, extra: Int?)] = [
+        ("常用", 0, nil), ("标点", 1, nil), ("货币", 2, nil), ("数学", 3, nil),
+        ("箭头", 4, nil), ("特殊", 5, nil), ("邮箱", 0, 0), ("网址", 0, 1),
+    ]
+    static let symbolExtraChips: [[String]] = [
+        [
+            "@gmail.com", "@qq.com", "@163.com",
+            "@icloud.com", "@outlook.com", "@hotmail.com",
+            "@foxmail.com", "@sina.com", "@126.com",
+            "@", ".com", ".cn",
+        ],
+        [
+            "https://", "http://", "www.",
+            ".com", ".cn", ".org",
+            ".net", ".io", ".dev",
+            ".com.cn", ".edu.cn", "github.com/",
+        ],
+    ]
     static let edits: [String: (Int, CGEventFlags)] = [
         "复制": (kVK_ANSI_C, .maskCommand), "剪切": (kVK_ANSI_X, .maskCommand), "粘贴": (kVK_ANSI_V, .maskCommand),
         "全选": (kVK_ANSI_A, .maskCommand), "撤销": (kVK_ANSI_Z, .maskCommand),
         "重做": (kVK_ANSI_Z, [.maskShift, .maskCommand]),
-        "关闭标签": (kVK_ANSI_W, .maskCommand), "删除": (kVK_Delete, []),
+        "关闭标签": (kVK_ANSI_W, .maskCommand), "删除": (kVK_Delete, []), "前删": (kVK_ForwardDelete, []),
+        "换行": (kVK_Return, []),
         "上词": (kVK_LeftArrow, .maskAlternate), "下词": (kVK_RightArrow, .maskAlternate),
         "行首": (kVK_LeftArrow, .maskCommand), "行尾": (kVK_RightArrow, .maskCommand),
         "开头": (kVK_UpArrow, .maskCommand), "末尾": (kVK_DownArrow, .maskCommand),
@@ -1948,6 +2217,52 @@ private extension FullKeyboardCanvasView {
                 + stride(from: 0, to: symbols.count, by: 10).map { Array(symbols.dropFirst($0).prefix(10)) }
                 + [[button("上类"), key("space"), key("bs"), button("下类")]]
         case "选择":
+            if model.prefs.effectiveSelectionStyle == .icons {
+                func symBtn(_ id: String, _ symbol: String, caption: String? = nil, w: CGFloat = 1.0,
+                            style: KeyStyle = .function, repeat rep: Bool = false) -> KeyDef {
+                    KeyDef(id, sub: caption, symbol: symbol, w: w, action: .tool(id), style: style, repeat: rep)
+                }
+                let selectToggle = KeyDef(
+                    selecting ? "扩选中" : "扩选",
+                    sub: selecting ? "扩选中" : "扩选",
+                    symbol: "selection.pin.in.out",
+                    w: 1.15,
+                    action: .tool(selecting ? "扩选中" : "扩选"),
+                    style: selecting ? .accent : .function
+                )
+                return [
+                    [
+                        symBtn("撤销", "arrow.uturn.backward", caption: "撤销"),
+                        symBtn("重做", "arrow.uturn.forward", caption: "重做"),
+                        symBtn("剪切", "scissors", caption: "剪切"),
+                        symBtn("复制", "doc.on.doc", caption: "复制"),
+                        symBtn("粘贴", "doc.on.clipboard", caption: "粘贴"),
+                        symBtn("全选", "text.badge.checkmark", caption: "全选"),
+                        symBtn("返回", "xmark", caption: "返回"),
+                    ],
+                    [
+                        symBtn("开头", "arrow.up.to.line", caption: "开头"),
+                        symBtn("行首", "arrow.left.to.line", caption: "行首"),
+                        symBtn("↑", "chevron.up", w: 1.15, style: .normal, repeat: true),
+                        symBtn("行尾", "arrow.right.to.line", caption: "行尾"),
+                        symBtn("删除", "delete.left", repeat: true),
+                    ],
+                    [
+                        symBtn("上词", "chevron.backward.2", caption: "上词", repeat: true),
+                        symBtn("←", "chevron.left", style: .normal, repeat: true),
+                        selectToggle,
+                        symBtn("→", "chevron.right", style: .normal, repeat: true),
+                        symBtn("下词", "chevron.forward.2", caption: "下词", repeat: true),
+                    ],
+                    [
+                        symBtn("末尾", "arrow.down.to.line", caption: "末尾"),
+                        symBtn("选整行", "text.alignleft", caption: "整行"),
+                        symBtn("↓", "chevron.down", w: 1.15, style: .normal, repeat: true),
+                        symBtn("前删", "delete.right", caption: "前删", repeat: true),
+                        symBtn("换行", "return", style: .function),
+                    ],
+                ]
+            }
             return [
                 ["撤销", "重做", "剪切", "复制", "粘贴", "全选", "返回"],
                 ["开头", "上词", "↑", "下词", "末尾"],
@@ -1963,16 +2278,71 @@ private extension FullKeyboardCanvasView {
         let back = model.prefs.activeLetters == .nine ? button(Board.nine.rawValue) : button("ABC")
         switch model.board {
         case .full:
-            guard !model.secure else { return base }
-            var full = base
+            var full = model.prefs.effectiveFullStyle == .centered ? FullMacLayout.centeredRows : base
+            guard !model.secure else { return full }
             if let index = full[5].firstIndex(where: { $0.id == "space" }) {
+                let spaceW = model.prefs.effectiveFullStyle == .centered ? max(2.5, full[5][index].weight - 1.0) : 3.55
                 full[5].replaceSubrange(index...index, with: [
                     button("符号"),
-                    KeyDef("space", "", w: 3.55, action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true)
+                    KeyDef("space", "", w: spaceW, action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true)
                 ])
             }
             return full
         case .touch, .split:
+            if !model.prefs.split && model.prefs.effectiveTouchStyle == .phone {
+                let touchComma = KeyDef("comma", ",", shift: "<", hold: HoldKey("?", kVK_ANSI_Slash, .maskShift),
+                                        action: .vk(CGKeyCode(kVK_ANSI_Comma)))
+                let touchDot = KeyDef("dot", ".", shift: ">", hold: HoldKey("!", kVK_ANSI_1, .maskShift),
+                                      action: .vk(CGKeyCode(kVK_ANSI_Period)))
+                let touchSpace = KeyDef("space", "空格", action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true)
+                let isCompact = model.touchCompact
+                let badgeText = model.badge
+                let sizeText = model.size
+                let isTrad = model.prefs.traditional
+                let customShortcuts = model.prefs.shortcuts
+                let chinSymbols: [String: String] = [
+                    "表情": "face.smiling", "选择": "selection.pin.in.out", "复制": "doc.on.doc",
+                    "粘贴": "doc.on.clipboard", "全选": "text.badge.checkmark", "撤销": "arrow.uturn.backward",
+                    "重做": "arrow.uturn.forward", "关闭标签": "xmark.rectangle", "剪切": "scissors",
+                    "滑行": "scribble", "设置": "gearshape", "声音": "speaker.wave.2", "振动": "waveform",
+                    "键盘": "keyboard", "快捷键": "command", "收起": "keyboard.chevron.compact.down",
+                    Shortcut.voice.id: "mic.fill",
+                ]
+                let chinKey: (String, String) -> KeyDef? = { prefix, id in
+                    let keyID = "\(prefix)-\(id)"
+                    if id == "中/英" {
+                        return KeyDef(keyID, symbol: "globe", action: .globe, style: .chin)
+                    }
+                    if id == "切换全拼尺寸" {
+                        let sym = isCompact
+                            ? "arrow.up.left.and.arrow.down.right"
+                            : "arrow.down.right.and.arrow.up.left"
+                        return KeyDef(keyID, symbol: sym, action: .tool(id), style: .chin)
+                    }
+                    if let sym = chinSymbols[id] {
+                        return KeyDef(keyID, symbol: sym, action: .tool(id), style: .chin)
+                    }
+                    if let sc = customShortcuts.first(where: { $0.id == id }) {
+                        return KeyDef(keyID, sc.name, action: .tool(sc.id), style: .chin)
+                    }
+                    let label: String
+                    switch id {
+                    case "模式": label = badgeText
+                    case "尺寸": label = sizeText.isEmpty ? "尺寸" : sizeText
+                    case "简繁": label = isTrad ? "繁" : "简"
+                    default: label = id
+                    }
+                    return KeyDef(keyID, label, action: .tool(id), style: .chin)
+                }
+                let chinLeft = model.prefs.enabledLeftChinIDs.compactMap { chinKey("chin-l", $0) }
+                let chinRight = model.prefs.enabledRightChinIDs.compactMap { chinKey("chin-r", $0) }
+                let chinRow = chinLeft + chinRight
+                return (model.prefs.numberRow ? [Array(base[1][1...10])] : []) + [
+                    Array(base[2][1...10]), Array(base[3][1...9]),
+                    [key("lshift")] + Array(base[4][1...7]) + [key("bs")],
+                    [button("123"), button("符号"), touchComma, touchSpace, touchDot, key("ret")],
+                ] + (chinRow.isEmpty ? [] : [chinRow])
+            }
             if !model.prefs.split {
                 let shiftKey = KeyDef("lshift", symbol: "shift", activeSymbol: "shift.fill", w: 1.5, action: .modifier(.shift), style: .function)
                 let bsKey = KeyDef("bs", symbol: "delete.left", w: 1.5, action: .vk(CGKeyCode(kVK_Delete)), style: .function, repeat: true)
@@ -2076,13 +2446,18 @@ private extension FullKeyboardCanvasView {
     }
 
     func switchPage(symbolSlide direction: Int = 0) {
+        if activeSlots.values.contains(where: { $0.holdShortcutOwner != nil }) {
+            model.shortcutPress.stop()
+        }
         if model.board != .symbols {
             symbolPage = 0
+            symbolExtra = nil
         }
         if model.strip != .normal { model.strip = .normal }
         for slot in activeSlots.values { slot.stopRepeat() }
         activeSlots.removeAll()
         contacts.removeAll()
+        releaseFlashKeyIds.removeAll()
         stickyMods.removeAll()
         capsTracker.resetVirtual()
         _ = capsTracker.syncSystemCapsLock(
@@ -2119,13 +2494,20 @@ private extension FullKeyboardCanvasView {
             let move = [kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow].contains(code)
             injector?.tapKey(CGKeyCode(code), flags: selecting && move ? flags.union(.maskShift) : flags)
             if !move && selecting { selecting = false; layoutRows = rows(); recomputeRects(); redraw() }
-        } else if let item = model.prefs.shortcuts.first(where: { $0.id == id }) {
+        } else if let item = shortcut(forToolID: id) {
             if !item.isHold { model.shortcutDown?(item, nil) }
+        } else if showingSymbols && model.prefs.effectiveSymbolStyle == .sidebar && id.hasPrefix("symtab-"),
+                  let tab = Self.symbolSidebarTabs.first(where: { "symtab-\($0.title)" == id }) {
+            symbolExtra = tab.extra
+            if tab.extra == nil { symbolPage = tab.page }
+            switchPage()
         } else if model.panel != "表情", let layout = Board(rawValue: id) {
             model.panel = ""
+            model.activeCustomLayoutId = nil
             if layout == .symbols {
                 guard resolveComposition() else { return }
                 symbolPage = 0
+                symbolExtra = nil
             }
             if layout == model.board { switchPage() } else { model.prefs.selectPage(layout) }
         } else if let i = Self.groups.firstIndex(where: { $0.0 == id }) {
@@ -2162,6 +2544,11 @@ private extension FullKeyboardCanvasView {
                 cycleSource()
             case "声音": model.prefs.sounds.toggle()
             case "振动": model.prefs.haptics.toggle()
+            case "自动弹": model.prefs.auto.toggle()
+            case "原生中文": model.prefs.builtinPinyin = !model.prefs.usesBuiltinPinyin
+            case "数字行": model.prefs.numberRow.toggle()
+            case "切换全键盘风格":
+                model.prefs.effectiveFullStyle = model.prefs.effectiveFullStyle == .centered ? .standard : .centered
             case "简繁": model.prefs.traditional.toggle()
             case "滑行": model.prefs.glide.toggle()
             case "Fn": fnMode.toggle(); model.fn = fnMode
@@ -2334,7 +2721,7 @@ private extension FullKeyboardCanvasView {
     func track(_ slot: ActiveTouchSlot, _ point: CGPoint) -> Bool {
         guard let first = slot.path.first, !slot.holdReady, !slot.didAutoRepeat else { return false }
         if slot.symbolPaging { return true }
-        if showingSymbols, activeSlots.count == 1,
+        if showingSymbols, symbolExtra == nil, activeSlots.count == 1,
            slot.canPageSymbols, SymbolPager.direction(from: first, to: point) != 0 {
             invalidateKey(slot.key, slot.rect)
             slot.stopRepeat()
@@ -2488,6 +2875,7 @@ private final class KeyboardGrip: NSView {
     private var lastTouch: CFTimeInterval = 0
     var corner: KeyboardGeometry.Corner?
     var nine = false
+    var touch = false
     var previewHeight: CGFloat = 0
     var rightWing: Bool?
     var onChange: (() -> Void)?
@@ -2565,7 +2953,7 @@ private final class KeyboardGrip: NSView {
         if let corner {
             let delta = CGPoint(x: point.x - drag.point.x, y: point.y - drag.point.y)
             let frame = KeyboardGeometry.resized(drag.frame, corner: corner, delta: delta, in: drag.limit,
-                                                 nine: nine, previewHeight: previewHeight)
+                                                 nine: nine, touch: touch, previewHeight: previewHeight)
             if keyboard.frame != frame { keyboard.setFrame(frame, display: false) }
             return
         }
@@ -2952,11 +3340,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private func preferredSize(for screen: NSScreen) -> NSSize {
         let frame = screen.visibleFrame
         let sizing = placement.sizing
-        var size = sizing.preset.size(for: frame.size, nine: model.usesNineSize)
+        var size = sizing.preset.size(for: frame.size, nine: model.usesNineSize,
+                                      touch: model.usesTouchSize, numberRow: model.prefs.numberRow)
         if sizing.usingCustom, let custom = sizing.custom { size = custom }
         size.height += previewHeight
         return KeyboardGeometry.fit(size, in: frame.insetBy(dx: 8, dy: 8).size,
-                                    nine: model.usesNineSize, previewHeight: previewHeight)
+                                    nine: model.usesNineSize, touch: model.usesTouchSize, previewHeight: previewHeight)
     }
     private var trustPollTimer: Timer?
     private var sessionUnlockTimer: Timer?
@@ -3746,9 +4135,13 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             case "退出试打" where preview: NSApp.terminate(nil)
             case "收起": self?.dismissManually()
             case "设置": self?.openSettings()
+            case "快捷栏设置": self?.presentSettings(tab: 3)
             case "重启输入法": self?.restartKeyboard()
             case "授权": self?.openAccessibilitySettings()
             case "尺寸": self?.cycleSize()
+            case "切换全拼尺寸": self?.toggleTouchCompactSize()
+            case "输入源提示":
+                if let name = self?.model.sourceName { self?.shortcutNotice("输入源：" + name) }
             default: break
             }
         }
@@ -3775,12 +4168,24 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             }
             if prefs.activeBoard != previous.activeBoard { self.model.panel = "" }
             if prefs.activeBoard != previous.activeBoard || prefs.numberRow != previous.numberRow
+                || prefs.effectiveFullStyle != previous.effectiveFullStyle
+                || prefs.effectiveTouchStyle != previous.effectiveTouchStyle
+                || prefs.effectiveSymbolStyle != previous.effectiveSymbolStyle
+                || prefs.effectiveSelectionStyle != previous.effectiveSelectionStyle
+                || prefs.enabledLeftChinIDs != previous.enabledLeftChinIDs
+                || prefs.enabledRightChinIDs != previous.enabledRightChinIDs
+                || prefs.shortcuts != previous.shortcuts
+                || prefs.voice != previous.voice
                 || prefs.alternate != previous.alternate || prefs.traditional != previous.traditional
                 || prefs.fuzzy != previous.fuzzy || prefs.glide != previous.glide
             {
                 cv.switchPage()
             }
-            if !self.model.secure && prefs.geometryLayout != previous.geometryLayout {
+            if !self.model.secure && (
+                prefs.geometryLayout != previous.geometryLayout
+                || prefs.effectiveTouchStyle != previous.effectiveTouchStyle
+                || (prefs.usesTouchSize && prefs.numberRow != previous.numberRow)
+            ) {
                 self.fitPanel(animate: true)
             }
         }
@@ -3854,6 +4259,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                                                   y: corner.top ? sz.height - 26 : 0, width: 26, height: 26))
             view.corner = corner
             view.nine = model.usesNineSize
+            view.touch = model.usesTouchSize
             view.previewHeight = resultH
             view.toolTip = "拖动调整键盘大小"
             view.autoresizingMask = [corner.left ? .maxXMargin : .minXMargin,
@@ -3994,7 +4400,15 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             if screenLocked { showLockPill() }
             return
         }
-        for corner in corners { corner.nine = model.usesNineSize }
+        for corner in corners {
+            corner.nine = model.usesNineSize
+            corner.touch = model.usesTouchSize
+        }
+        let compactNow = model.usesTouchSize && !placement.sizing.usingCustom && placement.sizing.preset == .compact
+        if model.touchCompact != compactNow {
+            model.touchCompact = compactNow
+            if model.board == .touch && !model.prefs.split { canvas.switchPage() }
+        }
         headerBar.setSizeTitle(sizeTitle)
         let frame = placement.frame(size: preferredSize(for: screen), in: screen.visibleFrame)
         if panel.frame != frame {
@@ -4070,6 +4484,18 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         placement.sizing.cycle()
         savePlacement()
         fitPanel(animate: true)
+    }
+
+    private func toggleTouchCompactSize() {
+        guard model.board == .touch, !model.prefs.split, !model.secure, model.usesTouchSize else { return }
+        let shrinking = placement.sizing.usingCustom || placement.sizing.preset != .compact
+        placement.sizing.usingCustom = false
+        placement.sizing.preset = shrinking ? .compact : .standard
+        model.touchCompact = shrinking
+        savePlacement()
+        canvas.switchPage()
+        fitPanel(animate: true)
+        shortcutNotice(shrinking ? "全拼：手机小尺寸" : "全拼：标准尺寸")
     }
 
     private func openAccessibilitySettings() {
