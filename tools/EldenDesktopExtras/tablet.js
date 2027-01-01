@@ -2131,6 +2131,7 @@ function wakeStrip() {
 
 function changed() {
     if (sleeping) return
+    stage.retryScaleRestore()
     layout()
     rememberOrientation()
 }
@@ -2372,8 +2373,7 @@ function toggleKeyboard() {
             $("org.elden.EldenKeyboard.toggle"), $("Y700Tablet"), $.NSDictionary.dictionary, true)
         return
     }
-    if (compact) toggleCompact()
-    titleLine.stringValue = "请先打开 EldenCenter 再点键盘"
+    keyboard(true)
 }
 
 // Derive point sizes from the TB322FC board's scale-resolutions table.
@@ -2437,28 +2437,41 @@ function setMode(d,mode) {
 function finishPreview(keep) {
     if (!preview) return
     var trial = preview
-    preview = null
-    scaleButtons.forEach(function(b,i){b.title=captions[i]; b.enabled=true})
     try {
         if (displayID() !== trial.id) throw Error("显示设备已切换")
         var current = describeMode($.CGDisplayCopyDisplayMode(trial.id))
-        if (!sameMode(current,trial.target)) {
+        if (!current.w || !current.h) throw Error("内屏模式暂不可用")
+        if (sameMode(current,trial.old)) {
+            titleLine.stringValue = "已恢复原缩放"
+        } else if (!sameMode(current,trial.target)) {
             titleLine.stringValue = "显示状态已变化，请在显示器设置中确认"
-            return
-        }
-        if (keep) {
+        } else if (keep && !trial.restorePending) {
             titleLine.stringValue = "当前登录期间保留 " + trial.label
-            return
+        } else {
+            setMode(trial.id,trial.old)
+            if (!sameMode(describeMode($.CGDisplayCopyDisplayMode(trial.id)),trial.old)) throw Error("未恢复")
+            titleLine.stringValue = "已恢复原缩放"
         }
-        setMode(trial.id,trial.old)
-        if (!sameMode(describeMode($.CGDisplayCopyDisplayMode(trial.id)),trial.old)) throw Error("未恢复")
-        titleLine.stringValue = "已恢复原缩放"
-    } catch(e) {titleLine.stringValue = "请在显示器设置中检查缩放"}
-    finally { reportScale() }
+        preview = null
+        scaleButtons.forEach(function(b,i){b.title=captions[i]; b.enabled=true})
+    } catch(e) {
+        // Sleep or hotplug can temporarily prevent access to the original panel.
+        trial.restorePending = true
+        scaleButtons[0].title = "等待还原"
+        scaleButtons[0].enabled = false
+        scaleButtons[1].title = "重试还原"
+        scaleButtons[2].title = captions[2]
+        titleLine.stringValue = "等待内屏恢复后还原缩放"
+    }
+    reportScale()
+}
+
+function retryScaleRestore() {
+    if (preview && preview.restorePending && !sleeping && !locked()) finishPreview(false)
 }
 
 function checkPreview() {
-    if (!preview) return
+    if (!preview || preview.restorePending) return
     var remaining = Math.ceil((preview.until-Date.now())/1000)
     if (remaining <= 0 || sleeping || locked()) return finishPreview(false)
     titleLine.stringValue = preview.label + "  ·  " + remaining + " 秒后自动还原"
@@ -2519,7 +2532,7 @@ function reportScale() {
 }
 
 function hidePanel() {
-    finishPreview(false)
+    if (preview && !preview.restorePending) finishPreview(false)
     if (shown) panel.orderOut(null)
     shown = false
     stableTicks = 0
@@ -2841,7 +2854,7 @@ ObjC.registerSubclass({
         "rotate:":method(toggleRotation),
         "tick:":method(update), "place:":method(moveWindow),
         "away:":method(function(){sleeping=true; recent=[]; hidePanel()}),
-        "back:":method(function(){sleeping=false; layout()}),
+        "back:":method(function(){sleeping=false; retryScaleRestore(); layout()}),
         "side:":method(function(){bottom=!bottom; layout()}),
         "pair:":method(togglePair),
         "compact:":method(toggleCompact),
@@ -2941,7 +2954,8 @@ function toggle() {
     if (!panel) createPanel()
     if (!clock) clock = $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(
         1,actions,"tick:",null,true)
-    titleLine.stringValue = "先选应用，再点左 / 上或右 / 下"
+    if (preview) retryScaleRestore()
+    else titleLine.stringValue = "先选应用，再点左 / 上或右 / 下"
     update()
 }
 function busy() {
@@ -2949,6 +2963,6 @@ function busy() {
     try {return stageMode() === "on"} catch (e) {return true}
 }
 return {toggle:toggle,remember:remember,busy:busy,keyboard:toggleKeyboard,isOpen:function(){return enabled},
-    requestScale:requestScale,reset:function(){ recent=[]; closePanel() }}
+    requestScale:requestScale,retryScaleRestore:retryScaleRestore,reset:function(){ recent=[]; closePanel() }}
 
 })()
