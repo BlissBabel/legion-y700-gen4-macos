@@ -130,4 +130,5 @@ roles = ["code"]
 highlights = [
   { summary = "fix(pad): fallback external display lookup when WindowServer remaps IOMFBUUID", ref = "#77" },
   { summary = "fix(pad): fix EldenCenter host check, external mirror master direction, and mirrored trackpad sensitivity", ref = "#120" },
+  { summary = "feat(keyboard): add opt-in touch/centered layouts, symbol sidebar, customizable toolbars, and visual settings", ref = "#126" },
 ]
