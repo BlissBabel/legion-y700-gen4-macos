@@ -3,8 +3,10 @@ import Foundation
 
 enum PackTests {
     static func run() throws {
-        // 1. All 4 builtin themes & 4 builtin layouts exist and clamp cleanly
-        precondition(KeyboardThemeSpec.builtinThemes.count == 4, "expected 4 builtin keyboard themes")
+        // 1. All 5 builtin themes & 4 builtin layouts exist and clamp cleanly
+        precondition(KeyboardThemeSpec.builtinThemes.count == 5, "expected 5 builtin keyboard themes")
+        precondition(!KeyboardThemeSpec.builtinThemes[0].usesSplitGlassContainer, "default glass theme must keep existing split surface")
+        precondition(KeyboardThemeSpec.builtinThemes.first(where: { $0.id == "org.elden.builtin.keyboard.theme.split_liquid_glass" })?.usesSplitGlassContainer == true)
         precondition(KeyboardLayoutSpec.builtinLayouts.count == 4, "expected 4 builtin keyboard layouts")
         for theme in KeyboardThemeSpec.builtinThemes {
             let encoded = try JSONEncoder().encode(theme)
@@ -32,7 +34,7 @@ enum PackTests {
         try FileManager.default.createDirectory(at: userDir, withIntermediateDirectories: true)
 
         let discoveredBundled = EldenPluginDiscovery.discoverAll(builtinDir: bundledDir, adminDir: emptyDir, userDir: emptyDir)
-        precondition(discoveredBundled.count == 13, "expected 13 bundled keyboard packs (8 core + 5 v2.1 content), got \(discoveredBundled.count)")
+        precondition(discoveredBundled.count == 14, "expected 14 bundled keyboard packs (9 core + 5 v2.1 content), got \(discoveredBundled.count)")
         precondition(discoveredBundled.allSatisfy { !$0.manifest.parsedKind.executesCode })
 
         // 3. Community theme with valid sound asset & path-traversal sound asset (traversal must be dropped)
@@ -151,6 +153,6 @@ enum PackTests {
         precondition(cleanCands.count == 1)
         precondition(cleanCands[0].text == "你好")
         precondition(cleanCands[0].consumed == 4)
-        print("PASS: keyboard theme/layout/v2.1 content packs, 13 bundled v2 manifests, IME gate, sound traversal guard, and safe mode")
+        print("PASS: keyboard theme/layout/v2.1 content packs, 14 bundled v2 manifests, IME gate, sound traversal guard, and safe mode")
     }
 }

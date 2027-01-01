@@ -381,6 +381,16 @@ struct TypingTests {
         print("PASS opt-in touch/centered/sidebar/selection styles and customizable toolbars")
     }
 
+    static func checkSplitOptInOptions() {
+        var prefs = Preferences()
+        precondition(prefs.effectiveSplitLayoutStyle == .classic)
+        prefs.effectiveSplitLayoutStyle = .ipad
+        let encoded = try! JSONEncoder().encode(prefs)
+        let decoded = try! JSONDecoder().decode(Preferences.self, from: encoded)
+        precondition(decoded.effectiveSplitLayoutStyle == .ipad)
+        print("PASS opt-in iPad split layout defaults and persistence")
+    }
+
     @MainActor static func main() async throws {
         setbuf(stdout, nil)
         try await checkShortcuts()
@@ -388,6 +398,7 @@ struct TypingTests {
         checkPanelSizes()
         checkPlacements()
         checkOptInLayoutsAndToolbars()
+        checkSplitOptInOptions()
         try checkSplit()
         try PackTests.run()
         checkNumberPad()

@@ -68,6 +68,12 @@ enum SelectionPadStyle: String, Codable, CaseIterable, Sendable {
     case classic = "经典文字"
     case icons = "图标 + 标注"
 }
+
+enum SplitLayoutStyle: String, Codable, CaseIterable, Sendable {
+    case classic = "经典紧凑"
+    case ipad = "iPad 分体"
+}
+
 enum KeyboardTransparency {
     static let key = "Transparency"
     static let range = 0.0...85.0
@@ -553,6 +559,7 @@ struct Preferences: Codable, Equatable {
     var touchStyle: TouchLayoutStyle?
     var symbolStyle: SymbolPanelStyle?
     var selectionStyle: SelectionPadStyle?
+    var splitLayoutStyle: SplitLayoutStyle?
     var showAccessBadge: Bool?
     var effectiveFullStyle: FullKeyboardStyle {
         get { fullStyle ?? .standard }
@@ -569,6 +576,10 @@ struct Preferences: Codable, Equatable {
     var effectiveSelectionStyle: SelectionPadStyle {
         get { selectionStyle ?? .classic }
         set { selectionStyle = newValue }
+    }
+    var effectiveSplitLayoutStyle: SplitLayoutStyle {
+        get { splitLayoutStyle ?? .classic }
+        set { splitLayoutStyle = newValue }
     }
     var showsAccessBadge: Bool {
         get { showAccessBadge == true }

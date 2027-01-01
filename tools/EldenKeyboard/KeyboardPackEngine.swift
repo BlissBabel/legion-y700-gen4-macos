@@ -67,6 +67,7 @@ struct KeyboardThemeSpec: Codable, Equatable, Identifiable, Sendable {
     let keyGapX: Double?
     let keyGapY: Double?
     let clickSoundAsset: String?
+    var splitGlassContainer: Bool? = nil
     let light: KeyboardThemePalette
     let dark: KeyboardThemePalette
 
@@ -81,6 +82,11 @@ struct KeyboardThemeSpec: Codable, Equatable, Identifiable, Sendable {
         case keyGapX = "key_gap_x"
         case keyGapY = "key_gap_y"
         case clickSoundAsset = "click_sound_asset"
+        case splitGlassContainer = "split_glass_container"
+    }
+
+    var usesSplitGlassContainer: Bool {
+        material == .glass && splitGlassContainer == true
     }
 
     var clampedPanelOpacity: CGFloat {
@@ -320,6 +326,52 @@ struct KeyboardThemeSpec: Codable, Equatable, Identifiable, Sendable {
                 pressedBorderColor: .gray(1.0, 0.50),
                 labelColor: .gray(0.10, 1.0),
                 secondaryLabelColor: .gray(0.30, 0.80),
+                activeLabelColor: .gray(1.0, 1.0)
+            )
+        ),
+        KeyboardThemeSpec(
+            id: "org.elden.builtin.keyboard.theme.split_liquid_glass",
+            name: "液态玻璃 · 分体双翼",
+            description: "为双拇指分体键盘双翼启用原生液态玻璃容器与通透键帽，单面板保持液态玻璃质感。",
+            material: .glass,
+            panelOpacity: 1.0,
+            blurRadius: 20,
+            panelCornerRadius: 18,
+            keyCornerRadius: 9.5,
+            keyBorderWidth: 0.65,
+            fontWeight: "regular",
+            keyGapX: 5,
+            keyGapY: 5,
+            clickSoundAsset: nil,
+            splitGlassContainer: true,
+            light: KeyboardThemePalette(
+                panelBackground: nil,
+                panelBorder: nil,
+                keyFill: .gray(0.99, 0.86),
+                functionKeyFill: .gray(0.85, 0.72),
+                accentKeyFill: .gray(0.90, 0.88),
+                pressedFill: .accentBlue,
+                stickyLockedFill: .accentBlueLocked,
+                stickyOneShotFill: .accentBlueOneShot,
+                borderColor: .gray(0.0, 0.12),
+                pressedBorderColor: .gray(1.0, 0.55),
+                labelColor: .gray(0.10, 1.0),
+                secondaryLabelColor: .gray(0.10, 0.61),
+                activeLabelColor: .gray(1.0, 1.0)
+            ),
+            dark: KeyboardThemePalette(
+                panelBackground: nil,
+                panelBorder: nil,
+                keyFill: .gray(0.28, 0.74),
+                functionKeyFill: .gray(0.19, 0.68),
+                accentKeyFill: .gray(0.34, 0.80),
+                pressedFill: .accentBlue,
+                stickyLockedFill: .accentBlueLocked,
+                stickyOneShotFill: .accentBlueOneShot,
+                borderColor: .gray(1.0, 0.14),
+                pressedBorderColor: .gray(1.0, 0.55),
+                labelColor: .gray(0.95, 1.0),
+                secondaryLabelColor: .gray(0.95, 0.61),
                 activeLabelColor: .gray(1.0, 1.0)
             )
         ),

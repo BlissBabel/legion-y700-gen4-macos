@@ -1270,6 +1270,71 @@ private final class FullKeyboardCanvasView: NSView {
         }
         if layoutRows.isEmpty { layoutRows = rows() }
         let rows = layoutRows
+        if model.prefs.effectiveSplitLayoutStyle == .ipad {
+            let padX: CGFloat = 8
+            let padY: CGFloat = 6
+            let gapX: CGFloat = 5
+            let gapY: CGFloat = 6
+            let isSplitQwerty = model.board == .touch && model.panel.isEmpty
+            let hasNumRow = isSplitQwerty && model.prefs.numberRow && rows.count == 5
+            let rowWeights: [CGFloat] = hasNumRow
+                ? [0.78, 1.0, 1.0, 1.0, 1.0]
+                : Array(repeating: 1.0, count: rows.count)
+            let totalRowWeight = rowWeights.reduce(CGFloat(0), +)
+            let homeRowIndex = hasNumRow ? 2 : 1
+
+            for right in [false, true] {
+                let area = right ? other : bounds
+                let availW = max(60, area.width - padX * 2)
+                let availH = max(60, area.height - padY * 2)
+                let usableH = availH - gapY * CGFloat(max(0, rows.count - 1))
+                let fiveKeyW = floor((availW - gapX * 4) / 5)
+                let baseX = (right ? rightOffset.x : 0) + padX
+                var y = (right ? rightOffset.y : 0) + padY
+
+                for (r, row) in rows.enumerated() {
+                    let rh = (r == rows.count - 1)
+                        ? max(16, (right ? rightOffset.y : 0) + padY + availH - y)
+                        : floor(usableH * (rowWeights[r] / totalRowWeight))
+                    let splitIdx = (row.count + 1) / 2
+                    let keys = Array(right ? row[splitIdx...] : row[..<splitIdx])
+                    if !keys.isEmpty {
+                        if isSplitQwerty && r == homeRowIndex && !right && keys.count == 5 {
+                            let inset = floor(fiveKeyW * 0.20)
+                            let rowW = availW - inset
+                            let kw = floor((rowW - gapX * 4) / 5)
+                            var x = baseX + inset
+                            for (i, key) in keys.enumerated() {
+                                let w = (i == keys.count - 1) ? max(12, baseX + availW - x) : kw
+                                keyRects.append((key, CGRect(x: x, y: y, width: w, height: rh)))
+                                x += w + gapX
+                            }
+                        } else if isSplitQwerty && r == homeRowIndex && right && keys.count == 4 {
+                            let inset = floor(fiveKeyW * 0.22)
+                            var x = baseX + inset
+                            for key in keys {
+                                let w = min(fiveKeyW, max(12, baseX + availW - x))
+                                keyRects.append((key, CGRect(x: x, y: y, width: w, height: rh)))
+                                x += w + gapX
+                            }
+                        } else {
+                            let total = keys.reduce(CGFloat.zero) { $0 + $1.weight }
+                            let usableW = availW - gapX * CGFloat(max(0, keys.count - 1))
+                            var x = baseX
+                            for (i, key) in keys.enumerated() {
+                                let w = (i == keys.count - 1)
+                                    ? max(12, baseX + availW - x)
+                                    : floor(usableW * (key.weight / total))
+                                keyRects.append((key, CGRect(x: x, y: y, width: w, height: rh)))
+                                x += w + gapX
+                            }
+                        }
+                    }
+                    y += rh + gapY
+                }
+            }
+            return
+        }
         let gap: CGFloat = 6
         for (r,row) in rows.enumerated() {
             let split = (row.count+1)/2
@@ -1898,7 +1963,7 @@ private final class FullKeyboardCanvasView: NSView {
             let palette = activeTheme.palette(isDark: isDark)
             let drawRect = pressed ? rect.insetBy(dx: 1.0, dy: 1.0) : rect
             let baseRadius = model.prefs.split
-                ? max(activeTheme.clampedKeyCornerRadius, 12.0)
+                ? (activeTheme.usesSplitGlassContainer ? max(activeTheme.clampedKeyCornerRadius, 9.5) : max(activeTheme.clampedKeyCornerRadius, 12.0))
                 : (model.usesTouchSize ? max(activeTheme.clampedKeyCornerRadius, 9.5) : activeTheme.clampedKeyCornerRadius)
             let radius: CGFloat = min(baseRadius, drawRect.height * 0.24)
             let path = NSBezierPath(roundedRect: drawRect, xRadius: radius, yRadius: radius)
@@ -1934,7 +1999,7 @@ private final class FullKeyboardCanvasView: NSView {
                 }
             }
             if bg != .clear {
-                let base = (model.prefs.split && activeTheme.material == .glass) ? bg.withAlphaComponent(1) : bg
+                let base = (model.prefs.split && activeTheme.material == .glass && !activeTheme.usesSplitGlassContainer) ? bg.withAlphaComponent(1) : bg
                 (pressed || modHeld || sticky != .off ? bg : base).setFill()
                 path.fill()
             }
@@ -2361,6 +2426,26 @@ private extension FullKeyboardCanvasView {
                     [shiftKey] + Array(base[4][1...7]) + [bsKey],
                     bottomRow,
                 ]
+            }
+            if model.prefs.effectiveSplitLayoutStyle == .ipad {
+                let splitSpace = KeyDef("space", "空格", w: 2.15, action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true)
+                let splitShift = KeyDef("lshift", symbol: "shift", activeSymbol: "shift.fill", w: 1.15, action: .modifier(.shift), style: .function)
+                let splitComma = KeyDef("comma", ",", shift: "<", hold: HoldKey("?", kVK_ANSI_Slash, .maskShift),
+                                        w: 0.90, action: .vk(CGKeyCode(kVK_ANSI_Comma)))
+                let splitDot = KeyDef("dot", ".", shift: ">", hold: HoldKey("!", kVK_ANSI_1, .maskShift),
+                                      w: 0.90, action: .vk(CGKeyCode(kVK_ANSI_Period)))
+                let splitBackspace = KeyDef("bs", symbol: "delete.left", w: 1.30, action: .vk(CGKeyCode(kVK_Delete)), style: .function, repeat: true)
+                let splitGlobe = KeyDef("globe", symbol: "globe", w: 0.95, action: .globe, style: .function)
+                let splitEnter = KeyDef("ret", symbol: "return", w: 1.35, action: .vk(CGKeyCode(kVK_Return)), style: .accent)
+                let splitNum = KeyDef("123", "123", w: 1.05, action: .tool("123"), style: .function)
+                let splitSym = KeyDef("符号", "符号", w: 1.05, action: .tool("符号"), style: .function)
+                let letters: [[KeyDef]] = [
+                    Array(base[2][1...10]),
+                    Array(base[3][1...9]),
+                    [splitShift] + Array(base[4][1...7]) + [splitComma, splitDot, splitBackspace],
+                    [splitNum, splitSym, splitSpace, splitSpace, splitGlobe, splitEnter],
+                ]
+                return (model.prefs.numberRow ? [Array(base[1][1...10])] : []) + letters
             }
             let space = KeyDef("space", "空格", w: 2.0, action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true)
             let shift = KeyDef("lshift", symbol: "shift", activeSymbol: "shift.fill", w: 1.0, action: .modifier(.shift), style: .function)
@@ -2819,6 +2904,12 @@ private final class KeyboardContentView: NSView {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let radius = themeSpec.clampedPanelCornerRadius
         if split {
+            if themeSpec.usesSplitGlassContainer {
+                guard nine else { return }
+                NSColor.controlBackgroundColor.withAlphaComponent(0.90).setFill()
+                NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+                return
+            }
             guard themeSpec.material != .glass else { return }
             let palette = themeSpec.palette(isDark: isDark)
             let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
@@ -3126,6 +3217,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private var panel: FloatingKeyboardPanel!
     private var activeThemeMaterial: KeyboardSurfaceMaterial?
     private var rightPanel: FloatingKeyboardPanel?
+    private var rightContent: KeyboardContentView?
     private var handles = [(wing: FloatingKeyboardPanel, bar: FloatingKeyboardPanel)]()
     private var gripPanel: FloatingKeyboardPanel!
     private var corners = [KeyboardGrip]()
@@ -3907,6 +3999,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         corners.removeAll()
         handles.removeAll()
         rightPanel = nil
+        rightContent = nil
         model.refreshOpacity = nil
         buildPanel(on: screen)
         if visible { showPanel() }
@@ -3977,6 +4070,44 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         }
     }
 
+    private func mountContent(_ content: NSView, inside container: NSView) {
+        content.frame = NSRect(origin: .zero, size: container.bounds.size)
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), let glass = container as? NSGlassEffectView {
+            glass.contentView = content
+            return
+        }
+        #endif
+        container.addSubview(content)
+    }
+
+    private func rewrapPanel(_ targetPanel: FloatingKeyboardPanel, content: NSView,
+                             theme: KeyboardThemeSpec, forcedApp: NSAppearance?, wrapInContainer: Bool) {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), let oldGlass = targetPanel.contentView as? NSGlassEffectView {
+            oldGlass.contentView = nil
+        }
+        #endif
+        content.removeFromSuperview()
+        content.removeConstraints(content.constraints.filter { $0.firstItem === content && $0.secondItem == nil })
+        content.translatesAutoresizingMaskIntoConstraints = true
+        content.autoresizingMask = [.width, .height]
+        if wrapInContainer {
+            let newContainer = makeThemeContainer(for: theme, size: targetPanel.frame.size, split: false)
+            mountContent(content, inside: newContainer)
+            targetPanel.contentView = newContainer
+            targetPanel.hasShadow = true
+            targetPanel.appearance = forcedApp
+            newContainer.layoutSubtreeIfNeeded()
+        } else {
+            content.frame = NSRect(origin: .zero, size: targetPanel.frame.size)
+            targetPanel.contentView = content
+            targetPanel.hasShadow = false
+            targetPanel.appearance = forcedApp
+        }
+        targetPanel.invalidateShadow()
+    }
+
     private func applyTheme(_ loaded: LoadedTheme) {
         activeThemeMaterial = loaded.spec.material
         canvas?.activeTheme = loaded.spec
@@ -3985,37 +4116,23 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         panel?.appearance = forcedApp
         rightPanel?.appearance = forcedApp
         (canvas?.superview as? KeyboardContentView)?.themeSpec = loaded.spec
-        (rightPanel?.contentView as? KeyboardContentView)?.themeSpec = loaded.spec
+        rightContent?.themeSpec = loaded.spec
         model.refreshOpacity?(model.transparency)
+        let wrapSplit = loaded.spec.usesSplitGlassContainer
         if !model.prefs.split, let p = panel, let content = canvas?.superview {
-            #if compiler(>=6.2)
-            if #available(macOS 26.0, *), let oldGlass = p.contentView as? NSGlassEffectView {
-                oldGlass.contentView = nil
+            rewrapPanel(p, content: content, theme: loaded.spec, forcedApp: forcedApp, wrapInContainer: true)
+        } else if model.prefs.split {
+            if let p = panel, let content = canvas?.superview {
+                rewrapPanel(p, content: content, theme: loaded.spec, forcedApp: forcedApp, wrapInContainer: wrapSplit)
             }
-            #endif
-            content.removeFromSuperview()
-            content.removeConstraints(content.constraints.filter { $0.firstItem === content && $0.secondItem == nil })
-            content.translatesAutoresizingMaskIntoConstraints = true
-            content.autoresizingMask = [.width, .height]
-            let newContainer = makeThemeContainer(for: loaded.spec, size: p.frame.size, split: false)
-            content.frame = NSRect(origin: .zero, size: newContainer.bounds.size)
-            #if compiler(>=6.2)
-            if #available(macOS 26.0, *), let glass = newContainer as? NSGlassEffectView {
-                glass.contentView = content
-            } else {
-                newContainer.addSubview(content)
+            if let rp = rightPanel, let rc = rightContent {
+                rewrapPanel(rp, content: rc, theme: loaded.spec, forcedApp: forcedApp, wrapInContainer: wrapSplit)
             }
-            #else
-            newContainer.addSubview(content)
-            #endif
-            p.contentView = newContainer
-            p.appearance = forcedApp
-            newContainer.layoutSubtreeIfNeeded()
-            p.invalidateShadow()
         }
         canvas?.recomputeRects()
         canvas?.redraw()
         headerBar?.needsDisplay = true
+        rightContent?.needsDisplay = true
         rightPanel?.contentView?.needsDisplay = true
     }
 
@@ -4026,7 +4143,9 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         let sz = split ? restoredWing(in: screen.visibleFrame, right: false).size
                        : preferredSize(for: screen)
         let origin = placement.frame(size: sz, in: screen.visibleFrame).origin
-        func makePanel() -> FloatingKeyboardPanel {
+        let loadedTheme = model.activeTheme
+        let splitGlass = split && loadedTheme.spec.usesSplitGlassContainer
+        func makePanel(shadow: Bool? = nil) -> FloatingKeyboardPanel {
             let p = FloatingKeyboardPanel(
                 contentRect: NSRect(origin: origin, size: sz),
                 styleMask: [.borderless, .nonactivatingPanel],
@@ -4035,7 +4154,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             )
             p.isOpaque = false
             p.backgroundColor = .clear
-            p.hasShadow = !split
+            p.hasShadow = shadow ?? (!split || splitGlass)
             p.isFloatingPanel = true
             p.hidesOnDeactivate = false
             p.canBecomeVisibleWithoutLogin = model.previewText == nil
@@ -4047,12 +4166,11 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         let p = makePanel()
         let other = split ? makePanel() : nil
         rightPanel = other
-        let loadedTheme = model.activeTheme
         activeThemeMaterial = loadedTheme.spec.material
         let forcedApp = loadedTheme.spec.forcedAppearanceName.flatMap(NSAppearance.init(named:))
         p.appearance = forcedApp
         other?.appearance = forcedApp
-        let container = makeThemeContainer(for: loadedTheme.spec, size: sz, split: split)
+        let container = makeThemeContainer(for: loadedTheme.spec, size: sz, split: split && !splitGlass)
 
         let preview = model.previewText != nil
         let resultH = previewHeight
@@ -4069,6 +4187,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         let cv = FullKeyboardCanvasView(frame: NSRect(x: 0, y: 0, width: sz.width, height: keyHeight), preview: preview)
         cv.autoresizingMask = [.width, .height]
         cv.model = model
+        var builtRightContent: KeyboardContentView? = nil
         if let other {
             let rv = RightKeyboardView(frame: cv.frame)
             rv.autoresizingMask = cv.autoresizingMask
@@ -4077,11 +4196,21 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             rh.autoresizingMask = hb.autoresizingMask
             let right = KeyboardContentView(frame: NSRect(origin: .zero, size: sz))
             right.split = true
+            right.nine = model.usesNineSize
             right.themeSpec = loadedTheme.spec
+            right.autoresizingMask = [.width, .height]
             right.addSubview(rh)
             right.addSubview(rv)
-            other.contentView = right
+            if splitGlass {
+                let rightContainer = makeThemeContainer(for: loadedTheme.spec, size: sz, split: false)
+                mountContent(right, inside: rightContainer)
+                other.contentView = rightContainer
+            } else {
+                other.contentView = right
+            }
+            builtRightContent = right
         }
+        self.rightContent = builtRightContent
         // Apply only to the typing surfaces. Drag handles have independent windows.
         model.refreshOpacity = { [weak self, weak p, weak other] percent in
             let active = self?.model.activeTheme.spec
@@ -4178,6 +4307,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 || prefs.voice != previous.voice
                 || prefs.alternate != previous.alternate || prefs.traditional != previous.traditional
                 || prefs.fuzzy != previous.fuzzy || prefs.glide != previous.glide
+                || prefs.effectiveSplitLayoutStyle != previous.effectiveSplitLayoutStyle
             {
                 cv.switchPage()
             }
@@ -4208,13 +4338,13 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         pad.autoresizingMask = [.width, .height]
         pad.isHidden = true
         content.addSubview(pad)
-        let rightPad = other.map { wing in
+        let rightPad = builtRightContent.map { wingContent in
             let pad = NSHostingView(rootView: ShortcutPad(right: true, model: model))
             pad.sizingOptions = []
             pad.frame = cv.frame
             pad.autoresizingMask = [.width, .height]
             pad.isHidden = true
-            wing.contentView?.addSubview(pad)
+            wingContent.addSubview(pad)
             return pad
         }
         model.showPad = { [weak self, weak pad, weak cv, weak rightPad] visible in
@@ -4237,10 +4367,15 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         self.panel = p
         self.headerBar = hb
         self.canvas = cv
-        if let other {
-            p.contentView = content
-            for (wing, right) in [(p, false), (other, true)] {
-                let bar = makePanel()
+        if let other, let builtRightContent {
+            if splitGlass {
+                mountContent(content, inside: container)
+                p.contentView = container
+            } else {
+                p.contentView = content
+            }
+            for (wing, wingContent, right) in [(p, content, false), (other, builtRightContent, true)] {
+                let bar = makePanel(shadow: false)
                 bar.setFrame(WingGeometry.handleFrame(wing.frame), display: false)
                 let handle = KeyboardGrip(frame: CGRect(origin: .zero, size: KeyboardGeometry.gripSize))
                 handle.onCommit = commit
@@ -4249,7 +4384,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 bar.contentView = handle
                 handles.append((wing, bar))
                 corners.append(handle)
-                installCorners(in: wing.contentView!, right: right)
+                installCorners(in: wingContent, right: right)
             }
             fitPanel(animate: false)
             return
@@ -4393,7 +4528,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         (canvas.superview as? KeyboardContentView)?.nine = model.usesNineSize
         if let rightPanel {
             let f = screen.visibleFrame
-            (rightPanel.contentView as? KeyboardContentView)?.nine = model.usesNineSize
+            rightContent?.nine = model.usesNineSize
             panel.setFrame(restoredWing(in: f, right: false), display: false)
             rightPanel.setFrame(restoredWing(in: f, right: true), display: false)
             updateGeometry()

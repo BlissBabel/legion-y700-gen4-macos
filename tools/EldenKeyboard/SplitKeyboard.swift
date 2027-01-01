@@ -26,6 +26,14 @@ struct SplitSettings: View {
         }
     }
     var body:some View {
+        Section("分体键盘排布") {
+            Picker("分体键位排布", selection: $model.prefs.effectiveSplitLayoutStyle) {
+                ForEach(SplitLayoutStyle.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }.pickerStyle(.segmented)
+            Text("默认「经典紧凑」保持原有排布；选择「iPad 分体」可启用错落主行（A-G / H-L）、逗号句号相邻及对称拇指空格。如需分体双翼液态玻璃质感，可在上方「键盘皮肤」选择「液态玻璃 · 分体双翼」。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
         Section("分体键盘尺寸") {
             Picker("调整区域",selection:$right) {
                 Text("左侧").tag(false)
@@ -61,7 +69,9 @@ struct SplitStrip: View {
     let right: Bool
     @State private var toolbar = false
     @Environment(\.colorScheme) private var scheme
+    private var usesGlassContainer: Bool { model.activeTheme.spec.usesSplitGlassContainer }
     private var fill: Color {
+        if usesGlassContainer { return .clear }
         switch model.activeTheme.spec.material {
         case .transparent:
             return Color(white: scheme == .dark ? 0.08 : 1.0).opacity(0.22)
@@ -74,6 +84,7 @@ struct SplitStrip: View {
         }
     }
     private var barBorder: Color {
+        if usesGlassContainer { return .clear }
         let isDark = model.activeTheme.spec.material == .frosted || scheme == .dark
         return isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.10)
     }
