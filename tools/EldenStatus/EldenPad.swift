@@ -575,6 +575,104 @@ func padResolveExternalDisplay(iomfbUUID: String,
     return serialMatches[0].isAsleep ? nil : serialMatches[0].id
 }
 
+let padHostBundleIdentifiers = ["org.elden.EldenCenter", "org.elden.EldenStatus"]
+
+func padHostIsRunning(
+    hasRunningBundle: (String) -> Bool = {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty
+    }
+) -> Bool {
+    padHostBundleIdentifiers.contains(where: hasRunningBundle)
+}
+
+enum PadDesktopMirrorAction: Equatable {
+    case none
+    case mirrorPanelToMonitor
+    case flipMonitorMirrorToPanel
+}
+
+func padDesktopMirrorAction(panel: CGDirectDisplayID,
+                            monitor: CGDirectDisplayID,
+                            panelMirrors: CGDirectDisplayID,
+                            monitorMirrors: CGDirectDisplayID) -> PadDesktopMirrorAction {
+    if panelMirrors == monitor { return .none }
+    if monitorMirrors == panel { return .flipMonitorMirrorToPanel }
+    return .mirrorPanelToMonitor
+}
+
+func padIsQuarterTurn(_ rotation: Int) -> Bool {
+    let normalized = (rotation % 360 + 360) % 360
+    return normalized == 90 || normalized == 270
+}
+
+func padOrientedSize(_ baseSize: CGSize, rotation: Int) -> CGSize {
+    padIsQuarterTurn(rotation)
+        ? CGSize(width: baseSize.height, height: baseSize.width)
+        : baseSize
+}
+
+struct PadPanelModeCandidate {
+    let width: Int
+    let height: Int
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let isNative: Bool
+}
+
+// Compute the built-in panel's unrotated (0 deg) logical size when elden-pad-worker
+// starts while the panel is already mirroring an external monitor.
+func padNativeUnrotatedPanelSize(displayPixels: CGSize?,
+                                 modes: [PadPanelModeCandidate],
+                                 rotation: Int = 0) -> CGSize? {
+    let nativeHiDPI = modes.first {
+        $0.isNative && $0.width > 0 && $0.height > 0 && $0.pixelWidth > $0.width
+    }
+    if let displayPixels, displayPixels.width > 0, displayPixels.height > 0 {
+        let scale: CGFloat
+        if let nativeHiDPI {
+            scale = CGFloat(nativeHiDPI.pixelWidth) / CGFloat(nativeHiDPI.width)
+        } else if max(displayPixels.width, displayPixels.height) >= 1900 {
+            scale = 2.0
+        } else {
+            scale = 1.0
+        }
+        return CGSize(width: (displayPixels.width / scale).rounded(),
+                      height: (displayPixels.height / scale).rounded())
+    }
+    if let nativeHiDPI {
+        return padOrientedSize(
+            CGSize(width: CGFloat(nativeHiDPI.width), height: CGFloat(nativeHiDPI.height)),
+            rotation: rotation
+        )
+    }
+    if let native1x = modes.first(where: { $0.isNative && $0.width > 0 && $0.height > 0 }) {
+        let scale: CGFloat = max(native1x.width, native1x.height) >= 1900 ? 2.0 : 1.0
+        return padOrientedSize(
+            CGSize(width: (CGFloat(native1x.width) / scale).rounded(),
+                   height: (CGFloat(native1x.height) / scale).rounded()),
+            rotation: rotation
+        )
+    }
+    return nil
+}
+
+// When the built-in panel mirrors an external display (such as in --external-pad mode),
+// CGDisplayBounds(panel) returns the external mirror master's bounds instead of the
+// panel's own logical size, inflating PadSurface movement/acceleration/scroll and
+// distorting aspect ratio compared to single/dual-screen trackpad mode.
+func padSurfaceSize(panelBounds: CGSize,
+                    panelMirrors: CGDirectDisplayID,
+                    rotation: Int,
+                    unrotatedPanelSize: CGSize?) -> CGSize {
+    if panelMirrors == kCGNullDirectDisplay {
+        return panelBounds
+    }
+    if let base = unrotatedPanelSize, base.width > 0, base.height > 0 {
+        return padOrientedSize(base, rotation: rotation)
+    }
+    return panelBounds
+}
+
 final class PadDriver: NSObject, NSApplicationDelegate {
     private let externalOnly = CommandLine.arguments.contains("--external-only")
     private let externalPad = CommandLine.arguments.contains("--external-pad")
@@ -660,11 +758,23 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         monitor = externalID
         backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBacklight"))
         guard backlight != 0 else { return false }
-        // Keep all windows and the pointer on one desktop. WindowServer restores the
-        // previous layout when this helper releases the digitizer and exits.
-        if !mirrored {
+        // Keep all windows and the pointer on one desktop with the external monitor as
+        // primary. WindowServer restores the previous layout when this helper exits.
+        let mirrorAction = padDesktopMirrorAction(
+            panel: panel,
+            monitor: monitor,
+            panelMirrors: CGDisplayMirrorsDisplay(panel),
+            monitorMirrors: CGDisplayMirrorsDisplay(monitor)
+        )
+        if mirrorAction != .none {
             var config: CGDisplayConfigRef?
             guard CGBeginDisplayConfiguration(&config) == .success else { return false }
+            if mirrorAction == .flipMonitorMirrorToPanel {
+                guard CGConfigureDisplayMirrorOfDisplay(config, monitor, kCGNullDirectDisplay) == .success else {
+                    CGCancelDisplayConfiguration(config)
+                    return false
+                }
+            }
             guard CGConfigureDisplayMirrorOfDisplay(config, panel, monitor) == .success else {
                 CGCancelDisplayConfiguration(config)
                 return false
@@ -700,6 +810,7 @@ final class PadDriver: NSObject, NSApplicationDelegate {
     private var holdTimer: Timer?
     private var hasContact = false
     private var surface = PadSurface(size: .zero, rotation: 0)
+    private var unrotatedPanelSize: CGSize?
     private var bounds = CGRect.zero
     private var displays: [CGRect] = []
     private var natural = true
@@ -737,6 +848,7 @@ final class PadDriver: NSObject, NSApplicationDelegate {
         }
         guard allowed(), let internalID = builtInDisplay() else { stop(); return }
         panel = internalID
+        captureUnrotatedPanelSize()
         guard externalOnly || padCanPostEvents(requestIfNeeded: true) else {
             permissionLost()
             return
@@ -792,7 +904,7 @@ final class PadDriver: NSObject, NSApplicationDelegate {
 
     @objc private func checkSession(_ timer: Timer) {
         guard allowed(),
-              !NSRunningApplication.runningApplications(withBundleIdentifier: "org.elden.EldenStatus").isEmpty,
+              padHostIsRunning(),
               !desktop || refreshDesktop() else {
             stop()
             return
@@ -853,6 +965,55 @@ final class PadDriver: NSObject, NSApplicationDelegate {
 
     private var panelRotation: Int { Int(CGDisplayRotation(panel).rounded()) }
 
+    private func builtInNativeDisplayPixels() -> CGSize? {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("NativeGopDisplay"),
+                                           &iterator) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(iterator) }
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            let role = IORegistryEntryCreateCFProperty(service, "NativeGopDisplayRole" as CFString,
+                                                       kCFAllocatorDefault, 0)?.takeRetainedValue() as? String
+            guard role != "external" else { continue }
+            guard let w = (IORegistryEntryCreateCFProperty(service, "DisplayWidth" as CFString,
+                                                           kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber)?.doubleValue,
+                  let h = (IORegistryEntryCreateCFProperty(service, "DisplayHeight" as CFString,
+                                                           kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber)?.doubleValue,
+                  w > 0, h > 0 else { continue }
+            return CGSize(width: w, height: h)
+        }
+        return nil
+    }
+
+    private func nativeUnrotatedPanelSize() -> CGSize? {
+        let nativeModeFlag: UInt32 = 0x02000000 // kDisplayModeNativeFlag
+        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
+        let modes = (CGDisplayCopyAllDisplayModes(panel, opts) as? [CGDisplayMode] ?? []).map {
+            PadPanelModeCandidate(
+                width: $0.width,
+                height: $0.height,
+                pixelWidth: $0.pixelWidth,
+                pixelHeight: $0.pixelHeight,
+                isNative: ($0.ioFlags & nativeModeFlag) != 0
+            )
+        }
+        return padNativeUnrotatedPanelSize(
+            displayPixels: builtInNativeDisplayPixels(),
+            modes: modes,
+            rotation: panelRotation
+        )
+    }
+
+    private func captureUnrotatedPanelSize() {
+        let currentBounds = CGDisplayBounds(panel).size
+        if CGDisplayMirrorsDisplay(panel) == kCGNullDirectDisplay,
+           currentBounds.width > 0, currentBounds.height > 0 {
+            unrotatedPanelSize = padOrientedSize(currentBounds, rotation: panelRotation)
+        } else if unrotatedPanelSize == nil {
+            unrotatedPanelSize = nativeUnrotatedPanelSize()
+        }
+    }
+
     @objc func rotate() {
         guard device != nil else { return }
         cancelGesture()
@@ -861,7 +1022,20 @@ final class PadDriver: NSObject, NSApplicationDelegate {
             stop()
             return
         }
-        surface = PadSurface(size: bounds.size, rotation: panelRotation)
+        let rotation = panelRotation
+        let panelMirrors = CGDisplayMirrorsDisplay(panel)
+        if panelMirrors == kCGNullDirectDisplay {
+            unrotatedPanelSize = padOrientedSize(bounds.size, rotation: rotation)
+        } else if unrotatedPanelSize == nil {
+            unrotatedPanelSize = nativeUnrotatedPanelSize()
+        }
+        let surfaceSize = padSurfaceSize(
+            panelBounds: bounds.size,
+            panelMirrors: panelMirrors,
+            rotation: rotation,
+            unrotatedPanelSize: unrotatedPanelSize
+        )
+        surface = PadSurface(size: surfaceSize, rotation: rotation)
         // Only the black-screen modes own a single, temporary mirrored desktop.
         if desktop {
             let primary = CGDisplayMirrorsDisplay(monitor)
