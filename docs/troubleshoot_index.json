@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "scripts/elden_kb.py",
   "counts": {
-    "total": 240,
+    "total": 241,
     "troubleshooting": 38,
-    "pitfalls": 179,
+    "pitfalls": 180,
     "playbook": 23
   },
   "entries": [
@@ -5165,7 +5165,7 @@
       "section": "#179",
       "anchor": "",
       "start_line": 2509,
-      "end_line": 2522,
+      "end_line": 2523,
       "title": "Pitfall #179 [P1] desktop_window_controls",
       "display_title": "desktop_window_controls",
       "severity": "P1",
@@ -5178,6 +5178,29 @@
         "desktop_window_controls"
       ],
       "excerpt": "A disabled close button can acknowledge AXPress. Recheck focus after leaving full screen. Minimize the QQ 7.0.6 login window to avoid a crash. Disable panel animations so a pending dismissal cannot hide a reopened panel."
+    },
+    {
+      "id": "pitfall:180",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#180",
+      "anchor": "",
+      "start_line": 2525,
+      "end_line": 2537,
+      "title": "Pitfall #180 [P1] toolkit_download_quarantine",
+      "display_title": "toolkit_download_quarantine",
+      "severity": "P1",
+      "subsystem": "toolkit_download_quarantine",
+      "pitfalls": [
+        180
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "toolkit_download_quarantine",
+        "clear_installed_quarantine"
+      ],
+      "excerpt": "A downloaded toolkit can transfer com.apple.quarantine to installed executables and launchd plists. Clear it on installed Elden files before launch. Recover unloaded jobs without replacing the plist inode or enabling disabled services."
     },
     {
       "id": "playbook:playbook",

@@ -13,6 +13,13 @@ struct TestEldenToolbox {
         precondition(ToolboxScanner.bootAgentState(overrides: "", exists: { _ in false }) == .missing)
         precondition(ToolboxScanner.bootAgentState(overrides: "", exists: { $0.hasSuffix(".no-autostart") }) == .disabled)
 
+        let agent = "/Library/LaunchAgents/org.elden.boot-healthy.plist"
+        let optOut = #""org.elden.boot-healthy" => disabled"#
+        precondition(ToolboxScanner.bootAgentState(overrides: "", exists: { $0 == agent },
+                                                    quarantined: { $0 == agent }) == .quarantined)
+        precondition(ToolboxScanner.bootAgentState(overrides: optOut, exists: { $0 == agent },
+                                                    quarantined: { _ in true }) == .disabled)
+
         let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: marker) }
         let (rc, output) = ToolboxScanner.runCapture("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"])
@@ -157,6 +164,12 @@ struct TestEldenToolbox {
             centerInstalled: true, centerBinaryUid: 0, centerBinaryMode: 0o755,
             centerReceiptExists: true, refreshdExists: false
         ) == nil)
+        let fixture = folder.appendingPathComponent("service.plist")
+        try Data().write(to: fixture)
+        precondition(!ToolboxScanner.hasQuarantine(fixture.path))
+        let quarantine = "0083;00000000;Fixture;"
+        precondition(setxattr(fixture.path, "com.apple.quarantine", quarantine, quarantine.utf8.count, 0, 0) == 0)
+        precondition(ToolboxScanner.hasQuarantine(fixture.path))
         for service in SystemDaemon.allCases {
             precondition(ToolboxScanner.autostartOnCommand(script: "/kit", service: service)
                 == "/bin/bash '/kit' --yes --autostart-on \(service.installerItem)")
@@ -170,6 +183,14 @@ struct TestEldenToolbox {
                                         plistExists: false, optedOut: true) == .disabled)
             precondition(service.health(overrides: "", status: 113, output: "",
                                         plistExists: false, optedOut: false) == .unregistered)
+            precondition(service.health(overrides: "", status: 113, output: "",
+                                        plistExists: true, optedOut: false) == .unloaded)
+            precondition(service.health(overrides: "", status: 113, output: "",
+                                        plistExists: true, optedOut: false, quarantined: ToolboxScanner.hasQuarantine(fixture.path)) == .quarantined)
+            precondition(service.health(overrides: disabled, status: 113, output: "",
+                                        plistExists: true, optedOut: false, quarantined: true) == .disabled)
+            precondition(service.health(overrides: "", status: 0, output: job,
+                                        plistExists: true, optedOut: false, quarantined: true) == .running)
             precondition(service.health(overrides: "", status: 0, output: "state = waiting\n" + job,
                                         plistExists: true, optedOut: false) == .stopped)
             precondition(service.health(overrides: "", status: 0, output: "program = /legacy\n" + job,
@@ -462,6 +483,22 @@ struct TestEldenToolbox {
         precondition(updated == prefix + " --update ota,center")
         let repairLast = try planned([status, row(.ota, catalog: rebuilt), row(.powerkey, installed: false)])
         precondition(repairLast == prefix + " --install powerkey --update ota --repair center")
+        status.services = [.refresh: .quarantined, .npu: .disabled]
+        var unlock = row(.unlock, catalog: target)
+        unlock.services = [.unlock: .unloaded]
+        var power = row(.powerkey, catalog: ahead)
+        power.services = [.powerKey: .stopped]
+        let repairPlan = AlignmentPlan([status, unlock, power, row(.ota, catalog: rebuilt),
+                                        row(.haptics, catalog: target, damaged: true)], target: target)
+        precondition(repairPlan.repairs.map(\.code) == [.status, .unlock, .haptics])
+        let repairServices = try planned(repairPlan.repairs)
+        precondition(repairServices == prefix + " --repair unlock,haptics,center")
+        precondition(status.verificationError?.contains("隔离标记") == true)
+        precondition(unlock.verificationError?.contains("登录项与扩展") == false)
+        status.services[.refresh] = .running
+        unlock.services[.unlock] = .running
+        precondition(AlignmentPlan([status, unlock], target: target).repairs.isEmpty)
+        status.services[.refresh] = .unloaded
         try "--repair-services)".write(to: installer, atomically: true, encoding: .utf8)
         precondition((try? planned([status])) == nil)
         let oldUpdate = try planned([row(.ota, catalog: rebuilt)])
@@ -644,7 +681,7 @@ struct TestEldenToolbox {
             faceAvailable: true, faceEnrolled: false, faceReady: false, username: "demo"
         )
         input.faceComponentInstalled = true
-        input.btmStalledLabels = ["elden-refreshd"]
+        input.btmStalledLabels = ["EldenStatus"]
 
         let items = PermissionEvaluator.evaluate(input)
         let snap = ToolboxSnapshot(
@@ -712,12 +749,20 @@ struct TestEldenToolbox {
         var missingPlistInput = clean
         missingPlistInput.unlockDaemonRunning = false
         missingPlistInput.unlockDaemonPlistExists = false
-        missingPlistInput.missingDaemonPlistLabels = ["elden-unlockd", "elden-refreshd"]
+        missingPlistInput.daemonRepairDetails = ["解锁服务缺少启动配置", "刷新率服务缺少启动配置"]
         let missingMap = Dictionary(uniqueKeysWithValues: PermissionEvaluator.evaluate(missingPlistInput).map { ($0.id, $0) })
         precondition(missingMap["unlock_authdb"]?.status == .missing)
         precondition(missingMap["unlock_authdb"]?.target == .toolsPage)
-        precondition(missingMap["btm_login_items"]?.status == .missing)
+        precondition(missingMap["btm_login_items"]?.status == .needsSetup)
         precondition(missingMap["btm_login_items"]?.target == .toolsPage)
+
+        var unloaded = clean
+        unloaded.unlockDaemonRunning = false
+        unloaded.daemonRepairDetails = ["解锁服务未加载"]
+        let unloadedMap = Dictionary(uniqueKeysWithValues: PermissionEvaluator.evaluate(unloaded).map { ($0.id, $0) })
+        precondition(unloadedMap["unlock_authdb"]?.target == .toolsPage)
+        precondition(unloadedMap["btm_login_items"]?.target == .toolsPage)
+        precondition(unloadedMap["btm_login_items"]?.impact.contains("未加载") == true)
 
         var disabledDaemonInput = clean
         disabledDaemonInput.unlockDaemonRunning = false

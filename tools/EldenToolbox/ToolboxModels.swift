@@ -152,24 +152,27 @@ enum SystemDaemon: String, CaseIterable, Sendable {
         case disabled = "已停用"
         case unregistered = "缺少启动配置"
         case unloaded = "未加载"
+        case quarantined = "未运行，安装文件带有下载隔离标记"
         case stopped = "已加载，未运行"
         case wrongProgram = "加载路径过期"
-        case noReply = "服务无响应"
+        case noReply = "无响应"
 
         var needsRepair: Bool { self != .running && self != .disabled }
     }
 
-    func health(overrides: String, status: Int32, output: String, plistExists: Bool, optedOut: Bool) -> Health {
+    func health(overrides: String, status: Int32, output: String, plistExists: Bool, optedOut: Bool,
+                quarantined: @autoclosure () -> Bool = false) -> Health {
         if optedOut && !plistExists || ToolboxScanner.agentDisabled(rawValue, overrides: overrides) {
             return .disabled
         }
         guard plistExists else { return .unregistered }
-        guard status == 0 else { return .unloaded }
+        guard status == 0 else { return quarantined() ? .quarantined : .unloaded }
         let fields = output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
         guard fields.first(where: { $0.hasPrefix("program = ") }) == "program = \(program)" else {
             return .wrongProgram
         }
-        return fields.first(where: { $0.hasPrefix("state = ") }) == "state = running" ? .running : .stopped
+        if fields.first(where: { $0.hasPrefix("state = ") }) == "state = running" { return .running }
+        return quarantined() ? .quarantined : .stopped
     }
 }
 
@@ -201,7 +204,7 @@ struct ToolRecord: Identifiable, Sendable {
             return "\(service.displayName)服务\(health.rawValue)"
         }
         guard !failures.isEmpty else { return nil }
-        return "文件已安装，" + failures.joined(separator: "、") + "。请在「登录项与扩展」允许后台运行后重试。"
+        return "文件已安装，" + failures.joined(separator: "、") + "。请在「组件与自启」中修复对应组件。"
     }
 }
 
@@ -535,7 +538,7 @@ struct PermissionEvaluationInput: Sendable {
     var adminAnyActive: Bool = false
     var faceComponentInstalled: Bool = false
     var btmStalledLabels: [String] = []
-    var missingDaemonPlistLabels: [String] = []
+    var daemonRepairDetails: [String] = []
     var disabledDaemonLabels: [String] = []
 }
 
@@ -754,17 +757,16 @@ enum PermissionEvaluator {
         }
 
         // 5. Background Login Items (BTM) & System Daemon Registration
-        if !input.missingDaemonPlistLabels.isEmpty {
-            let joined = input.missingDaemonPlistLabels.joined(separator: "、")
+        if !input.daemonRepairDetails.isEmpty {
             items.append(PermissionItem(
                 id: "btm_login_items",
                 category: .privacy,
                 toolName: "后台服务",
-                title: "系统守护未注册",
-                status: .missing,
+                title: "系统守护",
+                status: .needsSetup,
                 required: true,
-                impact: "缺少自启配置：\(joined)（请到「组件与自启」页修复）",
-                howToFix: "组件与自启 → 修复",
+                impact: input.daemonRepairDetails.joined(separator: "、"),
+                howToFix: "组件与自启 → 一键修复组件",
                 target: .toolsPage,
                 revealPath: nil
             ))
@@ -858,11 +860,11 @@ enum PermissionEvaluator {
                     category: .systemFeature,
                     toolName: "触控锁屏",
                     title: "解锁后台服务",
-                    status: .missing,
+                    status: .needsSetup,
                     required: true,
-                    impact: "启动 elden-unlockd 服务",
-                    howToFix: "通用 → 登录项与扩展",
-                    target: .loginItems,
+                    impact: "解锁服务未就绪，修复后即可设置触控锁屏",
+                    howToFix: "组件与自启 → 修复触控锁屏",
+                    target: .toolsPage,
                     revealPath: unlockRevealPath
                 ))
             }

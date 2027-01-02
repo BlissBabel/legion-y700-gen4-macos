@@ -2520,3 +2520,18 @@ guards = [
   "tools/EldenDesktopExtras/tests/gestures.test.cjs::token:NSWindowAnimationBehaviorNone",
   "tools/EldenDesktopExtras/tests/panels.sh::token:NSWindowAnimationBehaviorNone",
 ]
+
+[[pitfalls]]
+id = 180
+workspace_ids = []
+severity = "P1"
+subsystem = "toolkit_download_quarantine"
+enforcement = "automated_guard"
+summary = "A downloaded toolkit can transfer com.apple.quarantine to installed executables and launchd plists. Clear it on installed Elden files before launch. Recover unloaded jobs without replacing the plist inode or enabling disabled services."
+guards = [
+  "tools/install_elden_toolkit.sh::token:clear_installed_quarantine",
+  "tools/EldenToolbox/ToolboxScanner.swift::token:hasQuarantine",
+  "test_toolkit_setup_and_blackbox.py::test_pitfall180_quarantined_toolkit_install_update_and_dragged_center",
+  "test_component_installers.py::test_runtime_quarantine",
+  "test_component_installers.py::test_powerkey_registration",
+]
