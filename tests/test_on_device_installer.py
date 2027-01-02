@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import io
 import hashlib
 import http.server
 import importlib.util
@@ -1902,6 +1903,79 @@ class TestPlanBOnDeviceInstaller(unittest.TestCase):
             self.assertEqual(created_exclusively, ["project.img", "overlay.tar", "scratch-project.img"])
             self.assertTrue((work_dir / "scratch-project.img").is_file())
             self.assertFalse(proj_tmp.exists(), "proj-build/ should be removed after packing to free RAM tmpfs")
+
+    def test_installer_concurrent_mirror_probe_and_ota_rotation(self):
+        base = f"https://github.com/{TAB.OFFICIAL_RELEASE_REPO}/releases/download/v1.1.3-elden"
+        session = TAB.MirrorSession(base)
+        barrier = threading.Barrier(5, timeout=2)
+        calls = []
+
+        def open_probe(req, timeout):
+            calls.append(req.full_url)
+            barrier.wait()
+            if req.full_url == TAB.OFFICIAL_MIRROR_INDEX:
+                # A partial release cannot win even if the index is reachable.
+                return io.BytesIO(b'{"releases":[{"tag":"v1.1.3-elden","assets":[]}]}')
+            if req.full_url.startswith("https://wget.la/"):
+                return io.BytesIO(b"elden-prebuilt-boot.tar.zst prebuilt-manifest.json")
+            return io.BytesIO(b"<html>proxy busy</html>")
+
+        with mock.patch.object(TAB.urllib.request, "urlopen", side_effect=open_probe):
+            session.probe()
+            self.assertTrue(session.ready.wait(3))
+        self.assertEqual(len(set(calls)), 5)
+        self.assertEqual(session.fastest(), "https://wget.la/")
+        raw = base + "/prebuilt-manifest.json"
+        self.assertEqual(session.ordered(raw), [TAB.MIRRORS[key] + raw for key in
+                         ("wget_la", "official", "ghproxy_org", "hk_ghproxy", "direct")])
+        self.assertEqual(TAB.MirrorSession(base).ordered(raw)[0], raw)
+
+    def test_installer_manual_switch_resumes_verified_transfer(self):
+        base = f"https://github.com/{TAB.OFFICIAL_RELEASE_REPO}/releases/download/v1.1.3-elden"
+        raw = base + "/elden-prebuilt-boot.tar.zst"
+        setup = _load("setup_mirror_switch", "scripts/installer/elden_setup_server.py")
+        srv = setup.EldenSetupServer(lambda line: None, release={"assets": base})
+        srv.worker = threading.current_thread()
+        srv.mirrors = TAB.MirrorSession(base)
+        srv.mirrors.active = ""
+        data = bytes(range(256)) * 1024
+        requests = []
+
+        def fetch(req, timeout):
+            requests.append((req.full_url, req.get_header("Range")))
+            offset = TAB.DOWNLOAD_READ_CHUNK_BYTES if len(requests) > 1 else 0
+            resp = io.BytesIO(data[offset:])
+            resp.status = 206 if offset else 200
+            resp.headers = {"Content-Length": str(len(data) - offset),
+                            "Content-Range": f"bytes {offset}-{len(data)-1}/{len(data)}"}
+            return resp
+
+        def switch(done, total):
+            if len(requests) == 1:
+                srv.handle({"action": "mirror", "value": "wget_la"})
+
+        with (tempfile.TemporaryDirectory() as td,
+              mock.patch.object(TAB, "_PREFERRED_GITHUB_MIRROR", None),
+              mock.patch.object(TAB.urllib.request, "urlopen", side_effect=fetch)):
+            path = TAB.download_file_verified(raw, Path(td) / "test", hashlib.sha256(data).hexdigest(),
+                                              progress_cb=switch, mirrors=srv.mirrors)
+            self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(requests, [(raw, None), ("https://wget.la/" + raw, "bytes=65536-")])
+        srv.handle({"action": "mirror", "value": "auto"})
+        self.assertIsNone(srv.mirrors.manual)
+
+    def test_installer_probe_respects_explicit_proxy_and_local_assets(self):
+        setup = _load("setup_mirror_proxy", "scripts/installer/elden_setup_server.py")
+        srv = setup.EldenSetupServer(lambda line: None, release={"assets": "/mnt/local"})
+        with mock.patch.dict(setup.os.environ, {}, clear=True), mock.patch.object(TAB.MirrorSession, "probe") as probe:
+            srv._probe_mirrors()
+            srv.release["assets"] = f"https://github.com/{TAB.OFFICIAL_RELEASE_REPO}/releases/latest/download"
+            setup.os.environ["https_proxy"] = "http://localhost:3128"
+            srv._probe_mirrors()
+            probe.assert_not_called()
+            del setup.os.environ["https_proxy"]
+            srv._probe_mirrors()
+            probe.assert_called_once()
 
     def test_github_mirror_failover_and_cold_boot_battery_unknown(self) -> None:
         """Verify GitHub downloads fall back to gh-proxy mirrors with SHA-256 checks and cold-boot missing battery reports -1 (not 0%)."""

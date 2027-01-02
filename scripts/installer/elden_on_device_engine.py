@@ -143,6 +143,7 @@ class EngineConfig:
     region: str = "zh_CN"
     account: dict | None = None
     release_source: str = ""
+    mirrors: ti.MirrorSession | None = None
     linux_release_source: str = ""
     linux_archive: Path | None = None
     apple_mirror: Path | None = None
@@ -1220,8 +1221,11 @@ def run_on_device_install(
             emit(steps_map["download"], dl_last_pct[0], 150 if cfg.mode != "update" else 60, dl_last_spct[0], msg)
 
         ti.download_and_verify_prebuilt(
-            cfg.release_source, cfg.prebuilt_sums, prebuilt_dir, elden_cfg, progress_cb=_dl_prog, status_cb=_dl_status
+            cfg.release_source, cfg.prebuilt_sums, prebuilt_dir, elden_cfg,
+            progress_cb=_dl_prog, status_cb=_dl_status, mirrors=cfg.mirrors,
         )
+        if cfg.mirrors:
+            cfg.mirrors.active = None
         if hydrated_out.exists():
             shutil.rmtree(hydrated_out)
         pack_mod.hydrate_prebuilt(prebuilt_dir, hydrated_out, elden_cfg)
