@@ -20,6 +20,11 @@ It contains and distributes:
 Each user must legally obtain macOS build inputs and extract stock firmware
 from their own TB322FC device locally. Build outputs MUST NOT be redistributed.
 
+DataKeep (tools/DataKeep/) is an independent BSD-2-Clause-Patent implementation
+for TB322FC/elden; see docs/PRESERVE_DATA_COEXIST.zh.md. Its F2FS_IOC_RESIZE_FS
+online-shrink approach draws on the idea used by hxnu-mainline-kernel
+(legacy-hackios); no code from that project is included here.
+
 Upstream & Community Attribution
 --------------------------------
 This work stands on the shoulders of the SM8750 open-source & UniXNU community:
