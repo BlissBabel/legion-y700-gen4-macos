@@ -22,14 +22,14 @@
     {
       "id": "io.github.chenyuhao0628.elden-desktop-gestures",
       "name": "全面屏手势",
-      "version": "1.0.1",
+      "version": "1.0.2",
       "author": "BlissBabel",
       "description": "在屏幕底部轻点、长按或滑动，切换应用、显示桌面或呼出键盘。可自定义手势和内屏缩放。",
       "kind": "extension",
       "slot": "center.page",
-      "download_url": "https://github.com/chenyuhao0628/elden-desktop-gestures/releases/download/v1.0.1/plugin.eldenpack",
+      "download_url": "https://github.com/chenyuhao0628/elden-desktop-gestures/releases/download/v1.0.2/plugin.eldenpack",
       "mirror_urls": [],
-      "sha256": "a8e86b75429c4d7289ce9bbb71020d683c8976f3322e59ff4166ea4b4e2ced82",
+      "sha256": "bf57f2121849a43e5385f455214e9b2caa642f711859524e7844a45d6a35b87b",
       "capabilities": [
         "ui.panel"
       ],
