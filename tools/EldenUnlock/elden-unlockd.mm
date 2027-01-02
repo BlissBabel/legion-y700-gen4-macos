@@ -773,8 +773,10 @@ std::string buildStatusJson() {
     std::string resp = "{";
     resp += "\"ok\":true";
     const auto login = consoleLogin();
-    resp += ",\"authdbEnabled\":" + jsonBool(login == ConsoleLogin::touch);
-    resp += ",\"nativeLoginKeyboardEnabled\":" + jsonBool(nativeLoginKeyboardEnabled(login));
+    resp += ",\"authdbEnabled\":";
+    resp += authDbEnabledJson(login);
+    resp += ",\"nativeLoginKeyboardEnabled\":";
+    resp += nativeLoginKeyboardEnabledJson(login);
     resp += ",\"autoLoginEnabled\":" + jsonBool(isAutoLoginEnabled());
     resp += ",\"devAutoLoginBootArg\":" + jsonBool(isDevAutoLoginBootArgEnabled());
     resp += ",\"bootAutoLoginDone\":" + jsonBool(hasBootAutoLoginMarker());
@@ -1225,7 +1227,7 @@ static std::string configureLogin(const std::string &req, const PeerInfo &peer,
                 autoEnabled = true;
             }
         }
-        return std::string("{\"ok\":true,\"authdbEnabled\":") + jsonBool(login == ConsoleLogin::touch) +
+        return std::string("{\"ok\":true,\"authdbEnabled\":") + authDbEnabledJson(login) +
                ",\"authdbAutoEnabled\":" + jsonBool(autoEnabled) + "}";
     }
 }
@@ -1251,7 +1253,7 @@ static std::string authdbConfigure(const std::string &cmd, const std::string &re
         std::string err;
         if (!disableAuthDb(false, err, user)) return errJson("authdb_disable_failed", err);
     }
-    return std::string("{\"ok\":true,\"authdbEnabled\":") + jsonBool(isAuthDbEnabled()) + "}";
+    return std::string("{\"ok\":true,\"authdbEnabled\":") + authDbEnabledJson(consoleLogin()) + "}";
 }
 
 std::string handleRequest(const std::string &req, const PeerInfo &peer) {

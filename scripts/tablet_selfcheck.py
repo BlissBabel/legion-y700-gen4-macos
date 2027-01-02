@@ -244,6 +244,8 @@ def evaluate_unlock_hygiene(raw: str) -> tuple[str, str]:
         return "warn", "EldenUnlock vault corrupt!"
     if '"vaultPresent": true' in txt:
         auth_ok = '"authdbEnabled": true' in txt
+        if not auth_ok and '"authdbEnabled": false' not in txt:
+            return "warn", "EldenUnlock login provider unavailable"
         auto_off = '"autoLoginEnabled": false' in txt
         lock_off = bool(re.search(r"(?:^|\s)lock=0(?:\s|$)", txt))
         if auth_ok and auto_off and not lock_off:

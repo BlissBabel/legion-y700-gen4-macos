@@ -488,6 +488,16 @@ with mock.patch("urllib.request.OpenerDirector.open", side_effect=lambda *a, **k
             self.assertNotIn("_auto_mirror", json.loads(state.save().read_text()))
             self.assertNotIn("official", network.candidate_mirror_modes(state, "https://github.com/foo/bar"))
 
+    _upstream_test_pin = hashlib.sha256(f"0 {hashlib.sha256(b'right').hexdigest()} file\0".encode()).hexdigest()
+
+    @staticmethod
+    def _upstream_tar(path, data, *, root="pinned-source", mode=0o644):
+        with tarfile.open(path, "w:gz") as archive:
+            member = tarfile.TarInfo(f"{root}/file")
+            member.mode = mode
+            member.size = len(data)
+            archive.addfile(member, io.BytesIO(data))
+
     def test_auto_upstream_falls_back_to_archive_only_on_network_failure(self):
         probes = [
             {"mode": "official", "ok": True, "latency_ms": 1},
@@ -500,11 +510,10 @@ with mock.patch("urllib.request.OpenerDirector.open", side_effect=lambda *a, **k
             raise subprocess.CalledProcessError(128, cmd)
 
         def fetch_archive(url, dst, **kwargs):
-            self.assertEqual(url, "https://wget.la/" + upstream.UPSTREAM_TARBALL_URL)
-            with tarfile.open(dst, "w:gz") as archive:
-                archive.addfile(tarfile.TarInfo("pinned-source/file"))
+            self._upstream_tar(dst, b"wrong" if url.startswith("https://wget.la/") else b"right")
 
         with (tempfile.TemporaryDirectory() as td,
+              mock.patch.object(upstream, "UPSTREAM_TREE_SHA256", self._upstream_test_pin),
               mock.patch.object(upstream, "PATCH_SERIES_DIR", Path(td)),
               mock.patch.object(upstream, "_has_working_git", return_value=True),
               mock.patch.object(upstream, "run_cmd", side_effect=clone_fails) as run,
@@ -517,11 +526,40 @@ with mock.patch("urllib.request.OpenerDirector.open", side_effect=lambda *a, **k
             with self.assertRaises(subprocess.CalledProcessError):
                 upstream.ensure_patched_upstream(state)
             download.assert_not_called()
+            cache = Path(td) / "upstream" / f"onepluspad-2pro-macos-{upstream.UPSTREAM_PINNED_COMMIT[:12]}.tar.gz"
+            self._upstream_tar(cache, b"old cache")
             run.side_effect = clone_fails
             target = upstream.ensure_patched_upstream(state)
-            self.assertTrue((target / "file").is_file())
-            download.assert_called_once()
+            self.assertEqual((target / "file").read_bytes(), b"right")
+            self.assertTrue(upstream._pinned_upstream_tarball(cache))
+            self.assertEqual([call.args[0] for call in download.call_args_list], [
+                "https://wget.la/" + upstream.UPSTREAM_TARBALL_URL,
+                "https://gh-proxy.org/" + upstream.UPSTREAM_TARBALL_URL,
+            ])
             self.assertEqual(state._auto_mirror, "official")
+
+    def test_upstream_rechecks_old_cache_and_accepts_repacked_source(self):
+        with (tempfile.TemporaryDirectory() as td,
+              mock.patch.object(upstream, "PATCH_SERIES_DIR", Path(td)),
+              mock.patch.object(upstream, "UPSTREAM_TREE_SHA256", self._upstream_test_pin)):
+            (Path(td) / "series").write_text("")
+            state = wiz.WizardState(work_dir=td, mirror_mode="offline")
+            cache = Path(td) / "upstream"
+            stamp = upstream._source_stamp(REPO_ROOT / "boards/elden", [])
+            old = cache / f"onepluspad-2pro-macos-{stamp[:16]}"
+            old.mkdir(parents=True)
+            (old / ".elden-wizard-stamp").write_text(stamp)
+            archive = cache / f"onepluspad-2pro-macos-{upstream.UPSTREAM_PINNED_COMMIT[:12]}.tar.gz"
+            for data, mode in ((b"wrong", 0o644), (b"right", 0o755)):
+                self._upstream_tar(archive, data, mode=mode)
+                with self.assertRaisesRegex(RuntimeError, "离线"):
+                    wiz.ensure_patched_upstream(state, prefer_tarball=True)
+            self._upstream_tar(archive, b"right", root="repacked", mode=0o664)
+            target = wiz.ensure_patched_upstream(state, prefer_tarball=True)
+            self.assertEqual((target / "file").read_bytes(), b"right")
+            self.assertEqual((target / ".elden-wizard-stamp").read_text().strip(), stamp)
+            self.assertNotEqual(target, old)
+            self.assertTrue(old.is_dir())
 
     def test_auto_upstream_git_uses_eligible_mirror_for_clone_and_fetch(self):
         st = wiz.WizardState(mirror_mode="auto")

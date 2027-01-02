@@ -683,7 +683,7 @@ try {
 // Use the same Dock on the desktop and inside an app. Temporary reveals expire.
 var dock = (function(){
     var ready=false, until=0, pending, expiry, lastPid=-1, finderCheck
-    var active=false, originalAutoHide=null
+    var active=false, originalAutoHide=null, managedAutoHide=null
     try {
         ObjC.bindFunction("CoreDockGetAutoHideEnabled",["bool",[]])
         ObjC.bindFunction("CoreDockSetAutoHideEnabled",["void",["bool"]])
@@ -712,10 +712,10 @@ var dock = (function(){
         if (expiry) expiry.invalidate
         expiry=null
         until=0
-        if (originalAutoHide!==null && $.CoreDockGetAutoHideEnabled()!==originalAutoHide) {
+        if (managedAutoHide!==originalAutoHide && $.CoreDockGetAutoHideEnabled()===managedAutoHide) {
             $.CoreDockSetAutoHideEnabled(originalAutoHide)
         }
-        originalAutoHide=null
+        originalAutoHide=managedAutoHide=null
     }
     function sync() {
         clearTimers()
@@ -726,10 +726,13 @@ var dock = (function(){
         if (isFinder) finderCheck=timer(1.2,"dockSync:")
         var hidden=Date.now()>=until && !onDesktop(app)
         var current=$.CoreDockGetAutoHideEnabled()
+        // A change made in System Settings supersedes the saved preference.
+        if (current!==managedAutoHide) originalAutoHide=managedAutoHide=null
         if (current===hidden) return
         // CoreDock persists this setting after the strip exits.
         if (originalAutoHide===null) originalAutoHide=current
         $.CoreDockSetAutoHideEnabled(hidden)
+        managedAutoHide=hidden
     }
     function schedule(){
         clearTimers()

@@ -584,6 +584,17 @@ inline bool nativeLoginKeyboardEnabled(ConsoleLogin login) {
     }
 }
 
+// A failed or ambiguous AuthorizationDB read is distinct from native login.
+inline const char *authDbEnabledJson(ConsoleLogin login) {
+    if (login == ConsoleLogin::unknown) return "null";
+    return login == ConsoleLogin::touch ? "true" : "false";
+}
+
+inline const char *nativeLoginKeyboardEnabledJson(ConsoleLogin login) {
+    if (login == ConsoleLogin::unknown) return "null";
+    return nativeLoginKeyboardEnabled(login) ? "true" : "false";
+}
+
 inline bool setLoginWindowKeyboard(bool enabled) {
     if (getuid() != 0 || geteuid() != 0) return false;
     @autoreleasepool {

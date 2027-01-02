@@ -278,6 +278,40 @@ try testCrossProcessSwitchGate()
 print("PASS: lock wake, slow handoff, bounded recovery and cross-process exclusion")
 TESTS
 
+# Run the actual shortcut handler without requesting a login switch or opening a modal on the host.
+cat >> "$tmp/main.swift" <<'TESTS'
+private final class EldenLockManager {
+    static let shared = EldenLockManager()
+    var accepted = false
+    func lockScreenNow() -> Bool { accepted }
+}
+private enum NSApp { static func activate() {} }
+private final class NSAlert {
+    enum Style { case warning }
+    var alertStyle: Style = .warning
+    var messageText = "", informativeText = ""
+    static var shown = [String]()
+    func runModal() { Self.shown.append(messageText) }
+}
+private final class LockShortcut: NSObject {
+    var dismiss: (() -> Void)?
+    func testLockShortcut() {
+        var closed = false
+        dismiss = { closed = true }
+        lockScreenNow()
+        assert(!closed && NSAlert.shown == ["未能发起锁屏"])
+        EldenLockManager.shared.accepted = true
+        lockScreenNow()
+        assert(closed && NSAlert.shown.count == 1)
+    }
+TESTS
+sed -n '/^    @objc private func lockScreenNow() {$/,/^    }$/p' EldenStatus.swift >> "$tmp/main.swift"
+cat >> "$tmp/main.swift" <<'TESTS'
+}
+LockShortcut().testLockShortcut()
+print("PASS: lock shortcut warns on rejection and closes only on success")
+TESTS
+
 # Keep synthetic pending records out of the running desktop's gate & shared handoff file.
 sed -e "s|/org.elden.login-switch.lock|/${tmp##*/}/test.lock|" \
     -e "s|/Users/Shared/elden-fus-handoff|$tmp/test-fus-handoff|" \

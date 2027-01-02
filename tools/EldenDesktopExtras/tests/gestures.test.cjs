@@ -115,6 +115,17 @@ check('Dock restores the prior auto-hide preference when the gesture strip stops
     dock.setActive(false)
     assert.equal(hidden, true)
     assert.equal(timers.size, 0)
+    hidden = false
+    dock.setActive(true)
+    dock.sync()
+    assert.equal(hidden, true)
+    dock.reveal()
+    dock.sync()
+    assert.equal(hidden, false)
+    hidden = true // The user changes the preference while the Dock is visible.
+    dock.setActive(false)
+    assert.equal(hidden, true)
+    assert.equal(timers.size, 0)
 })
 const start = tablet.indexOf('var windowTools=')
 const end = tablet.indexOf('function gridMetrics(', start)

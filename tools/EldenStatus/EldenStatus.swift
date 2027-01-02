@@ -4739,8 +4739,16 @@ final class StatusPopoverController: NSViewController {
     }
 
     @objc private func lockScreenNow() {
+        guard EldenLockManager.shared.lockScreenNow() else {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "未能发起锁屏"
+            alert.informativeText = "请稍后重试，或从苹果菜单选择“锁定屏幕”。"
+            NSApp.activate()
+            alert.runModal()
+            return
+        }
         dismiss?()
-        EldenLockManager.shared.lockScreenNow()
     }
 
     @objc private func toggleKeyboard() {
@@ -4850,7 +4858,10 @@ final class EldenLockManager: NSObject {
 
     private var loginMode: EldenLoginMode?
     private var loginProbe = 0
-    var quickWakeLockAvailable: Bool { loginMode == .touch }
+    var quickWakeLockIssue: String? {
+        guard let loginMode else { return "登录窗口状态待确认，请稍后重试。" }
+        return loginMode == .touch ? nil : "请先在解锁设置中启用触控锁屏。"
+    }
     private var state = EldenLockWakeState() {
         didSet {
             // Both paths must agree on when a new request is safe. In particular,
@@ -5110,7 +5121,6 @@ final class EldenLockManager: NSObject {
         }
     }
 
-    @discardableResult
     func lockScreenNow() -> Bool {
         switchToLockScreen(explicitLock: true)
     }
@@ -5769,10 +5779,8 @@ fileprivate final class StatusPreferences: NSObject {
             reason = "请先更新系统并重启，启用电源键快速回亮。"
         } else if (readPolicy("machdep.sm8750_policy_sleep_defer") ?? 0) <= 0 {
             reason = "请在「组件与自启」中启用电源键服务。"
-        } else if !EldenLockManager.shared.quickWakeLockAvailable {
-            reason = "请先在解锁设置中启用触控锁屏。"
         } else {
-            reason = nil
+            reason = EldenLockManager.shared.quickWakeLockIssue
         }
         toggle.isEnabled = reason == nil
         toggle.state = toggle.isEnabled && quickWake ? .on : .off

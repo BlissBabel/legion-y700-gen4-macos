@@ -48,6 +48,9 @@ static bool capturePhase(const char *path, const std::string &text, mode_t mode,
     return true;
 }
 
+static auto testConsoleLogin = elden_unlock_sys::ConsoleLogin::unknown;
+#define consoleLogin() testConsoleLogin
+#define getAutoLoginUser(user) false
 #define main unusedUnlockDaemonMain
 #define writeTextFileAtomic capturePhase
 #define suppressLoginWindowAssistiveKeyboard() (++keyboardCalls)
@@ -58,6 +61,8 @@ static bool capturePhase(const char *path, const std::string &text, mode_t mode,
 #define isAutoLoginEnabled() false
 #define hasBootAutoLoginMarker() false
 #include "../elden-unlockd.mm"
+#undef consoleLogin
+#undef getAutoLoginUser
 #undef main
 #undef writeTextFileAtomic
 #undef suppressLoginWindowAssistiveKeyboard
@@ -132,8 +137,27 @@ static void testLoginKeyboard() {
     puts("PASS: native login keyboard, provider ownership, user isolation and Switch Control");
 }
 
+static void testLoginStatus() {
+    loginPrefs[@"accessibilitySettings"] = @{@"virtualKeyboardOnOff": @YES, @"AssistiveControlType": @2};
+    auto check = [](ConsoleLogin mode, id auth, id keyboard) {
+        testConsoleLogin = mode;
+        auto result = handleRequest(R"({"cmd":"status"})", helper);
+        NSData *bytes = [NSData dataWithBytes:result.data() length:result.size()];
+        NSDictionary *status = [NSJSONSerialization JSONObjectWithData:bytes options:0 error:nil];
+        assert([status[@"ok"] isEqual:@YES]);
+        assert([status[@"authdbEnabled"] isEqual:auth]);
+        assert([status[@"nativeLoginKeyboardEnabled"] isEqual:keyboard]);
+        assert([status[@"autoLoginEnabled"] isEqual:@NO]);
+    };
+    check(ConsoleLogin::native, @NO, @YES);
+    check(ConsoleLogin::touch, @YES, @NO);
+    check(ConsoleLogin::unknown, NSNull.null, NSNull.null);
+    puts("PASS: native, touch and unknown login status");
+}
+
 int main() { @autoreleasepool {
     testLoginKeyboard();
+    testLoginStatus();
     // Restart with a window already on screen. Native login remains viable.
     expect("verify_native", 10, 1);
     assert(!writes && gTouchOwner == -1);

@@ -196,8 +196,8 @@ int main(int argc, char **argv) {
                "  \"displayRotationDeg\": %u,\n"
                "  \"displayScaleMilli\": %u\n"
                "}\n",
-               login == ConsoleLogin::touch ? "true" : "false",
-               nativeLoginKeyboardEnabled(login) ? "true" : "false",
+               authDbEnabledJson(login),
+               nativeLoginKeyboardEnabledJson(login),
                hasBackup ? "true" : "false",
                isAutoLoginEnabled() ? "true" : "false",
                isDevAutoLoginBootArgEnabled() ? "true" : "false",

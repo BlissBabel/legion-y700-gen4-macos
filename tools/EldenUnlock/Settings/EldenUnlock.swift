@@ -448,7 +448,11 @@ private struct LockScreenSettings: View {
             busy = false
             if reply.ok {
                 confirm = false
-                onChanged(turningOff ? "已恢复系统原生登录窗口" : "已启用触控锁屏与登录窗口")
+                if let active = reply.authdbEnabled {
+                    onChanged(active ? "已启用触控锁屏与登录窗口" : "已恢复系统原生登录窗口")
+                } else {
+                    onChanged("登录窗口状态待确认，请刷新。")
+                }
             } else {
                 error = reply.message
             }

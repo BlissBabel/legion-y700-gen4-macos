@@ -2947,6 +2947,9 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
 
         self.assertEqual(sc.evaluate_unlock_hygiene("NO_UNLOCK")[0], "skip")
         self.assertEqual(sc.evaluate_unlock_hygiene('  "vaultPresent": false\n')[0], "ok")
+        for field in ('  "authdbEnabled": null', ''):
+            result = sc.evaluate_unlock_hygiene(f'  "vaultPresent": true,\n{field}\nlock=1')
+            self.assertEqual(result, ("warn", "EldenUnlock login provider unavailable"))
         self.assertEqual(
             sc.evaluate_unlock_hygiene(
                 '  "authdbEnabled": true,\n  "autoLoginEnabled": false,\n  "vaultPresent": true,\n  "vaultCorrupt": false,\nlock=1'

@@ -761,6 +761,13 @@ struct TestEldenToolbox {
         precondition(missingPlugin?.status == .missing && missingPlugin?.target == .toolsPage)
 
         var unavailable = clean
+        let pendingLogin = #"{"ok":true,"authdbEnabled":null,"nativeLoginKeyboardEnabled":null,"autoLoginEnabled":false}"#
+        unavailable.unlockStatus = try JSONDecoder().decode(UnlockDaemonSnapshot.self, from: Data(pendingLogin.utf8))
+        precondition(unavailable.unlockStatus?.lockScreenText == "待确认")
+        precondition(unavailable.unlockStatus?.autoLoginText == "已关闭")
+        let pendingPermission = PermissionEvaluator.evaluate(unavailable).first { $0.id == "unlock_authdb" }
+        precondition(pendingPermission?.status == .unknown)
+        precondition(pendingPermission?.impact.contains("无法确认登录窗口状态") == true)
         for json in [#"{"ok":true}"#, #"{"ok":false,"authdbEnabled":false,"autoLoginEnabled":false}"#] {
             unavailable.unlockStatus = try JSONDecoder().decode(UnlockDaemonSnapshot.self, from: Data(json.utf8))
             precondition(unavailable.unlockStatus?.autoLoginText == "待确认")

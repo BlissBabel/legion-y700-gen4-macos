@@ -2600,6 +2600,7 @@ enforcement = "automated_guard"
 summary = "Pin automatic downloads to the GitHub release checksums even if a faster mirror serves an older copy of the same tag. Keep upstream Git off the asset-only mirror, retry slow routes after other sources fail and bound probe time at CLI exit."
 guards = [
   "test_elden_wizard.py::test_auto_upstream_falls_back_to_archive_only_on_network_failure",
+  "test_elden_wizard.py::test_upstream_rechecks_old_cache_and_accepts_repacked_source",
   "test_elden_wizard.py::test_probe_timeout_does_not_block_cli_exit",
   "test_elden_wizard.py::test_auto_prebuilt_pins_github_checksums_across_boot_macos_and_linux",
   "test_elden_wizard.py::test_auto_same_tag_installer_rejects_stale_mirror_digest",
@@ -2619,6 +2620,10 @@ guards = [
   "tools/EldenUnlock/elden-unlockd.mm::token:eldenCopyInternalDisplay()",
   "scripts/elden_powerkey_sleep.c::token:eldenCopyInternalDisplay()",
   "tools/EldenPowerKeySleep/test_powerkey_bridge.sh::token:internal panel blank and wake",
+  "tools/EldenStatus/test_lock_manager.sh::token:testLockShortcut()",
+  "tools/EldenUnlock/tests/test_unlock_daemon.mm::token:testLoginStatus()",
+  "tools/EldenToolbox/tests/test_elden_toolbox.swift::token:pendingLogin",
+  "test_verify_release.py::test_selfcheck_unlock_hygiene_and_presleep_cli_flags",
   "test_verify_release.py::test_selfcheck_internal_panel_power",
   "test_first_install_tools.py::test_optional_initial_rotation_and_multidisplay_lockscreen_guards",
 ]
