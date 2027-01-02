@@ -469,23 +469,21 @@ final class ToolboxViewModel: ObservableObject {
                 if let error = updated.verificationError(for: changes, target: repairOnly ? source.catalog : nil) {
                     throw UpdateError(error)
                 }
-                if repairOnly {
-                    aligning = false
-                    showBanner("组件已修复。")
-                    return
-                }
-                let remaining = AlignmentPlan(updated, target: source.catalog)
-                guard remaining.changes.isEmpty else {
-                    throw UpdateError("仍需处理 " + remaining.summary)
-                }
-                if runningExternal && FileManager.default.fileExists(atPath: "/Applications/EldenCenter.app") {
-                    aligning = false
-                    await switchToInstalledCenter()
-                    return
+                if !repairOnly {
+                    let remaining = AlignmentPlan(updated, target: source.catalog)
+                    guard remaining.changes.isEmpty else {
+                        throw UpdateError("仍需处理 " + remaining.summary)
+                    }
                 }
                 aligning = false
-                showBanner("组件已更新。请重新打开正在运行的应用。")
-                checkSystem()
+                if runningExternal && FileManager.default.fileExists(atPath: "/Applications/EldenCenter.app") {
+                    await switchToInstalledCenter()
+                } else if repairOnly {
+                    showBanner("组件已修复。")
+                } else {
+                    showBanner("组件已更新。请重新打开正在运行的应用。")
+                    checkSystem()
+                }
             } catch is CancellationError {
                 aligning = false
                 showBanner(repairOnly ? "已取消修复。" : "已取消下载，未执行对齐。")
