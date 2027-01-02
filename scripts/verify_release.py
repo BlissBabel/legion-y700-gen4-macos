@@ -124,6 +124,7 @@ KNOWN_BOARD_BOOT_ARG_KEYS = frozenset({
     "elden-double-tap",
     "elden-touch-dma",
     "elden-touch-dma-hz",
+    "elden-usb3-device",
     "erhai-backlight",
     "erhai-backlight-keys",
     "erhai-battery-percent",
@@ -458,6 +459,8 @@ def check_boot_arg_keys(tokens: list[str] | set[str]) -> list[str]:
     errors: list[str] = []
     seen_bad: set[str] = set()
     for tok in sorted(tokens):
+        if tok == "elden-usb3-device":
+            errors.append("elden-usb3-device requires an explicit mode")
         key = tok.split("=", 1)[0]
         if not key.startswith(KNOWN_BOARD_BOOT_ARG_PREFIXES):
             continue
@@ -604,6 +607,30 @@ def check_cdsp_shell_pin(data: bytes, fw: dict) -> list[str]:
     return []
 
 
+def check_usb3_device_args(args: dict[str, list[str]], drivers: set[str], data: bytes) -> list[str]:
+    """The experimental gadget and its port owner must be upgraded together."""
+    mode = args.get("elden-usb3-device", ["0"])
+    if mode == ["0"]:
+        return []
+    if mode not in (["1"], ["2"], ["3"]):
+        return ["elden-usb3-device must occur once with value 0, 1, 2 or 3"]
+    errors = []
+    for name, values in {
+        "sm8750-usb": ("2",), "sm8750-usbhost": ("1", "4"), "sm8750-usb-net": ("1",),
+        "sm8750-usb-handoff": ("1",), "sm8750-usb-smmu": ("2",), "sm8750-usb-cold-steps": ("0x15",),
+        "sm8750-usb-utmi": ("1",), "sm8750-usb-net-fifo": ("1",),
+    }.items():
+        # UTMI fallback and FIFO planning are enabled by default in Sm8750Dwc3.
+        actual = args.get(name, ["1"] if name in ("sm8750-usb-utmi", "sm8750-usb-net-fifo") else [])
+        if len(actual) != 1 or actual[0] not in values:
+            errors.append(f"elden-usb3-device requires {name}={' or '.join(values)}")
+    for driver, marker in (("Sm8750Dwc3", b"takeover: PIPE clock selection mismatch"),
+                           ("Sm8750UsbHost", b"USB 3 device: returned to UTMI")):
+        if f"org.erhai.driver.{driver}" not in drivers or marker not in data:
+            errors.append(f"elden-usb3-device requires a rebuilt {driver}")
+    return errors
+
+
 def check_boot_bin(
     path: Path,
     cfg: dict,
@@ -699,8 +726,12 @@ def check_boot_bin(
         for dpu_s in token_map.get("sm8750-dpu-still", []):
             if dpu_s not in ("0", "1"):
                 errors.append(f"FORBIDDEN: unsupported sm8750-dpu-still={dpu_s} (only 0 or 1 allowed)")
-        kc_audio_blob = _kernel_payload_slice(data)
-        has_hw_rms_agc = AW88461_HAGC_RMS_MARKER in kc_audio_blob
+        kc_boot_blob = _kernel_payload_slice(data)
+        if "elden-usb3-device" in token_map:
+            # Strings in the appended project image do not identify the linked drivers.
+            kc_drivers = {m.decode("ascii") for m in DRIVER_RE.findall(kc_boot_blob)}
+            errors.extend(check_usb3_device_args(token_map, kc_drivers, kc_boot_blob))
+        has_hw_rms_agc = AW88461_HAGC_RMS_MARKER in kc_boot_blob
         min_audio_atten = 53 if has_hw_rms_agc else 107
         atten_floor_desc = "Hardware RMS AGC floor" if has_hw_rms_agc else "~-9 dB anti-burnout floor"
         atten_list = token_map.get("elden-audio-atten", [])

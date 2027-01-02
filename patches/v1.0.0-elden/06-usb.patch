@@ -1,8 +1,79 @@
 diff --git a/drivers/soc/usb/Sm8750Dwc3/Dwc3Gadget.h b/drivers/soc/usb/Sm8750Dwc3/Dwc3Gadget.h
-index 78b2959..d6baa00 100644
+index 78b2959..f3dd836 100644
 --- a/drivers/soc/usb/Sm8750Dwc3/Dwc3Gadget.h
 +++ b/drivers/soc/usb/Sm8750Dwc3/Dwc3Gadget.h
-@@ -380,6 +380,15 @@ public:
+@@ -45,14 +45,14 @@ struct Layout {
+   static constexpr uint32_t kEp0 = 0x2000, kEp0Bytes = 0x1000;          // EP0 data stage
+   static constexpr uint32_t kPortBase = 0x3000, kPortStride = 0x6000;   // per ACM port:
+   static constexpr uint32_t kInOff = 0x0000, kInBytes = 0x4000;         //   bulk IN (16 KiB)
+-  static constexpr uint32_t kOutOff = 0x4000, kOutBytes = 0x1000;       //   bulk OUT (4 KiB, a multiple of 512 and 64)
++  static constexpr uint32_t kOutOff = 0x4000, kOutBytes = 0x1000;       //   bulk OUT (4 KiB, a multiple of 1024, 512 and 64)
+   static constexpr uint32_t portOff(unsigned p) { return kPortBase + p * kPortStride; }
+   static constexpr uint32_t kNetNotify = 0x15000;                       // network function: one notification (16 bytes),
+   static constexpr uint32_t kNetIn = 0x16000, kNetOut = 0x1a000;        //   NTB IN and NTB OUT (ncm::kNtbMax each)
+ };
+ static_assert(Layout::kPortBase + kPorts * Layout::kPortStride <= Layout::kNetNotify && Layout::kNetNotify + 64 <= Layout::kNetIn &&
+               Layout::kNetIn + ncm::kNtbMax <= Layout::kNetOut && Layout::kNetOut + ncm::kNtbMax <= Layout::kBytes, "DMA layout");
+-static_assert(ncm::kNtbMax % 512 == 0 && Layout::kTrbs + 32 * (2 * kNetBulkEp + 2) <= Layout::kSetup, "NTB OUT size, TRB area");
++static_assert(ncm::kNtbMax % 1024 == 0 && Layout::kTrbs + 32 * (2 * kNetBulkEp + 2) <= Layout::kSetup, "NTB OUT size, TRB area");
+
+ // EP0 OUT/IN, then per port and for the network function (the fifth slot): (unused OUT), notify IN, bulk OUT, bulk IN.
+ constexpr unsigned kPhys = 2 + 4 * (kPorts + 1);
+@@ -84,13 +84,14 @@ public:
+
+   // traceEvents: how many events after each bus reset are logged one by one (with the EP0 state), 0 for none. net: the CDC-NCM
+   // function after the ports (sm8750-usb-net=1); without it the device is the ACM-only one, descriptors and behaviour unchanged.
+-  void bind(Hal *hal, unsigned ports, uint16_t product, uint32_t traceEvents = 0, bool net = false)
++  void bind(Hal *hal, unsigned ports, uint16_t product, uint32_t traceEvents = 0, bool net = false, bool allowSs = false)
+   {
+     h = hal;
+     portCount = ports < 1 ? 1 : ports > kPorts ? kPorts : ports;
+     productId = product;
+     traceLimit = traceEvents;
+     netOn = net;
++    ssCapable = allowSs;
+     wedged_ = false;
+     wedgeWhy = "";
+     wedgeInfo = 0;
+@@ -148,7 +149,7 @@ public:
+     return true;
+   }
+
+-  // Device mode, high (or full) speed only: event buffer, EP0 and the transfer resources. The core must be halted.
++  // Device mode with the speed ceiling selected by the port owner: event buffer, EP0 and the transfer resources. The core must be halted.
+   bool init()
+   {
+     using namespace dwc3;
+@@ -178,7 +179,7 @@ public:
+       return false;
+     }
+     h->wr(GCTL, gctl | GCTL_DSBLCLKGTNG);
+-    h->wr(DCFG, (h->rd(DCFG) & ~(DCFG_DEVSPD_MASK | DCFG_DEVADDR_MASK | DCFG_NUMP_MASK | DCFG_LPM_CAP)) | DCFG_SPEED_HS | dcfgNump(16));
++    h->wr(DCFG, (h->rd(DCFG) & ~(DCFG_DEVSPD_MASK | DCFG_DEVADDR_MASK | DCFG_NUMP_MASK | DCFG_LPM_CAP)) | (ssCapable ? DCFG_SPEED_SS : DCFG_SPEED_HS) | dcfgNump(16));
+     for (unsigned i = 0; i < kPhys; ++i) ep[i] = EpState{};
+     netAlt = netAltNew = 0;
+     netNotifyPending = 0;
+@@ -187,8 +188,8 @@ public:
+     setupPending = false;
+     noProgress = 0;
+     resyncNotes = 0;
+-    ep0Mps = 64;
+-    highSpeed = true;
++    ep0Mps = ssCapable ? 512 : 64;
++    speed = ssCapable ? SPEED_SS : SPEED_HS;
+     setupNotes = 0;
+     stats = GadgetStats{};
+     traceBudget = traceLimit;
+@@ -282,7 +283,7 @@ public:
+     for (unsigned p = 0; p < portCount; ++p) {
+       const unsigned out = physOf(bulkEp(p), false), in = physOf(bulkEp(p), true);
+       // Arm one maxpacket per ACM bulk OUT transfer (matching Linux u_serial.c ep->maxpacket):
+-      // host cdc_acm does not send a ZLP after an exact 512 B (HS) or 64 B (FS) write, so a
++      // host cdc_acm does not send a ZLP after an exact 1024 B (SS), 512 B (HS) or 64 B (FS) write, so a
+       // multi-packet TRB would sit pending until the next host write arrives.
+       const unsigned outBytes =
+           ep[out].mps && ep[out].mps <= Layout::kOutBytes ? ep[out].mps : Layout::kOutBytes;
+@@ -380,6 +381,15 @@ public:
    // one; the reconnect watchdog starts over, its budget and its 10 s, so it does not act on the session that ended. A partner, or
    // nothing known, sets the override again: the default, which every takeover sets (Linux: the role back to device, or run_stop's
    // pre_run_stop). A write the Hal could not make (asleep) waits for a later pass.
@@ -18,11 +89,135 @@ index 78b2959..d6baa00 100644
    void followPort()
    {
      uint32_t detaches = 0;
+@@ -541,7 +551,11 @@ private:
+   EpState ep[kPhys];
+   uint32_t inEnded[kPorts] = {};   // takeInUnconfirmed(): bulk IN bytes ended unfinished
+   Phase phase;
+-  bool threeStage, highSpeed;
++  bool threeStage, ssCapable;
++  uint32_t speed;
++  bool ss() const { return speed == dwc3::SPEED_SS; }
++  bool fast() const { return ss() || speed == dwc3::SPEED_HS; }
++  unsigned bulkMps() const { return ss() ? 1024 : fast() ? 512 : 64; }
+   uint8_t statusPhys, dataPhys;
+   uint16_t ep0Mps;
+   uint32_t setupNotes;
+@@ -789,9 +803,8 @@ private:
+       break;
+     case DEVT_CONNECT_DONE: {
+       ++stats.connects;
+-      const uint32_t speed = h->rd(DSTS) & DSTS_CONNECTSPD_MASK;
++      speed = h->rd(DSTS) & DSTS_CONNECTSPD_MASK;
+       stats.speed = uint8_t(speed);
+-      highSpeed = speed == SPEED_HS;
+       ep0Mps = speed == SPEED_SS ? 512 : 64;
+       h->note("connected: %s", speed == SPEED_HS ? "high speed" : speed == SPEED_SS ? "super speed" : "full speed");
+       configureEp(0, EP_CONTROL, ep0Mps, DEPCFG_ACTION_MODIFY, 0);
+@@ -1045,16 +1058,22 @@ private:
+         const uint8_t kind = uint8_t(value >> 8), which = uint8_t(value);
+         unsigned n = 0;
+         switch (kind) {
+-        case 1: n = which ? 0 : deviceDescriptor(data, cap, productId); break;
+-        case 2: n = which ? 0 : configDescriptor(data, cap, 2, highSpeed, portCount, netOn); break;
++        case 1: n = which ? 0 : deviceDescriptor(data, cap, productId, ss()); break;
++        case 2: n = which ? 0 : configDescriptor(data, cap, 2, fast(), portCount, netOn, ss()); break;
+         case 3: n = stringDescriptor(data, cap, which, netOn ? kStringCount : kStringCountAcm); break;
+-        case 6: n = which ? 0 : qualifierDescriptor(data, cap); break;
+-        case 7: n = which ? 0 : configDescriptor(data, cap, 7, !highSpeed, portCount, netOn); break;
+-        default: n = 0; break;   // BOS (USB 2.0 device) and the rest: stall
++        case 6: n = which || ss() ? 0 : qualifierDescriptor(data, cap); break;
++        case 7: n = which || ss() ? 0 : configDescriptor(data, cap, 7, !fast(), portCount, netOn); break;
++        case 15: n = !which && ss() ? bosDescriptor(data, cap) : 0; break;
++        default: n = 0; break;
+         }
+         if (!n || n > cap) return stall;
+         return {kIn, uint16_t(n)};
+       }
++      case 0x30:   // SET_SEL: consume the latency values. We never initiate U1/U2.
++        if (!ss() || type || value || index || length != 6 || !stats.address) return stall;
++        return {kOut, 6};
++      case 0x31:   // SET_ISOCH_DELAY: no isochronous endpoints
++        return ss() && !type && !index && !length ? none : stall;
+       case 0x08:   // GET_CONFIGURATION
+         if (!in || length < 1) return stall;
+         data[0] = stats.configuration;
+@@ -1146,7 +1165,8 @@ private:
+   // ------------------------------------------------------------------------------------------------ the network function
+   unsigned netComm() const { return 2 * portCount; }
+   unsigned netData() const { return 2 * portCount + 1; }
+-  uint32_t netBitrate() const { return highSpeed ? 480000000u : 12000000u; }
++  // NCM ConnectionSpeedChange has 32-bit fields. Gen 1 carries 4 Gbit/s after 8b/10b coding.
++  uint32_t netBitrate() const { return ss() ? 4000000000u : fast() ? 480000000u : 12000000u; }
+
+   // The NCM requests (6.2) to the communications interface. NTB16 only, no CRC; the optional ones the host may still send are
+   // taken and ignored rather than stalled.
+@@ -1212,7 +1232,7 @@ private:
+     uint32_t enable = h->rd(DALEPENA) & ~(1u << kNetOutPhys | 1u << kNetInPhys);
+     bool ok = true;
+     if (alt == 1) {
+-      const unsigned mps = highSpeed ? 512 : 64;
++      const unsigned mps = bulkMps();
+       ok = configureEp(kNetOutPhys, EP_BULK, mps, DEPCFG_ACTION_INIT, 0) && configureEp(kNetInPhys, EP_BULK, mps, DEPCFG_ACTION_INIT, 0);
+       if (ok) {
+         ep[kNetOutPhys].configured = ep[kNetInPhys].configured = true;
+@@ -1336,11 +1356,11 @@ private:
+   bool configure()
+   {
+     using namespace dwc3;
+-    const unsigned mps = highSpeed ? 512 : 64;
++    const unsigned mps = bulkMps();
+     uint32_t enable = 3;
+     for (unsigned p = 0; p < portCount; ++p) {
+       const unsigned notify = physOf(notifyEp(p), true), out = physOf(bulkEp(p), false), in = physOf(bulkEp(p), true);
+-      if (!configureEp(notify, EP_INTERRUPT, kNotifyMps, DEPCFG_ACTION_INIT, highSpeed ? kNotifyIntervalHs - 1 : 0) ||
++      if (!configureEp(notify, EP_INTERRUPT, kNotifyMps, DEPCFG_ACTION_INIT, fast() ? kNotifyIntervalHs - 1 : 0) ||
+           !configureEp(out, EP_BULK, mps, DEPCFG_ACTION_INIT, 0) || !configureEp(in, EP_BULK, mps, DEPCFG_ACTION_INIT, 0))
+         return false;
+       ep[notify].configured = ep[out].configured = ep[in].configured = true;
+@@ -1348,7 +1368,7 @@ private:
+     }
+     // The network function: its notification endpoint; the data interface starts at alternate 0 (no bulk endpoints).
+     if (netOn) {
+-      if (!configureEp(kNetNotifyPhys, EP_INTERRUPT, kNotifyMps, DEPCFG_ACTION_INIT, highSpeed ? kNotifyIntervalHs - 1 : 0)) return false;
++      if (!configureEp(kNetNotifyPhys, EP_INTERRUPT, kNotifyMps, DEPCFG_ACTION_INIT, fast() ? kNotifyIntervalHs - 1 : 0)) return false;
+       ep[kNetNotifyPhys].configured = true;
+       enable |= 1u << kNetNotifyPhys;
+     }
+diff --git a/drivers/soc/usb/Sm8750Dwc3/Dwc3Regs.h b/drivers/soc/usb/Sm8750Dwc3/Dwc3Regs.h
+index 8f060d5..db8814d 100644
+--- a/drivers/soc/usb/Sm8750Dwc3/Dwc3Regs.h
++++ b/drivers/soc/usb/Sm8750Dwc3/Dwc3Regs.h
+@@ -36,7 +36,7 @@ constexpr uint32_t GUSB2PHYCFG_SUSPHY = 1u << 6, GUSB2PHYCFG_ENBLSLPM = 1u << 8,
+ // GEVNTSIZ
+ constexpr uint32_t GEVNTSIZ_INTMASK = 1u << 31;
+ // DCFG
+-constexpr uint32_t DCFG_DEVSPD_MASK = 7u, DCFG_SPEED_HS = 0u, DCFG_DEVADDR_MASK = 0x7fu << 3, DCFG_NUMP_MASK = 0x1fu << 17,
++constexpr uint32_t DCFG_DEVSPD_MASK = 7u, DCFG_SPEED_HS = 0u, DCFG_SPEED_SS = 4u, DCFG_DEVADDR_MASK = 0x7fu << 3, DCFG_NUMP_MASK = 0x1fu << 17,
+                    DCFG_LPM_CAP = 1u << 22;
+ constexpr uint32_t dcfgAddress(unsigned a) { return (a & 0x7fu) << 3; }
+ constexpr uint32_t dcfgNump(unsigned n) { return (n & 0x1fu) << 17; }
 diff --git a/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp b/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
-index 9f7b54b..723f654 100644
+index 9f7b54b..de00533 100644
 --- a/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
 +++ b/drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp
-@@ -903,6 +903,9 @@ void shellThread(void *, wait_result_t)
+@@ -115,6 +115,7 @@ struct Args {
+   uint32_t level;     // sm8750-usb
+   uint32_t phy;       // sm8750-usb-phy=1: rerun the M31 eUSB2 PHY init before the core reset
+   uint32_t smmu;      // sm8750-usb-smmu: 1 (default) stream 0x40 through a VA64 bypass bank, 0 leave the SMMU alone
++  uint32_t deviceSs;  // elden-usb3-device: port owner may request SS
+   uint32_t utmi;      // sm8750-usb-utmi: 1 (default) the UTMI clock as PIPE clock (high-speed-only operation)
+   uint32_t delay;     // sm8750-usb-delay=<s> before the takeover
+   uint32_t shell;     // sm8750-usb-shell=1: /dev/sm8750usb on port 1
+@@ -153,6 +154,8 @@ void readArgs()
+   gArgs.level = bootArg("sm8750-usb", 0);
+   gArgs.phy = bootArg("sm8750-usb-phy", 0);
+   gArgs.smmu = bootArg("sm8750-usb-smmu", 1);
++  gArgs.deviceSs = bootArg("elden-usb3-device", 0);
++  if (gArgs.deviceSs > 3) gArgs.deviceSs = 0;
+   gArgs.utmi = bootArg("sm8750-usb-utmi", 1);
+   gArgs.delay = bootArg("sm8750-usb-delay", 0);
+   gArgs.shell = bootArg("sm8750-usb-shell", 0);
+@@ -903,6 +906,9 @@ void shellThread(void *, wait_result_t)
         kq == 0 ? ", poll and kqueue" : " only (cdevsw_setkqueueok refused)");
  }
  
@@ -32,7 +227,7 @@ index 9f7b54b..723f654 100644
  // ------------------------------------------------------------------------------------------------------- the gadget's Hal
  struct KernelHal {
    uint32_t rd(uint32_t off) { return coreRd(off); }
-@@ -1004,10 +1007,11 @@ struct KernelHal {
+@@ -1004,10 +1010,11 @@ struct KernelHal {
        }
      }
    }
@@ -46,7 +241,64 @@ index 9f7b54b..723f654 100644
      if (port) port->follow(&gWake.gen);
      const uint32_t w = port ? port->read() : 0;
      *detaches = erhaipower::UsbcPresence::detaches(w);
-@@ -2143,6 +2147,10 @@ bool repeaterTuning(bool host)
+@@ -1772,7 +1779,7 @@ unsigned gWedgeTotal;
+ uint64_t gWedgeSimAtMs;
+
+ // coldStart: UsbCold.h's c1..c5 first (power, stop, rails, repeater, M31 PHY), instead of trusting what the firmware left.
+-bool takeover(bool coldStart, bool restored = false, bool prepared = false)
++bool takeover(bool coldStart, bool restored = false, bool prepared = false, bool ss = false)
+ {
+   using namespace dwc3;
+   using namespace sm8750hw;
+@@ -1818,7 +1825,8 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
+     }
+   }
+   if (gHal.rd(DCTL) & DCTL_RUN_STOP) note("the firmware left RUN_STOP set (DSTS %08x)", gHal.rd(DSTS));
+-  gGadget.bind(&gHal, ports, uint16_t(gArgs.pid), gArgs.trace, net);
++  if (ss && (!net || !gArgs.netFifo || !gArgs.utmi)) return false;
++  gGadget.bind(&gHal, ports, uint16_t(gArgs.pid), gArgs.trace, net, ss);
+   if (!gGadget.halt(100)) note("no halt within 100 ms (DSTS %08x): continuing with the soft reset", gHal.rd(DSTS));
+   stage(13, "takeover: DMA memory");
+   if (!dmaAlloc()) { stage(-13, "takeover: DMA memory"); return false; }
+@@ -1826,10 +1834,18 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
+     stage(14, "takeover: M31 eUSB2 PHY init");
+     phyInit();
+   }
+-  if (gArgs.utmi) {
++  if (gArgs.utmi && !ss) {
+     stage(15, "takeover: UTMI clock select");
+     selectUtmi();
+   }
++  if (gArgs.deviceSs && gArgs.utmi) {
++    using namespace sm8750hw;
++    const uint32_t selects = kQsPipeUtmiClkSel | kQsPipe3PhystatusSw;
++    if (!glueClocked() || (rd32(gQs.va + kQsGeneralCfg) & (selects | kQsPipeUtmiClkDis)) != (ss ? 0u : selects)) {
++      stage(-15, "takeover: PIPE clock selection mismatch");
++      return false;
++    }
++  }
+   stage(16, "takeover: core soft reset");
+   uint32_t waited = 0;
+   if (!gGadget.softReset(dwc31, &waited)) {
+@@ -1854,11 +1870,17 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
+       packets[bulkEp(p)] = 4;
+     }
+     packets[kNetNotifyEp] = 1;
++    // The planner counts 512-byte units. Four units per ACM bulk IN and twelve
++    // for NCM already fit two and six 1024-byte packets respectively.
+     packets[kNetBulkEp] = 12;
+     const uint32_t fifo0 = gHal.rd(GTXFIFOSIZ0);
+     const TxFifoPlan plan = planTxFifos(packets, TxFifoPlan::kMax, fifo0,
+                                         txFifoRamWords(gHal.rd(GHWPARAMS1), gHal.rd(GHWPARAMS6), gHal.rd(GHWPARAMS7)),
+                                         txFifoWordBytes(gHal.rd(GHWPARAMS0), gHal.rd(GHWPARAMS6), ip == 0x3332), dwc31);
++    if (ss && (plan.error || (fifo0 & (dwc31 ? 0x7fffu : 0xffffu)) * plan.wordBytes < 512 + 2 * plan.wordBytes)) {
++      note("USB 3 device: insufficient TX FIFO space");
++      return false;
++    }
+     if (plan.error) {
+       note("net: TX FIFO plan: %s (FIFO 0 %08x, RAM %u words of %u bytes): the network function is left out", plan.error, fifo0, plan.ram,
+            plan.wordBytes);
+@@ -2143,6 +2165,10 @@ bool repeaterTuning(bool host)
  bool repeaterMode(bool host)
  {
    using namespace sm8750hw;
@@ -57,7 +309,29 @@ index 9f7b54b..723f654 100644
    const bool tuned = repeaterTuning(host);
    const uint8_t value = host ? kRptClk19p2 : 0;
    int r = coldSpmiWrite(kRepeaterPpid, kRptForceEn5, value);
-@@ -2385,6 +2393,11 @@ void usbThread(void *prepared, wait_result_t)
+@@ -2159,7 +2185,8 @@ bool handoffRelease()
+ {
+   using namespace dwc3;
+   gRunning = false;
+-  const bool halted = gGadget.halt(100);
++  // Retire NCM before a speed change so the old link never survives re-enumeration.
++  const bool halted = gArgs.deviceSs && gGadget.netLinkUp() ? gGadget.sleepDisconnect() : gGadget.halt(100);
+   if (!halted) {
+     note("usb-a2b release REFUSED: device did not halt; host cannot borrow");
+     handoffSet(kHoUnsafe);
+@@ -2224,7 +2251,10 @@ void handoffPark()
+           dsb();
+         }
+       }
+-      if ((gArgs.smmu != 2 || identityVerify()) && takeoverRetry(!clocked)) {
++      // No cold starts with the combo PHY on loan. The port owner handles HS fallback.
++      const bool ss = ask == kAskReclaimSs;
++      if ((gArgs.smmu != 2 || identityVerify()) &&
++          (ss ? clocked && takeover(false, false, false, true) : takeoverRetry(!clocked))) {
+         gRunning = true;
+         handoffSet(kHoDevice);
+         return;
+@@ -2385,6 +2415,11 @@ void usbThread(void *prepared, wait_result_t)
      timedOut = false;
      const bool logAgain = logPump();
      gGadget.pump();
@@ -69,7 +343,7 @@ index 9f7b54b..723f654 100644
      gGadget.tick();
      if (gSleep.state() == SleepState::awake) {   // the controller recovery (USB-WEDGE.md) and its test hook
        if (gWedgeSimAtMs && nowNs() / 1000000 >= gWedgeSimAtMs) {
-@@ -2705,6 +2718,19 @@ IOReturn Sm8750Dwc3::callPlatformFunction(const OSSymbol *functionName, bool wai
+@@ -2705,6 +2740,19 @@ IOReturn Sm8750Dwc3::callPlatformFunction(const OSSymbol *functionName, bool wai
      __atomic_store_n(&gBorrower, static_cast<const CoreLine *>(param1), __ATOMIC_RELEASE);
      return kIOReturnSuccess;
    }
@@ -89,7 +363,25 @@ index 9f7b54b..723f654 100644
    if (!functionName || !functionName->isEqualTo(kHandoffFunction))
      return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
    uint32_t *state = static_cast<uint32_t *>(param2);
-@@ -2876,6 +2902,10 @@ bool Sm8750Dwc3::start(IOService *provider)
+@@ -2723,8 +2771,15 @@ IOReturn Sm8750Dwc3::callPlatformFunction(const OSSymbol *functionName, bool wai
+   const bool awake = gSleep.state() == SleepState::awake;
+   const uint32_t now = __atomic_load_n(&gHandoffState, __ATOMIC_ACQUIRE);
+   bool wait = ask == kAskCancel && now == kHoReleasing;
+-  if ((ask != kAskRelease || awake) && handoffDecide(now, ask) != HandoffDo::nothing) {
+-    if (ask == kAskReclaim) handoffSet(kHoReclaiming);
++  const bool ssAsk = ask == kAskReleaseSs || ask == kAskReclaimSs;
++  if (ssAsk && !(gArgs.deviceSs && gArgs.utmi && gArgs.net && gArgs.netFifo && gArgs.smmu == 2)) {
++    IOLockUnlock(gHandoffLock);
++    if (state) *state = kHoOff;
++    return kIOReturnUnsupported;
++  }
++  if ((awake || (!ssAsk && ask != kAskRelease)) && (ask != kAskReclaimSs || now == kHoReleased) &&
++      handoffDecide(now, ask) != HandoffDo::nothing) {
++    if (ask == kAskReclaim || ask == kAskReclaimSs) handoffSet(kHoReclaiming);
+     __atomic_store_n(&gHandoffAsk, ask, __ATOMIC_RELEASE);
+     gWake.kick();
+     wait = true;
+@@ -2876,6 +2931,10 @@ bool Sm8750Dwc3::start(IOService *provider)
      IOService::addMatchingNotification(gIOPublishNotification, matching, usbcPublished, nullptr);
      matching->release();
    }
@@ -100,10 +392,149 @@ index 9f7b54b..723f654 100644
    if (kernel_thread_start(usbThread, prepare ? &gColdLast : nullptr, &thread) != KERN_SUCCESS) { stage(-8, "USB thread"); return true; }
    thread_deallocate(thread);
    note("system sleep: in the power tree (%#x): disconnect before freeze; full hardware restore and new enumeration on wake",
+diff --git a/drivers/soc/usb/Sm8750Dwc3/Sm8750UsbNet.cpp b/drivers/soc/usb/Sm8750Dwc3/Sm8750UsbNet.cpp
+index 161caf1..d67f5e1 100644
+--- a/drivers/soc/usb/Sm8750Dwc3/Sm8750UsbNet.cpp
++++ b/drivers/soc/usb/Sm8750Dwc3/Sm8750UsbNet.cpp
+@@ -29,6 +29,7 @@
+ #include <sys/kpi_mbuf.h>
+ #include <net/kpi_interface.h>
+ #include <net/if.h>
++#include <pexpert/pexpert.h>
+ #include "UsbNet.h"
+ #include "UsbDescriptors.h"
+
+@@ -149,7 +150,10 @@ bool Sm8750UsbNet::start(IOService *provider)
+     return false;
+   }
+   OSDictionary *media = OSDictionary::withCapacity(1);
+-  fMedium = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto) | IOMediumType(kIOMediumOptionFullDuplex), 480 * 1000000ULL);
++  uint32_t mode = 0;
++  const bool ss = PE_parse_boot_argn("elden-usb3-device", &mode, sizeof mode) && mode >= 1 && mode <= 3;
++  fMedium = IONetworkMedium::medium(IOMediumType(kIOMediumEthernetAuto) | IOMediumType(kIOMediumOptionFullDuplex),
++                                    ss ? 4000000000ULL : 480000000ULL);
+   if (!media || !fMedium || !IONetworkMedium::addMedium(media, fMedium) || !publishMediumDictionary(media)) {
+     OSSafeReleaseNULL(media);
+     IOLog("Sm8750Dwc3: net: cannot publish the medium\n");
+@@ -342,7 +346,7 @@ void netThread(void *arg, wait_result_t)
+     if (serviceTx && gNet) gNet->serviceTx();
+     if (changed && gNet) {
+       gNet->applyLink(up, bps);
+-      IOLog("Sm8750Dwc3: net: link %s%s\n", up ? "up: the Mac runs the NCM data interface" : "down", up ? (bps > 100000000 ? " (480 Mb/s)" : " (12 Mb/s)") : "");
++      IOLog("Sm8750Dwc3: net: link %s%s\n", up ? "up: the Mac runs the NCM data interface" : "down", up ? (bps == 4000000000u ? " (USB 3 Gen 1)" : bps > 100000000 ? " (480 Mb/s)" : " (12 Mb/s)") : "");
+     }
+     unsigned taken = 0;
+     for (unsigned k = 0; k < 256; ++k, ++taken) {   // a batch, then the link again
+diff --git a/drivers/soc/usb/Sm8750Dwc3/UsbDescriptors.h b/drivers/soc/usb/Sm8750Dwc3/UsbDescriptors.h
+index 7c9f84f..9ef33cf 100644
+--- a/drivers/soc/usb/Sm8750Dwc3/UsbDescriptors.h
++++ b/drivers/soc/usb/Sm8750Dwc3/UsbDescriptors.h
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // The descriptors of the piano debug gadget: a composite device (IAD) with kPorts CDC-ACM functions and, with
+-// sm8750-usb-net=1, a CDC-NCM network function after them; USB 2.0 high/full speed. Port 0 is the kernel console and monitor,
++// sm8750-usb-net=1, a CDC-NCM network function after them; USB 2.0 high/full speed or USB 3.0 SuperSpeed. Port 0 is the kernel console and monitor,
+ // port 1 the user pipe (/dev/sm8750usb). Layout from the USB 2.0 spec (chapter 9), the USB IAD ECN, CDC 1.2 / PSTN 1.2 (ACM),
+ // CDC ECM 1.2 (the Ethernet networking functional descriptor) and CDC NCM 1.0; no other source. Portable: built for the kernel
+ // and for the host tests (tests/usb_gadget_host.cpp, tests/ncm_host.cpp).
+@@ -44,20 +44,33 @@ struct DescWriter {
+   uint8_t *out;
+   unsigned cap, len;
+   void b(uint8_t v) { if (len < cap) out[len] = v; ++len; }
++  void companion(bool ss, uint16_t bytes = 0) {
++    if (ss) { b(6); b(0x30); b(0); b(0); w(bytes); }   // one packet per burst, no streams
++  }
+   void w(uint16_t v) { b(uint8_t(v)); b(uint8_t(v >> 8)); }
+ };
+
+-inline unsigned deviceDescriptor(uint8_t *out, unsigned cap, uint16_t product)
++inline unsigned deviceDescriptor(uint8_t *out, unsigned cap, uint16_t product, bool ss = false)
+ {
+   DescWriter d{out, cap, 0};
+-  d.b(18); d.b(1); d.w(0x0200);
++  d.b(18); d.b(1); d.w(ss ? 0x0300 : 0x0200);
+   d.b(0xef); d.b(0x02); d.b(0x01);           // miscellaneous / common class / interface association
+-  d.b(64);
++  d.b(ss ? 9 : 64);   // SS encodes log2(512)
+   d.w(kVendor); d.w(product); d.w(kRelease);
+   d.b(1); d.b(2); d.b(3); d.b(1);
+   return d.len;
+ }
+
++inline unsigned bosDescriptor(uint8_t *out, unsigned cap)
++{
++  DescWriter d{out, cap, 0};
++  d.b(5); d.b(15); d.w(22); d.b(2);
++  d.b(7); d.b(16); d.b(2); d.w(0); d.w(0);   // USB 2 extension, no LPM
++  d.b(10); d.b(16); d.b(3); d.b(0); d.w(0x0e); d.b(1);   // FS/HS/SS, functional at FS
++  d.b(10); d.w(0x07ff);   // conservative U1/U2 exit latencies, no device-initiated transitions
++  return d.len;
++}
++
+ inline unsigned qualifierDescriptor(uint8_t *out, unsigned cap)
+ {
+   DescWriter d{out, cap, 0};
+@@ -68,12 +81,12 @@ inline unsigned qualifierDescriptor(uint8_t *out, unsigned cap)
+ // type 2 (configuration) or 7 (other speed configuration); highSpeed selects the packet sizes of the bulk endpoints;
+ // ports (1..kPorts) the number of ACM functions (1 when the core has too few IN endpoints, see Sm8750Dwc3.cpp); net adds the
+ // CDC-NCM function after them (without it the descriptor is byte for byte the ACM-only one).
+-inline unsigned configDescriptor(uint8_t *out, unsigned cap, uint8_t type, bool highSpeed, unsigned ports = kPorts, bool net = false)
++inline unsigned configDescriptor(uint8_t *out, unsigned cap, uint8_t type, bool highSpeed, unsigned ports = kPorts, bool net = false, bool ss = false)
+ {
+-  const uint16_t mps = highSpeed ? 512 : 64;
++  const uint16_t mps = ss ? 1024 : highSpeed ? 512 : 64;
+   DescWriter d{out, cap, 0};
+   d.b(9); d.b(type); d.w(0);                 // total length patched below
+-  d.b(uint8_t(2 * ports + (net ? 2 : 0))); d.b(1); d.b(0); d.b(0xc0); d.b(50);   // self powered, 100 mA
++  d.b(uint8_t(2 * ports + (net ? 2 : 0))); d.b(1); d.b(0); d.b(0xc0); d.b(ss ? 12 : 50);   // self powered, 96/100 mA
+   for (unsigned p = 0; p < ports; ++p) {
+     const uint8_t comm = uint8_t(2 * p), data = uint8_t(2 * p + 1), name = uint8_t(4 + p);
+     d.b(8); d.b(0x0b); d.b(comm); d.b(2); d.b(0x02); d.b(0x02); d.b(0x01); d.b(name);          // IAD
+@@ -83,11 +96,14 @@ inline unsigned configDescriptor(uint8_t *out, unsigned cap, uint8_t type, bool
+     d.b(4); d.b(0x24); d.b(0x02); d.b(0x02);                                                   // ACM: line coding + serial state
+     d.b(5); d.b(0x24); d.b(0x06); d.b(comm); d.b(data);                                        // union
+     d.b(7); d.b(5); d.b(uint8_t(0x80 | notifyEp(p))); d.b(0x03); d.w(kNotifyMps);
+-    d.b(highSpeed ? kNotifyIntervalHs : kNotifyIntervalFs);
++    d.b(ss || highSpeed ? kNotifyIntervalHs : kNotifyIntervalFs);
++    d.companion(ss, kNotifyMps);
+     d.b(9); d.b(4); d.b(data); d.b(0); d.b(2); d.b(0x0a); d.b(0x00); d.b(0x00); d.b(name);     // data interface (named too: the
+                                                                                                // Mac's serial node hangs below it)
+     d.b(7); d.b(5); d.b(bulkEp(p)); d.b(0x02); d.w(mps); d.b(0);                               // bulk OUT
++    d.companion(ss);
+     d.b(7); d.b(5); d.b(uint8_t(0x80 | bulkEp(p))); d.b(0x02); d.w(mps); d.b(0);               // bulk IN
++    d.companion(ss);
+   }
+   if (net) {   // CDC-NCM 1.0: a communications interface (notifications) and a data interface whose alternate 1 has the bulk pair
+     const uint8_t comm = uint8_t(2 * ports), data = uint8_t(2 * ports + 1);
+@@ -99,11 +115,14 @@ inline unsigned configDescriptor(uint8_t *out, unsigned cap, uint8_t type, bool
+     d.w(0); d.w(0); d.w(kNetMaxSegment); d.w(0); d.b(0);                                           //   no statistics, 1514, no filters
+     d.b(6); d.b(0x24); d.b(0x1a); d.w(0x0100); d.b(0x01);                                          // NCM 1.0: SetEthernetPacketFilter
+     d.b(7); d.b(5); d.b(uint8_t(0x80 | kNetNotifyEp)); d.b(0x03); d.w(kNotifyMps);
+-    d.b(highSpeed ? kNotifyIntervalHs : kNotifyIntervalFs);
++    d.b(ss || highSpeed ? kNotifyIntervalHs : kNotifyIntervalFs);
++    d.companion(ss, kNotifyMps);
+     d.b(9); d.b(4); d.b(data); d.b(0); d.b(0); d.b(0x0a); d.b(0x00); d.b(0x01); d.b(kStrNet);      // data, alternate 0: no endpoints
+     d.b(9); d.b(4); d.b(data); d.b(1); d.b(2); d.b(0x0a); d.b(0x00); d.b(0x01); d.b(kStrNet);      // data, alternate 1 (NTB protocol)
+     d.b(7); d.b(5); d.b(kNetBulkEp); d.b(0x02); d.w(mps); d.b(0);                                  // bulk OUT
++    d.companion(ss);
+     d.b(7); d.b(5); d.b(uint8_t(0x80 | kNetBulkEp)); d.b(0x02); d.w(mps); d.b(0);                  // bulk IN
++    d.companion(ss);
+   }
+   if (cap >= 4) { out[2] = uint8_t(d.len); out[3] = uint8_t(d.len >> 8); }
+   return d.len;
 diff --git a/drivers/soc/usb/Sm8750Dwc3/UsbHandoff.h b/drivers/soc/usb/Sm8750Dwc3/UsbHandoff.h
-index 3d8cbec..512a3d4 100644
+index 3d8cbec..92710e6 100644
 --- a/drivers/soc/usb/Sm8750Dwc3/UsbHandoff.h
 +++ b/drivers/soc/usb/Sm8750Dwc3/UsbHandoff.h
+@@ -19,7 +19,7 @@
+ namespace sm8750usb {
+
+ constexpr const char *kHandoffFunction = "sm8750-usb-handoff";
+-enum HandoffAsk : uint32_t { kAskState = 0, kAskRelease = 1, kAskReclaim = 2, kAskCancel = 3 };
++enum HandoffAsk : uint32_t { kAskState = 0, kAskRelease = 1, kAskReclaim = 2, kAskCancel = 3, kAskReclaimSs = 4, kAskReleaseSs = 5 };
+ enum HandoffState : uint32_t {
+   kHoOff = 0,        // sm8750-usb-handoff=0: never released
+   kHoStarting = 1,   // before (or during) Sm8750Dwc3's takeover: ask again later
 @@ -39,6 +39,10 @@ struct CoreLine {
    void (*handler)(void *);
    void *context;
@@ -115,8 +546,29 @@ index 3d8cbec..512a3d4 100644
  
  inline const char *handoffStateName(uint32_t s)
  {
+@@ -60,15 +64,17 @@ inline const char *handoffStateName(uint32_t s)
+ enum class HandoffDo : uint8_t { nothing, release, reclaim };
+ inline HandoffDo handoffDecide(uint32_t state, uint32_t ask)
+ {
+-  if (ask == kAskRelease && state == kHoDevice) return HandoffDo::release;
++  if ((ask == kAskRelease || ask == kAskReleaseSs) && state == kHoDevice) return HandoffDo::release;
++  // Only the port owner, after a confirmed halt and PHY/PIPE setup, can request SuperSpeed.
++  if (ask == kAskReclaimSs && (state == kHoReleased || state == kHoReclaiming)) return HandoffDo::reclaim;
+   if (ask == kAskReclaim && (state == kHoReleased || state == kHoFailed || state == kHoUnsafe || state == kHoReclaiming)) return HandoffDo::reclaim;
+   return HandoffDo::nothing;
+ }
+ // The state the caller waits for after an ask (the USB thread got to it): release -> released or failed, reclaim -> device or failed.
+ inline bool handoffSettled(uint32_t ask, uint32_t state)
+ {
+-  if (ask == kAskRelease) return state == kHoReleased || state == kHoFailed || state == kHoUnsafe || state == kHoOff;
+-  if (ask == kAskReclaim) return state == kHoDevice || state == kHoFailed || state == kHoOff;
++  if (ask == kAskRelease || ask == kAskReleaseSs) return state == kHoReleased || state == kHoFailed || state == kHoUnsafe || state == kHoOff;
++  if (ask == kAskReclaim || ask == kAskReclaimSs) return state == kHoDevice || state == kHoFailed || state == kHoOff;
+   if (ask == kAskCancel) return state != kHoReleasing;
+   return true;
+ }
 diff --git a/drivers/soc/usb/Sm8750Dwc3/tests/usb_gadget_host.cpp b/drivers/soc/usb/Sm8750Dwc3/tests/usb_gadget_host.cpp
-index 2fd8303..eb50a11 100644
+index 2fd8303..4d0ced3 100644
 --- a/drivers/soc/usb/Sm8750Dwc3/tests/usb_gadget_host.cpp
 +++ b/drivers/soc/usb/Sm8750Dwc3/tests/usb_gadget_host.cpp
 @@ -1122,7 +1122,19 @@ static void recoveryAcrossDetach(bool quiet)
@@ -140,11 +592,112 @@ index 2fd8303..eb50a11 100644
  }
  
  // EP0 left the controller's way and the controller recovery (USB-WEDGE.md), against the FakeHal's model of the core's control state
+@@ -1627,6 +1639,77 @@ static void acmRxScenarios(bool quiet)
+   std::printf("ACM RX: exact 512 B HS and 64 B FS writes without ZLP, multi-packet stream, full-ring backpressure and re-arm\n");
+ }
+
++// One SS-capable takeover, including re-enumeration through a USB 2 cable.
++static void superSpeedScenario(unsigned ports)
++{
++  FakeHal h;
++  h.quiet = true;
++  G g{};
++  g.bind(&h, ports, kProduct, 0, true, true);
++  h.regs[DSTS] = DSTS_DEVCTRLHLT;
++  uint32_t waited = 0;
++  CHECK(g.softReset(true, &waited) && g.init() && g.run(10));
++  CHECK((h.regs[DCFG] & DCFG_DEVSPD_MASK) == DCFG_SPEED_SS);
++  auto mps = [&](unsigned phys) { return (h.last(CMD_SETEPCONFIG, phys)->p0 >> 3) & 0x7ff; };
++  CHECK(mps(0) == 512 && mps(1) == 512);
++  h.devEvent(DEVT_RESET);
++  h.regs[DSTS] = SPEED_SS;
++  h.devEvent(DEVT_CONNECT_DONE);
++  step(g);
++  auto descriptor = [&](unsigned kind) { return controlIn(h, g, setupBytes(0x80, 6, kind << 8, 0, 512)); };
++  const auto dev = descriptor(1), bos = descriptor(15), cfg = descriptor(2);
++  CHECK(dev.size() == 18 && get16(dev, 2) == 0x0300 && dev[7] == 9);
++  CHECK(bos.size() == 22 && get16(bos, 2) == 22 && bos[4] == 2 && get16(bos, 16) == 14);
++  CHECK(cfg.size() == 9 + 84 * ports + kNetFunctionBytes + 18 && get16(cfg, 2) == cfg.size());
++  unsigned eps = 0;
++  for (unsigned at = 0; at < cfg.size();) {
++    const unsigned n = uint8_t(cfg[at]);
++    if (n < 2 || at + n > cfg.size()) { CHECK(false); break; }
++    if (cfg[at + 1] == 5) {
++      const bool bulk = cfg[at + 3] == 2;
++      CHECK(get16(cfg, at + 4) == (bulk ? 1024 : 16));
++      CHECK(at + 13 <= cfg.size() && cfg[at + 7] == 6 && cfg[at + 8] == 0x30 &&
++            cfg[at + 9] == 0 && get16(cfg, at + 11) == (bulk ? 0 : 16));
++      ++eps;
++    }
++    at += n;
++  }
++  CHECK(eps == 3 * (ports + 1));
++  CHECK(stalls(h, g, setupBytes(0x80, 6, 0x600, 0, 10)));
++  CHECK(stalls(h, g, setupBytes(0x80, 6, 0x700, 0, 10)));
++  controlNoData(h, g, setupBytes(0, 5, 7, 0, 0));
++  CHECK(stalls(h, g, setupBytes(0, 0x30, 0, 0, 5)));
++  controlOut(h, g, setupBytes(0, 0x30, 0, 0, 6), bytes(6, 1));
++  controlNoData(h, g, setupBytes(0, 0x31, 1, 0, 0));
++  controlNoData(h, g, setupBytes(0, 9, 1, 0, 0));
++  CHECK(mps(physOf(bulkEp(0), false)) == 1024);
++  controlNoData(h, g, setupBytes(1, 11, 1, 2 * ports + 1, 0));
++  CHECK(mps(kNetInPhys) == 1024 && mps(kNetOutPhys) == 1024 && h.linkUp);
++  CHECK(h.linkBps == 4000000000u && get32(h.complete(kNetNotifyPhys), 8) == h.linkBps);
++  step(g);
++  for (unsigned n : {512u, 1024u}) {
++    h.netTx.push_back(bytes(n - 28, 10));
++    step(g);
++    bool zlp = false;
++    CHECK(h.complete(kNetInPhys, {}, &zlp).size() == n && zlp == (n == 1024));
++    step(g);
++  }
++  h.complete(kNetOutPhys, hostNtb({bytes(1514, 7)}, 0));
++  step(g);
++  CHECK(h.netRx.size() == 1 && h.netRx[0] == bytes(1514, 7));
++  h.devEvent(DEVT_RESET);
++  h.regs[DSTS] = SPEED_HS;
++  h.devEvent(DEVT_CONNECT_DONE);
++  step(g);
++  CHECK(!h.linkUp && mps(0) == 64 && get16(descriptor(1), 2) == 0x0200);
++  CHECK(stalls(h, g, setupBytes(0x80, 6, 0xf00, 0, 22)));
++  CHECK(descriptor(2).size() == 9 + ports * 66 + kNetFunctionBytes);
++  controlNoData(h, g, setupBytes(0, 5, 2, 0, 0));
++  controlNoData(h, g, setupBytes(0, 9, 1, 0, 0));
++  controlNoData(h, g, setupBytes(1, 11, 1, 2 * ports + 1, 0));
++  CHECK(mps(kNetInPhys) == 512 && h.linkBps == 480000000);
++}
++
+ int main(int argc, char **argv)
+ {
+   (void)argv;
+@@ -1638,6 +1721,8 @@ int main(int argc, char **argv)
+   wedgeScenarios(argc < 2);
+   acmRxScenarios(argc < 2);
+   goldenDescriptors();
++  superSpeedScenario(2);
++  superSpeedScenario(3);
+   scenario(2, false, argc < 2);
+   scenario(3, false, argc < 2);
+   scenario(2, true, argc < 2);
 diff --git a/drivers/soc/usb/Sm8750Dwc3/tests/usb_handoff_host.cpp b/drivers/soc/usb/Sm8750Dwc3/tests/usb_handoff_host.cpp
-index ccda531..3ff29dd 100644
+index ccda531..e81c789 100644
 --- a/drivers/soc/usb/Sm8750Dwc3/tests/usb_handoff_host.cpp
 +++ b/drivers/soc/usb/Sm8750Dwc3/tests/usb_handoff_host.cpp
-@@ -54,6 +54,7 @@ int main()
+@@ -40,6 +40,13 @@ struct Thread {
+
+ int main()
+ {
++  CHECK(handoffDecide(kHoDevice, kAskReleaseSs) == HandoffDo::release);
++  CHECK(handoffSettled(kAskReleaseSs, kHoReleased) && !handoffSettled(kAskReleaseSs, kHoDevice));
++  CHECK(handoffDecide(kHoReleased, kAskReclaimSs) == HandoffDo::reclaim);
++  CHECK(handoffDecide(kHoReclaiming, kAskReclaimSs) == HandoffDo::reclaim);
++  CHECK(handoffDecide(kHoUnsafe, kAskReclaimSs) == HandoffDo::nothing);
++  CHECK(handoffDecide(kHoFailed, kAskReclaimSs) == HandoffDo::nothing);
++  CHECK(handoffSettled(kAskReclaimSs, kHoDevice) && !handoffSettled(kAskReclaimSs, kHoReleased));
+   // The table.
+   CHECK(handoffDecide(kHoDevice, kAskRelease) == HandoffDo::release);
+   CHECK(handoffDecide(kHoStarting, kAskRelease) == HandoffDo::nothing);   // the takeover is not through: ask again later
+@@ -54,6 +61,7 @@ int main()
    CHECK(handoffCoreFree(false, kHoOff));                                     // no Sm8750Dwc3: the core is ours
    CHECK(!handoffCoreFree(true, kHoOff) && !handoffCoreFree(true, kHoDevice) && !handoffCoreFree(true, kHoStarting));
    CHECK(handoffCoreFree(true, kHoReleased) && !handoffCoreFree(true, kHoFailed) && !handoffCoreFree(true, kHoUnsafe));
@@ -152,6 +705,123 @@ index ccda531..3ff29dd 100644
    // A round.
    Thread t;
    t.ask = kAskRelease;
+diff --git a/drivers/soc/usb/host/Sm8750UsbHost/EldenDeviceSs.h b/drivers/soc/usb/host/Sm8750UsbHost/EldenDeviceSs.h
+new file mode 100644
+index 0000000..7c2926a
+--- /dev/null
++++ b/drivers/soc/usb/host/Sm8750UsbHost/EldenDeviceSs.h
+@@ -0,0 +1,111 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Experimental TB322FC long-edge device mode. Only the port thread owns the combo PHY.
++#pragma once
++#include "EldenUsbMux.h"
++#include "PortNotification.h"
++#include "Ucsi.h"
++#include "UsbHandoff.h"
++
++namespace sm8750usbhost {
++
++inline int deviceSide(uint32_t mode, const PortNotification &pins, const sm8750ucsi::ConnectorStatus *s)
++{
++  using namespace sm8750ucsi;
++  if (!mode || mode > 3 || !s || !s->connected || s->provider || s->partnerType != kPartnerDfp ||
++      s->partnerFlags != kPartnerFlagUsb || (pins.mux != kMuxUsb3 && pins.mux != kMuxNone)) return -1;
++  if (pins.mux == kMuxUsb3 && pins.orientation <= 1) return pins.orientation;
++  // No orientation GPIO on elden. Modes 2/3 are explicit bench overrides for missing PAN only.
++  return mode == 1 ? -1 : int(mode - 2);
++}
++
++// A low GPIO alone does not mean the long edge owns DWC3. A short-edge
++// connection may already have won arbitration while its debounce is pending.
++inline bool deviceRouteReady(const MuxDecision &mux, uint8_t activePort, bool high, bool unconfirmed, bool reclaimPending)
++{
++  return !mux.wantHost && mux.port == 1 && !reclaimPending &&
++         !shouldRetryDeviceMuxSwitch(activePort, mux.port, high, unconfirmed);
++}
++
++struct DeviceSs {
++  int side = -1;
++  bool barred = false, recovering = false;
++  uint64_t verifyAt = 0;
++
++  uint64_t deadline(uint64_t other) const
++  {
++    return verifyAt && (!other || verifyAt < other) ? verifyAt : other;
++  }
++
++  bool conflicts(const PortNotification &pins) const
++  {
++    if (side < 0) return false;
++    if (pins.mux != kMuxUsb3) return pins.mux != kMuxNone;
++    return pins.orientation <= 1 && pins.orientation != side;
++  }
++
++  // One bounded check per upgrade. Only a USB configuration proves the host saw the device.
++  template<class Ops> void verify(Ops &ops, uint64_t now)
++  {
++    if (!verifyAt || now < verifyAt) return;
++    verifyAt = 0;
++    if (!ops.configured()) barred = true;
++  }
++
++  enum class Upgrade { ready, cancelled, failed, recover };
++
++  // Called only after a confirmed release. A stale snapshot says nothing
++  // about the PHY or this cable, even if sleep arrived after PHY startup.
++  template<class Ops> Upgrade upgrade(Ops &ops, int target)
++  {
++    using namespace sm8750usb;
++    if (ops.stale()) return Upgrade::cancelled;
++    if (!ops.start(target)) return Upgrade::failed;
++    side = target;
++    if (ops.stale()) return Upgrade::cancelled;
++    if (!ops.pipe()) return Upgrade::recover;
++    if (ops.stale()) return Upgrade::cancelled;
++    const uint32_t claimed = ops.ask(kAskReclaimSs, 5000);
++    if (claimed == kHoDevice) return Upgrade::ready;
++    // Still released means the gadget went to sleep before taking the request.
++    return claimed == kHoReleased ? Upgrade::cancelled : Upgrade::recover;
++  }
++
++  // A timed-out reclaim can still be running. Keep the PHY reserved until DWC3 has
++  // positively returned to UTMI. Never withdraw a reclaim with a state query.
++  template<class Ops> bool change(Ops &ops, int target)
++  {
++    using namespace sm8750usb;
++    if (barred) target = -1;
++    if (target == side && !recovering) return true;
++    const bool upgrading = side < 0 && !recovering && target >= 0;
++    uint32_t state = ops.ask(upgrading ? kAskReleaseSs : kAskRelease, 2000);
++    if (upgrading && state == kHoOff) return true;   // handoff or NCM is disabled
++    if (state == kHoDevice || state == kHoReleasing) state = ops.ask(kAskCancel, 5000);
++    if (state == kHoReleased && upgrading) {
++      const Upgrade result = upgrade(ops, target);
++      if (result == Upgrade::ready) {
++        verifyAt = ops.now() + 5000;
++        return true;
++      }
++      // Cancellation still owes DWC3 an ordinary reclaim, without a detach bar.
++      barred = result != Upgrade::cancelled;
++      if (result == Upgrade::recover) {
++        recovering = true;
++        return false;  // confirm release again before touching PHY or PIPE
++      }
++    } else if (state == kHoFailed || state == kHoUnsafe) {
++      if (upgrading) barred = true;
++    } else if (state != kHoReleased) {
++      return false;
++    }
++    verifyAt = 0;
++    recovering = true;
++    if (ops.ask(kAskReclaim, 5000) != kHoDevice) return false;
++    if (side >= 0) ops.stop();
++    side = -1;
++    recovering = false;
++    return upgrading || target < 0 || barred;
++  }
++};
++
++}  // namespace sm8750usbhost
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h b/drivers/soc/usb/host/Sm8750UsbHost/EldenUsbMux.h
 new file mode 100644
 index 0000000..74db147
@@ -419,10 +1089,10 @@ index 0000000..74db147
 +
 +}  // namespace sm8750usbhost
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
-index 60bdfbf..bc987e6 100644
+index 60bdfbf..310b4b6 100644
 --- a/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
-@@ -20,12 +20,16 @@
+@@ -20,12 +20,17 @@
  #include <machine/machine_routines.h>
  #include <pexpert/pexpert.h>
  #include <stdarg.h>
@@ -435,11 +1105,12 @@ index 60bdfbf..bc987e6 100644
  #include "PortNotification.h"
  #include "PortRole.h"
 +#include "EldenUsbMux.h"
++#include "EldenDeviceSs.h"
 +#include "../../../common/privilege/CallerPrivilege.h"
  #include "Sm8750Irq.h"
  #include "Sm8750RpmhVote.h"
  #include <Sm8750SpmiObserver.h>
-@@ -38,6 +42,8 @@
+@@ -38,6 +43,8 @@
  #include <Sm8750UsbcPort.h>
  #include <Sm8750AdspContract.h>   // and the DSP's port notifications
  
@@ -448,7 +1119,46 @@ index 60bdfbf..bc987e6 100644
  using namespace sm8750usbhost;
  using sm8750spmi::Window;
  
-@@ -825,6 +831,69 @@ bool sharedDomain()
+@@ -816,6 +823,38 @@ uint32_t dwc3Ask(uint32_t ask, uint32_t waitMs)
+   return r == kIOReturnSuccess ? state : uint32_t(sm8750usb::kHoOff);
+ }
+
++struct DeviceOps {
++  uint32_t ask(uint32_t request, uint32_t ms) { return dwc3Ask(request, ms); }
++  uint64_t now() { return nowMs(); }
++  bool configured()
++  {
++    sm8750usb::DomainInfo info;
++    if (gDwc3 && gDwc3->callPlatformFunction(sm8750usb::kDomainFunction, false, &info, nullptr, nullptr, nullptr) == kIOReturnSuccess
++        && info.configured) return true;
++    note("USB 3 device: no configuration in 5 seconds, falling back to USB 2");
++    return false;
++  }
++  bool stale() { return sm8750_port_stale(); }
++  bool start(int side)
++  {
++    bool readOk = false;
++    if (!gHal.glueClocked() || readHsMuxHigh(gHal, erhaiusb::hsMuxGpio, &readOk) || !readOk) return false;
++    const bool ok = gPhy.on(kPhyUsb3, false, side == 1);
++    note("USB 3 device: side %d, PHY %s", side, ok ? "ready" : gPhy.failure);
++    return ok;
++  }
++  bool pipe()
++  {
++    unsigned stores = 0, glueStores = 0;
++    return selectPipeClock(gHal, true, stores, glueStores);
++  }
++  void stop()
++  {
++    gPhy.off(kPhyUsb3);
++    note("USB 3 device: returned to UTMI");
++  }
++};
++
+ bool sharedDomain()
+ {
+   dwc3Find();
+@@ -825,6 +864,69 @@ bool sharedDomain()
    return ok;
  }
  
@@ -518,7 +1228,7 @@ index 60bdfbf..bc987e6 100644
  // ---- the live host session (the switch's "host")
  struct LiveHost {
    bool active = false;
-@@ -906,7 +975,7 @@ bool giveBack()
+@@ -906,7 +1008,7 @@ bool giveBack()
  
  // The controller borrowed from Sm8750Dwc3 and run as a host.
  enum class Start : uint8_t { host, failed, busy };   // failed: not again on this connection; busy: ask again
@@ -527,7 +1237,7 @@ index 60bdfbf..bc987e6 100644
  {
    using namespace sm8750usb;
    if (!sharedDomain() || !appleGone()) return Start::busy;   // XNU ends a terminate after 15 s at most
-@@ -923,12 +992,49 @@ Start hostStart(IOService *self, int vbus, int orientation)
+@@ -923,12 +1025,49 @@ Start hostStart(IOService *self, int vbus, int orientation)
    }
    const bool lent = handoffCoreFree(true, st);
    const char *failure = lent ? nullptr : handoffStateName(st);
@@ -546,14 +1256,14 @@ index 60bdfbf..bc987e6 100644
 -    failure = liveUp(gLive, orientation);
 +    // Short-edge (port 2) is USB 2.0 only: pass orientation = -1 so long-edge QMP combo PHY stays free for 4-lane DP.
 +    failure = liveUp(gLive, targetPort == 2 ? -1 : orientation);
-   }
--  if (!failure) return Start::host;
--  const char *role = giveBack() ? "device" : "no role";
++  }
 +  if (!failure) {
 +    gActiveHostPort = targetPort;
 +    gDeviceReclaimPending = false;
 +    return Start::host;
-+  }
+   }
+-  if (!failure) return Start::host;
+-  const char *role = giveBack() ? "device" : "no role";
 +  if (lent && muxSupported && (gMuxHigh || gMuxRouteUnconfirmed || targetPort == 2 || gActiveDevicePort != 1)) {
 +    const bool rbOk = setHsMuxLevel(gHal, erhaiusb::hsMuxGpio, false);
 +    if (rbOk) {
@@ -580,7 +1290,7 @@ index 60bdfbf..bc987e6 100644
    note("host session %u FAILED: %s; %s", gLive.sessions, failure, role);
    publishLoan(self, "failed", role);
    // Never lent: Sm8750Dwc3 itself had failed, which the return has just repaired.
-@@ -938,12 +1044,99 @@ Start hostStart(IOService *self, int vbus, int orientation)
+@@ -938,12 +1077,99 @@ Start hostStart(IOService *self, int vbus, int orientation)
  bool hostStop(IOService *self, const char *end)
  {
    liveDown(gLive);
@@ -682,7 +1392,7 @@ index 60bdfbf..bc987e6 100644
  // The plug's side for USB 3's two lanes: 0, 1, or -1 when a display has all four or nobody knows. The firmware tells it with an
  // alternate mode only; the PMIC's pin says it for any plug.
  int usb3Orientation(const PortPins &pins)
-@@ -954,6 +1147,37 @@ int usb3Orientation(const PortPins &pins)
+@@ -954,6 +1180,37 @@ int usb3Orientation(const PortPins &pins)
    return int(load(sm8750hw::kTlmm + 0x1000ull * unsigned(erhaiusb::orientationGpio) + 4) & 1);
  }
  
@@ -720,7 +1430,7 @@ index 60bdfbf..bc987e6 100644
  // What the port's facts say, in the log and the registry when it changed.
  void portLine(IOService *self, const sm8750ucsi::ConnectorStatus *s, const PortPins &pins, bool hosting)
  {
-@@ -963,8 +1187,10 @@ void portLine(IOService *self, const sm8750ucsi::ConnectorStatus *s, const PortP
+@@ -963,8 +1220,10 @@ void portLine(IOService *self, const sm8750ucsi::ConnectorStatus *s, const PortP
    char line[sizeof last], partner[96] = "status not known", display[48] = "";
    if (s && !s->connected) strlcpy(partner, "empty", sizeof partner);
    else if (s)
@@ -733,12 +1443,17 @@ index 60bdfbf..bc987e6 100644
    if (pins.now.pin) snprintf(display, sizeof display, ", DisplayPort pin %c%s", '@' + (pins.now.pin & 7), pins.hpd ? ", HPD" : "");
    snprintf(line, sizeof line, "%s; pins: %s%s%s; controller: %s", partner, muxName(pins.now.mux),
             pins.now.orientation == 0 ? ", normal" : pins.now.orientation == 1 ? ", reverse" : "", display,
-@@ -983,7 +1209,25 @@ void portThread(IOService *self)
+@@ -983,7 +1242,30 @@ void portThread(IOService *self)
    sm8750_usbc_wake_attach(usbcWake, nullptr);
    // Resolved while the gadget still runs: a missing class must never cost it.
    const bool hostable = controllerClassPresent();
 -  PortSession session;
 +  const bool muxSupported = erhaiusb::hsMuxGpio >= 0;
++  DeviceSs device;
++  DeviceOps deviceOps;
++  uint32_t ssMode = 0;
++  if (muxSupported) PE_parse_boot_argn("elden-usb3-device", &ssMode, sizeof ssMode);
++  if (ssMode > 3) ssMode = 0;
 +  uint32_t bootMux = 0;
 +  PE_parse_boot_argn("sm8750-usbhost-mux", &bootMux, sizeof bootMux);
 +  if (bootMux > 2) bootMux = 0;
@@ -760,7 +1475,7 @@ index 60bdfbf..bc987e6 100644
    for (;;) {
      const uint32_t seen = gPort.wake.now();
      __atomic_store_n(&gPort.stale, false, __ATOMIC_RELEASE);
-@@ -991,6 +1235,8 @@ void portThread(IOService *self)
+@@ -991,9 +1273,21 @@ void portThread(IOService *self)
      const bool asleep = gPort.asleep, sleeping = gPort.sleepPending;
      gPort.sleepPending = false;
      IOSimpleLockUnlock(gPort.lock);
@@ -769,7 +1484,20 @@ index 60bdfbf..bc987e6 100644
  
      const PortPins pins = portSwitch();
      const Sm8750PortDisplay shown = pins.display(!asleep);
-@@ -1002,28 +1248,157 @@ void portThread(IOService *self)
++    // Release before display arbitration and before acknowledging a sleep to our power parent.
++    if (ssMode && (asleep || sleeping || device.recovering || device.conflicts(pins.now))) {
++      if (!device.change(deviceOps, -1)) {
++        device.recovering = true;
++        if (!asleep) {
++          portWait(seen, nowMs() + 250);
++          continue;
++        }
++      }
++    }
+     // A display on lanes a USB 3 session has, or on the other side of the plug: the session ends first, and begins again without them.
+     if (gLive.usb3 && shown.awake && shown.lanes && !gPhy.fits(shown.lanes == 4, shown.orientation == 1)) {
+       session.done(PortSession::Step::stop, hostStop(self, "the display's lanes"));
+@@ -1002,28 +1296,182 @@ void portThread(IOService *self)
      if (const auto display = __atomic_load_n(&gPort.display, __ATOMIC_ACQUIRE)) display(gPort.displayContext, &shown);
      if (sleeping) {
        session.barred = false;   // a start that failed on the way to sleep says nothing about the connection
@@ -823,7 +1551,8 @@ index 60bdfbf..bc987e6 100644
 +        routeObs(observed2);
 +        const erhaipower::UsbcPort *usbc2 = erhaipower::UsbcPort::findPort(2);
 +        presence2 = usbc2 ? usbc2->read() : sm8750_usbc_other_presence();
-+      }
+       }
+-      portLine(self, status, pins, session.hosting);
 +
 +      if (!muxSupported) {
 +        const PortSession::Step step = hostable ? session.step(status, usbc ? &presence : nullptr, now) : PortSession::Step::none;
@@ -855,6 +1584,20 @@ index 60bdfbf..bc987e6 100644
 +          note("hs-mux: target port %u %s (%s)", newMux.port, newMux.wantHost ? "host" : "device", newMux.why);
 +        }
 +        muxDec = newMux;
++        auto canUseSs = [&] {
++          return !session.hosting && !session2.hosting && !shown.lanes && gLive.returned &&
++                 deviceRouteReady(muxDec, gActiveDevicePort, gMuxHigh,
++                                  muxResyncPending || gMuxRouteUnconfirmed, gDeviceReclaimPending);
++        };
++        if (ssMode) {
++          if (session.ended) device.barred = false;
++          // Leave SS before lending to xHCI or changing GPIO 29, including the debounce window.
++          if ((session.ended || !canUseSs()) && !device.change(deviceOps, -1)) {
++            portWait(seen, nowMs() + 250);
++            continue;
++          }
++          if (sm8750_port_stale()) continue;
++        }
 +        if (session.hosting) {
 +          if (step1 == PortSession::Step::stop || !muxDec.wantHost || muxDec.port != 1) {
 +            session.done(PortSession::Step::stop, hostStop(self, session.ended ? "unplug" : "mux/role"));
@@ -930,8 +1673,18 @@ index 60bdfbf..bc987e6 100644
 +        }
 +        const uint64_t hostDue = muxDec.deadline(session, session2);
 +        if (hostDue && (!nextDeadline || hostDue < nextDeadline)) nextDeadline = hostDue;
-       }
--      portLine(self, status, pins, session.hosting);
++        // Only attempt SS after wake resync, any route switch and the ordinary
++        // reclaim have completed. A transient UCSI refresh keeps a live session.
++        if (ssMode && canUseSs() && !sm8750_port_stale()) {
++          device.verify(deviceOps, nowMs());
++          const int side = status ? deviceSide(ssMode, pins.now, status) : device.side;
++          if (!device.change(deviceOps, side)) {
++            portWait(seen, nowMs() + 250);
++            continue;
++          }
++        }
++        nextDeadline = device.deadline(nextDeadline);
++      }
 +
 +      const bool anyHosting = session.hosting || session2.hosting;
 +      publishRoleAndMux(self, status2, anyHosting, policy, muxDec);
@@ -939,7 +1692,7 @@ index 60bdfbf..bc987e6 100644
      }
  
      // The start of an attached device, sampled for the trace.
-@@ -1031,7 +1406,7 @@ void portThread(IOService *self)
+@@ -1031,7 +1479,7 @@ void portThread(IOService *self)
        traceSample(gLive.x);
        gPort.wake.wait(seen, 20);
      }
@@ -948,7 +1701,7 @@ index 60bdfbf..bc987e6 100644
    }
  }
  
-@@ -1047,6 +1422,7 @@ class Sm8750UsbHost : public IOService {
+@@ -1047,6 +1495,7 @@ class Sm8750UsbHost : public IOService {
    IOService *probe(IOService *provider, SInt32 *score) override;
    bool start(IOService *provider) override;
    IOReturn setPowerState(unsigned long state, IOService *device) override;
@@ -956,7 +1709,7 @@ index 60bdfbf..bc987e6 100644
    IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                  void *param4) override;
  };
-@@ -1074,6 +1450,29 @@ bool sm8750_port_phy(bool on, uint8_t lanes, uint8_t orientation)
+@@ -1074,6 +1523,29 @@ bool sm8750_port_phy(bool on, uint8_t lanes, uint8_t orientation)
  // macOS runs the halt/restart actions at the shutdown's paging-off stage and again at the restart (IOPMrootDomain.cpp,
  // handlePlatformHaltRestart); the panic actions only from the panic flow (IOPlatformExpert.cpp, PEHaltRestartInternal's panic
  // types), and a restart that a panic began skips the halt actions, so both bits set is a panic after an orderly restart began.
@@ -1157,13 +1910,14 @@ index eb2e6a5..deff6ce 100644
  }
 diff --git a/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp b/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp
 new file mode 100644
-index 0000000..49a8007
+index 0000000..d36112d
 --- /dev/null
 +++ b/drivers/soc/usb/host/Sm8750UsbHost/tests/mux_host.cpp
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,469 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +// Host unit tests for EldenUsbMux.h (TLMM GPIO 29 glitch-free select + dual-port UCSI arbitration + Pitfall #69).
 +#include "EldenUsbMux.h"
++#include "EldenDeviceSs.h"
 +#include <cassert>
 +#include <cstdio>
 +#include <vector>
@@ -1459,11 +2213,168 @@ index 0000000..49a8007
 +  assert(!handoffNeedsReclaimRecovery(0u));  // kHoOff
 +}
 +
++void testDeviceSsRoute()
++{
++  const MuxPortSnapshot pc{true, false, false, kPartnerDfp, kPartnerFlagUsb, kModeDefault};
++  const auto shortDev = decideMuxTarget(MuxPolicy::ShortPrefer, true, pc, pc);
++  const auto longDev = decideMuxTarget(MuxPolicy::Auto, true, pc, pc);
++  assert(!deviceRouteReady(shortDev, 1, false, false, false));  // still low during short-edge debounce
++  assert(!deviceRouteReady(shortDev, 2, true, false, false));
++  assert(!deviceRouteReady(longDev, 2, false, false, false));   // returning to long edge
++  assert(!deviceRouteReady(longDev, 1, true, false, false));
++  assert(!deviceRouteReady(longDev, 1, false, true, false));    // wake/readback pending
++  assert(!deviceRouteReady(longDev, 1, false, false, true));    // DWC3 reclaim pending
++  assert(!deviceRouteReady({1, true, "host"}, 1, false, false, false));
++  assert(deviceRouteReady(longDev, 1, false, false, false));
++
++  // Short-edge debounce, retry or host deadlines must not be overwritten by SS.
++  DeviceSs d;
++  assert(d.deadline(310) == 310 && !d.deadline(0));
++  d.verifyAt = 6000;
++  assert(d.deadline(310) == 310 && d.deadline(9000) == 6000 && d.deadline(0) == 6000);
++}
++
++void testDeviceSs()
++{
++  using namespace sm8750usb;
++  PortNotification pins;
++  ConnectorStatus pc;
++  pc.connected = true;
++  pc.partnerFlags = kPartnerFlagUsb;
++  pc.partnerType = kPartnerDfp;
++  assert(deviceSide(1, pins, &pc) == -1);
++  assert(deviceSide(2, pins, &pc) == 0 && deviceSide(3, pins, &pc) == 1);
++  pins.mux = kMuxUsb3;
++  pins.orientation = 1;
++  assert(deviceSide(1, pins, &pc) == 1 && deviceSide(2, pins, &pc) == 1);
++  assert(deviceSide(0, pins, &pc) == -1 && deviceSide(4, pins, &pc) == -1);
++  assert(deviceSide(1, pins, nullptr) == -1);
++  pc.provider = true;
++  assert(deviceSide(1, pins, &pc) == -1);
++  pc.provider = false;
++  pc.partnerFlags = 0;
++  assert(deviceSide(1, pins, &pc) == -1);
++  pc.partnerFlags = kPartnerFlagUsb;
++  pc.partnerType = kPartnerUfp;
++  assert(deviceSide(1, pins, &pc) == -1);
++  pc.partnerType = kPartnerDfp;
++  for (auto mux : {kMuxDp4, kMuxUsb3Dp, kMuxTunnel}) {
++    pins.mux = mux;
++    assert(deviceSide(2, pins, &pc) == -1);
++  }
++
++  struct Ops {
++    uint32_t release = kHoReleased, reclaim = kHoDevice, ss = kHoDevice;
++    bool ready = true, clock = true, seen = false;
++    uint64_t now() { return 1000; }
++    bool configured() { return seen; }
++    unsigned starts = 0, stops = 0, hsRequests = 0, ssRequests = 0, pipes = 0;
++    unsigned cancelAt = 0;  // stale after release, PHY or PIPE
++    bool stale() { return cancelAt && cancelAt == 1 + starts + pipes; }
++    uint32_t ask(uint32_t request, unsigned) {
++      if (request == kAskReclaim) { ++hsRequests; return reclaim; }
++      if (request == kAskReclaimSs) { ++ssRequests; return ss; }
++      return release;
++    }
++    bool start(int) { assert(!stale()); ++starts; return ready; }
++    void stop() { ++stops; }
++    bool pipe() { assert(!stale()); ++pipes; return clock; }
++  } ops;
++  DeviceSs d;
++  assert(d.change(ops, 1) && d.side == 1 && ops.ssRequests == 1);
++  assert(d.change(ops, 1) && ops.starts == 1);
++  assert(d.conflicts(pins));  // tunnel
++  pins.mux = kMuxUsb3;
++  pins.orientation = 0xff;
++  assert(!d.conflicts(pins) && deviceSide(3, pins, &pc) == d.side);
++  pins.orientation = 0;
++  assert(d.conflicts(pins));
++  d.verify(ops, 5999);
++  assert(!d.barred && d.verifyAt == 6000);
++  ops.seen = true;
++  d.verify(ops, 6000);
++  assert(!d.barred && !d.verifyAt);
++  ops.reclaim = kHoReclaiming;
++  assert(!d.change(ops, -1) && ops.stops == 0);
++  ops.reclaim = kHoDevice;
++  assert(d.change(ops, -1) && ops.stops == 1);
++  ops.release = kHoOff;
++  assert(d.change(ops, 0) && ops.starts == 1);
++  ops.release = kHoUnsafe;
++  assert(d.change(ops, 0) && d.barred && ops.starts == 1);
++  d = {};
++  ops.release = kHoReleased;
++  ops.ready = false;
++  assert(d.change(ops, 0) && d.barred && d.side == -1);
++  assert(d.change(ops, 0) && ops.starts == 2);
++  d = {};
++  ops = {};
++  assert(d.change(ops, 1));
++  d.verify(ops, 6000);
++  assert(d.barred && d.change(ops, 1) && ops.stops == 1 && d.side == -1);
++  assert(d.change(ops, 1) && ops.starts == 1);
++  assert(!d.conflicts(pins));   // already back on UTMI
++  for (bool clock : {false, true}) {
++    d = {};
++    ops = {};
++    ops.clock = clock;
++    ops.ss = kHoReclaiming;
++    assert(!d.change(ops, 0) && d.recovering && ops.stops == 0);
++    assert(ops.ssRequests == unsigned(clock));
++    ops.release = kHoReclaiming;
++    assert(!d.change(ops, -1) && ops.stops == 0);
++    ops.release = kHoReleased;
++    assert(d.change(ops, -1) && ops.stops == 1 && ops.hsRequests == 1 && d.barred);
++    assert(d.change(ops, 1) && ops.starts == 1);  // genuine PIPE failure or timed-out SS reclaim
++  }
++
++  for (unsigned point : {1u, 2u, 3u, 4u}) {
++    // Sleep can race the confirmed release, PHY, PIPE or the DWC3 wake check.
++    // A wake with unchanged UCSI status and detach count must not need a replug.
++    d = {};
++    ops = {};
++    PortSession session;
++    uint32_t presence = 0;
++    session.step(&pc, &presence, 0);
++    assert(session.connected && !session.ended);
++    ops.cancelAt = point;
++    if (point == 4) ops.ss = kHoReleased;  // asleep, reclaim not accepted
++    assert(d.change(ops, 0));
++    assert(!d.barred && !d.recovering && d.side == -1 && !d.verifyAt);
++    assert(ops.hsRequests == 1 && ops.ssRequests == unsigned(point == 4));
++    assert(ops.starts == unsigned(point >= 2) && ops.stops == ops.starts);
++    assert(ops.pipes == unsigned(point >= 3));
++    ops.cancelAt = 0;
++    ops.ss = kHoDevice;
++    session.step(&pc, &presence, 12000);
++    assert(!session.ended);
++    assert(d.change(ops, 0) && d.side == 0 && !d.barred && d.verifyAt);
++  }
++
++  // A delayed UTMI reclaim still owns the PHY until DWC3 confirms recovery.
++  {
++    d = {};
++    ops = {};
++    ops.cancelAt = 2;
++    ops.reclaim = kHoReclaiming;
++    assert(!d.change(ops, 0) && d.recovering && !d.barred && !ops.stops);
++    ops.release = kHoReclaiming;
++    assert(!d.change(ops, -1) && !ops.stops && !ops.ssRequests);
++    ops.release = kHoReleased;
++    ops.reclaim = kHoDevice;
++    assert(d.change(ops, -1) && ops.stops == 1 && !d.barred && !d.recovering);
++    ops.cancelAt = 0;
++    assert(d.change(ops, 0) && d.side == 0 && ops.ssRequests == 1);
++  }
++}
++
 +}  // namespace
 +
 +int main()
 +{
 +  testTlmmGpio29Sequence();
++  testDeviceSs();
++  testDeviceSsRoute();
 +  testArbitrationPolicies();
 +  testDisplayPortAndMouse();
 +  testPitfall69UcsiDecode();

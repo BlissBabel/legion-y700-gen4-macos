@@ -173,6 +173,8 @@ Audited `Sm8750XhciHost.cpp`, `Sm8750XhciHost.json`, `Sm8750UsbHostStackA2.json`
 There are **two** complementary paths depending on whether the target computer is booted with an OS or bare-metal/headless:
 
 #### Path 1: Direct USB-C Cable (Zero Dongle, Zero Wi-Fi — Using Y700's Existing `en1` CDC-NCM Link)
+An earlier build of the [experimental SuperSpeed device path](USB3_DEVICE.zh.md) reached 5 Gb/s on TB322FC with mode 2 and one cable orientation (experiment #226). It remains opt-in. The following describes the default configuration.
+
 When plugged into a Mac, Linux, or Windows PC via a plain USB-C cable (long-edge port), the PC is DFP/Host and Y700 remains in **`Sm8750Dwc3` Device mode** (VID `0x1209`, PID `0x0001`, 480 Mbps High-Speed). This exposes `DBG1`, `DBG3`, and a full-duplex **CDC-NCM 1.0 point-to-point Ethernet link** (`MTU 1500`, `sm8750-usb-net=1`, `sm8750-usb-net-txflow=1`):
 - **Tablet interface**: `en1` (fixed locally-administered MAC `02:50:49:41:4e:02`, EUI-64 link-local `fe80::50:49ff:fe41:4e02`).
 - **Remote PC interface**: fixed locally-administered MAC `02:50:49:41:4e:03` (EUI-64 link-local `fe80::50:49ff:fe41:4e03` when EUI-64 is active).

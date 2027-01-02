@@ -162,6 +162,57 @@ class TestEldenSafetyGates(unittest.TestCase):
             wrong = dict(fw, cdsp_user_shell_sha256="00"*32)
             self.assertTrue(vr.check_cdsp_shell_pin(marker+pin, wrong))
 
+    def test_usb3_device_is_opt_in_and_requires_paired_drivers(self) -> None:
+        self.assertEqual(vr.check_boot_arg_keys(["elden-usb3-device=1"]), [])
+        self.assertTrue(vr.check_boot_arg_keys(["elden-usb3-device"]))
+        self.assertTrue(vr.check_boot_arg_keys(["elden-usb3-devcie=1"]))
+        for profile in self.cfg["profiles"].values():
+            self.assertFalse(any(a.startswith("elden-usb3-device=") for a in profile.get("extra_boot_args", [])))
+        prof = self.cfg["profiles"]["gpu_touch_wifi_usb_v017_dpuflip"]
+        args = {k: [v] for k, sep, v in (a.partition("=") for a in prof["extra_boot_args"]) if sep}
+        drivers = set(prof["required_bundle_ids"])
+        self.assertEqual(vr.check_usb3_device_args(args, set(), b""), [])
+        self.assertEqual(vr.check_usb3_device_args({"elden-usb3-device": ["0"]}, set(), b""), [])
+        markers = b"takeover: PIPE clock selection mismatch".ljust(80, b"\0") + b"USB 3 device: returned to UTMI"
+        for mode in ("1", "2", "3"):
+            args["elden-usb3-device"] = [mode]
+            self.assertEqual(vr.check_usb3_device_args(args, drivers, markers), [])
+        for key, bad in (("elden-usb3-device", ["4"]), ("elden-usb3-device", ["0", "1"]),
+                         ("sm8750-usb-utmi", ["0"]), ("sm8750-usb-handoff", []),
+                         ("sm8750-usb-net-fifo", ["0"]), ("sm8750-usb-cold-steps", ["0x17"]),
+                         ("sm8750-usbhost", ["0"]), ("sm8750-usb-smmu", ["1"])):
+            self.assertTrue(vr.check_usb3_device_args({**args, key: bad}, drivers, markers), key)
+        for name in ("Sm8750Dwc3", "Sm8750UsbHost"):
+            self.assertTrue(vr.check_usb3_device_args(args, drivers - {f"org.erhai.driver.{name}"}, markers))
+        for stale in (markers[:80], markers[80:]):
+            self.assertTrue(vr.check_usb3_device_args(args, drivers, stale))
+
+    def test_usb3_requires_both_drivers_in_the_linked_kernel(self) -> None:
+        import struct
+
+        profile = "gpu_touch_wifi_usb_v017_dpuflip"
+        gadget = b"takeover: PIPE clock selection mismatch"
+        host = b"USB 3 device: returned to UTMI"
+        body = build_synthetic_boot_bin(self.cfg, profile, extra_blobs=[
+            b"EldenDpFsa4480:\0sm8750-backlight\0sm8750-touch\0", gadget + b"\0", host + b"\0",
+        ]).replace(b"sm8750-usb=2", b"sm8750-usb=2 elden-usb3-device=1", 1)
+        # A single MH_FILESET segment followed by a separate non-kernel payload.
+        size = 32 + 72 + len(body)
+        header = struct.pack("<8I", 0xFEEDFACF, 0x100000C, 0, 12, 1, 72, 0, 0)
+        segment = struct.pack("<II16s4Q4I", 0x19, 72, b"__TEXT", 0, size, 0, size, 5, 5, 0, 0)
+        with tempfile.TemporaryDirectory() as td:
+            boot = Path(td) / "BOOT.BIN"
+            boot.write_bytes(header + segment + body)
+            self.assertEqual(vr.check_boot_bin(boot, self.cfg, profile)[0], [])
+            for driver, marker in (("Sm8750Dwc3", gadget), ("Sm8750UsbHost", host)):
+                for field in (marker, f"org.erhai.driver.{driver}".encode("ascii")):
+                    with self.subTest(driver=driver, field=field):
+                        self.assertIn(field, body)
+                        kernel = body.replace(field, bytes(len(field)))
+                        boot.write_bytes(header + segment + kernel + field + b"\0")
+                        errors, _, _ = vr.check_boot_bin(boot, self.cfg, profile)
+                        self.assertIn(f"elden-usb3-device requires a rebuilt {driver}", errors)
+
     def test_qdl_xml_templates_pass(self) -> None:
         errs, progs = vr.check_qdl_xml(REPO_ROOT / "templates/qdl/flash_esp.xml", self.cfg, allow_boot_a=False)
         self.assertEqual(errs, [])
