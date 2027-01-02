@@ -563,11 +563,12 @@ def build_qemu_ui_smoke_frames() -> list[tuple[str, dict, str]]:
         ("10_progress.ppm", {
             "screen": "progress", "status": status_online, "mode": "install", "sharing": True,
             "percent": 42, "stage_pct": 60, "eta_s": 420,
+            "mirror": "GitHub 直连", "automatic": True,
             "detail": "正在下载并校验预构建组件 (60%)",
             "steps": [
                 {"id": "check", "state": "done"},
-                {"id": "partition", "state": "done"},
                 {"id": "download", "state": "active"},
+                {"id": "partition", "state": "pending"},
                 {"id": "assemble", "state": "pending"},
                 {"id": "boot", "state": "pending"},
             ],
@@ -639,6 +640,10 @@ def run_qemu_ui_smoke(
             f"QEMU UI --version stamp mismatch: expected {expected_ui_src_sha256}, got {ver_out!r}"
         )
 
+    mirror_buttons = {
+        "自动": "auto", "官网": "official", "GitHub": "direct",
+        "gh-proxy.org": "ghproxy_org", "wget.la": "wget_la", "hk.gh-proxy.org": "hk_ghproxy",
+    }
     ui_script_lines: list[str] = []
     for fname, payload, expected_label in frames:
         ui_script_lines.append(json.dumps(payload, ensure_ascii=False))
@@ -647,6 +652,10 @@ def run_qemu_ui_smoke(
         # (prevents build_unknown_screen() amber fallback from masking a missing screen handler).
         if expected_label:
             ui_script_lines.append(json.dumps({"tap": expected_label}, ensure_ascii=False))
+        if payload.get("mirror"):
+            # LVGL hit-tests the label centers, so hidden or overlapping controls cannot pass by name alone.
+            for label in mirror_buttons:
+                ui_script_lines.append(json.dumps({"tap": label}, ensure_ascii=False))
     ui_script = "\n".join(ui_script_lines) + "\n"
 
     p = subprocess.run(
@@ -660,6 +669,10 @@ def run_qemu_ui_smoke(
     )
     if p.returncode != 0:
         raise RuntimeError(f"QEMU UI smoke failed: rc={p.returncode}\n{(p.stdout + p.stderr)[-800:]}")
+    actions = [json.loads(line) for line in p.stdout.splitlines()]
+    expected_actions = [{"action": "mirror", "value": value} for value in mirror_buttons.values()]
+    if actions != expected_actions:
+        raise RuntimeError(f"QEMU mirror taps: expected {expected_actions}, got {actions}")
 
     emitted: list[str] = []
     for fname, _payload, _expected_label in frames:

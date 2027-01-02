@@ -2590,3 +2590,19 @@ guards = [
   "tools/EldenDesktopExtras/tests/gestures.test.cjs::token:Dock restores the prior auto-hide preference",
   "tools/EldenDesktopExtras/tablet.js::token:dock.setActive(false)",
 ]
+
+[[pitfalls]]
+id = 185
+workspace_ids = []
+severity = "P1"
+subsystem = "installer_auto_mirror"
+enforcement = "automated_guard"
+summary = "Pin automatic downloads to the GitHub release checksums even if a faster mirror serves an older copy of the same tag. Keep upstream Git off the asset-only mirror, retry slow routes after other sources fail and bound probe time at CLI exit."
+guards = [
+  "test_elden_wizard.py::test_auto_upstream_falls_back_to_archive_only_on_network_failure",
+  "test_elden_wizard.py::test_probe_timeout_does_not_block_cli_exit",
+  "test_elden_wizard.py::test_auto_prebuilt_pins_github_checksums_across_boot_macos_and_linux",
+  "test_elden_wizard.py::test_auto_same_tag_installer_rejects_stale_mirror_digest",
+  "test_on_device_installer.py::test_only_slow_official_route_completes_for_wizard_and_tablet",
+  "scripts/builder/elden-installer-build.py::token:QEMU mirror taps",
+]

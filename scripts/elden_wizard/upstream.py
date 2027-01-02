@@ -150,7 +150,16 @@ def ensure_patched_upstream(state: WizardState, *, dry_run: bool = False, prefer
         with tempfile.TemporaryDirectory(dir=cache, prefix=".prepare-") as tmp:
             staged = Path(tmp) / "source"
             if use_git:
-                _prepare_upstream_via_git(state, staged, series, local_git)
+                try:
+                    _prepare_upstream_via_git(state, staged, series, local_git)
+                except subprocess.CalledProcessError as exc:
+                    # A working download mirror may not implement Git smart HTTP.
+                    # Only remote clone/fetch errors can use the archive fallback.
+                    if state.mirror_mode != "auto" or _upstream_url(state, UPSTREAM_GIT_URL) not in exc.cmd:
+                        raise
+                    print("  Git 线路不可用，改用同一版本的上游源码压缩包。")
+                    staged = Path(tmp) / "archive"
+                    _prepare_upstream_via_tarball(state, staged, series, download)
             else:
                 _prepare_upstream_via_tarball(state, staged, series, download)
             dst_board = staged / "boards/elden"
