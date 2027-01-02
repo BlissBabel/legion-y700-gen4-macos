@@ -239,6 +239,7 @@ static lv_timer_t *done_timer;
 static uint32_t hold_start;
 static int hold_fired;
 static lv_obj_t *hold_fill, *hold_label;
+static lv_obj_t *pg_sources, *pg_source;
 static lv_obj_t *pg_pct, *pg_eta, *pg_bar, *pg_stage_bar, *pg_detail, *pg_steps;
 
 static const char *jstr(const cJSON *o, const char *k)
@@ -1276,6 +1277,11 @@ static void fill_steps(const cJSON *m)
     }
 }
 
+static void on_mirror(lv_event_t *e)
+{
+    send_action("mirror", "value", lv_event_get_user_data(e), NULL, NULL);
+}
+
 static void update_progress(const cJSON *m)
 {
     char a[256];
@@ -1288,6 +1294,16 @@ static void update_progress(const cJSON *m)
     else if (eta < 60) snprintf(a, sizeof a, "%s", T(S_ETA_LESS));
     else snprintf(a, sizeof a, T(S_ETA_MIN), (int)((eta + 59) / 60));
     lv_label_set_text(pg_eta, a);
+
+    const char *source = jstr(m, "mirror");
+    if (source) {
+        lv_obj_set_hidden(pg_sources, false);
+        snprintf(a, sizeof a, "%s · %s", jbool(m, "automatic")
+            ? (lang ? "Auto" : "自动择优") : (lang ? "Manual" : "手动选源"), source);
+        lv_label_set_text(pg_source, a);
+    } else {
+        lv_obj_set_hidden(pg_sources, true);
+    }
 
     int spct = (int)jnum(m, "stage_pct", -1);
     const char *det = jstr(m, "detail");
@@ -1347,6 +1363,16 @@ static void build_progress(const cJSON *m)
     lv_obj_set_style_bg_opa(pg_stage_bar, LV_OPA_COVER, 0);
     lv_obj_set_style_bg_color(pg_stage_bar, lv_color_hex(C_GREEN), LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(pg_stage_bar, LV_OPA_COVER, LV_PART_INDICATOR);
+
+    pg_sources = stack(left, LV_FLEX_FLOW_COLUMN, 14);
+    pg_source = text(pg_sources, "", F_BODY, C_FG, 1260);
+    lv_obj_t *sources = stack(pg_sources, LV_FLEX_FLOW_ROW, 12);
+    button(sources, 150, 96, lang ? "Auto" : "自动", 3, on_mirror, "auto");
+    button(sources, 174, 96, lang ? "Elden" : "官网", 3, on_mirror, "official");
+    button(sources, 190, 96, "GitHub", 3, on_mirror, "direct");
+    button(sources, 260, 96, "gh-proxy.org", 3, on_mirror, "ghproxy_org");
+    button(sources, 188, 96, "wget.la", 3, on_mirror, "wget_la");
+    button(sources, 288, 96, "hk.gh-proxy.org", 3, on_mirror, "hk_ghproxy");
 
     lv_obj_t *hint = box(left, 0, 0, 1320, LV_SIZE_CONTENT, C_CARD, C_AMBER, 2, 22);
     lv_obj_set_style_pad_all(hint, 28, 0);

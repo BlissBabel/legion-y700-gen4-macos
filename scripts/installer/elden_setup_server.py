@@ -216,6 +216,7 @@ class EldenSetupServer:
         self.wifi_ssid: str = ""
         self.wifi_ip: str = ""
         self.wifi_standalone: bool = False
+        self.mirrors = None
         self.worker: threading.Thread | None = None
         self.net_worker: threading.Thread | None = None
         self._net_lock = threading.Lock()
@@ -320,6 +321,14 @@ class EldenSetupServer:
                 self._refresh_welcome()
                 return
 
+    def _probe_mirrors(self):
+        base = str(self.release.get("assets", "")).rstrip("/")
+        self.mirrors = None
+        if (ti._parse_official_release_asset(base + "/elden-prebuilt-boot.tar.zst")
+                and not any(os.environ.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"))):
+            self.mirrors = ti.MirrorSession(base)
+            self.mirrors.probe()
+
     def _prewarm_wifi(self) -> None:
         self._refresh_net_status_quick()
         if self.wifi_ip:
@@ -327,6 +336,7 @@ class EldenSetupServer:
                 self.clock_sync_fn(force=False)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 _log_warn("prewarm clock sync", exc)
+            self._probe_mirrors()
         self._do_scan()
         if self.wifi_ip:
             self._refresh_welcome()
@@ -506,6 +516,7 @@ class EldenSetupServer:
                         cur = self.current() or {}
                         if cur.get("screen") != "wifi" or cur.get("connecting") != ssid:
                             return
+                        self._probe_mirrors()
                         if self.wifi_standalone:
                             self.send(self._wifi_msg())
                         else:
@@ -631,6 +642,9 @@ class EldenSetupServer:
                 "eta_s": eta_s,
                 "steps": st_list,
             }
+            if last_step[0] == "download" and self.mirrors and self.mirrors.active is not None:
+                msg["mirror"] = ti._mirror_label(self.mirrors.active + self.mirrors.base, self.mirrors.base)
+                msg["automatic"] = self.mirrors.manual is None
             if stage_pct >= 0:
                 msg["stage_pct"] = max(0, min(100, int(stage_pct)))
             if detail:
@@ -666,6 +680,7 @@ class EldenSetupServer:
                     self.report = None
             cfg = engine.EngineConfig(
                 install_receipt=receipt,
+                mirrors=self.mirrors,
                 mode=self.mode or "install",
                 layout=self.layout or "android-macos",
                 android_gib=a_gib,
@@ -727,6 +742,12 @@ class EldenSetupServer:
         if not kind:
             return
         with self.lock:
+            if kind == "mirror":
+                value = action.get("value")
+                if (self.worker and self.worker.is_alive() and self.mirrors and self.mirrors.active is not None
+                        and isinstance(value, str) and (value == "auto" or value in ti.MIRRORS)):
+                    self.mirrors.manual = ti.MIRRORS.get(value)
+                return
             if kind == "diagnostic_stop":
                 report = self.report if self.consent else self.pending_report
                 self.consent = False

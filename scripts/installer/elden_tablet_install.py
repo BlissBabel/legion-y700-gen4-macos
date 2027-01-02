@@ -36,6 +36,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -103,12 +104,22 @@ def _parse_official_release_asset(url: str) -> tuple[str, str] | None:
     return None
 
 
+def _fetch_official_manifest(timeout_s, user_agent):
+    req = urllib.request.Request(OFFICIAL_MIRROR_INDEX, headers={"User-Agent": user_agent})
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        payload = json.loads(resp.read(4 << 20).decode("utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("releases"), list):
+        raise ValueError("官网镜像清单格式异常")
+    return payload
+
+
 def _resolve_official_mirror_asset(
     raw_url: str,
     expected_sha256: str = "",
     *,
     timeout_s: float = 15.0,
     user_agent: str = "elden-installer/1.0",
+    manifest: dict | None = None,
 ) -> tuple[str, str, int]:
     """Lazily query elden.0v0.live manifest and validate tag, path, size, and SHA-256."""
     global _OFFICIAL_MANIFEST_CACHE
@@ -116,19 +127,15 @@ def _resolve_official_mirror_asset(
     if parsed is None:
         raise ValueError(f"URL is not an official {OFFICIAL_RELEASE_REPO} release asset: {raw_url}")
     want_tag, filename = parsed
-    if _OFFICIAL_MANIFEST_CACHE is None:
-        req = urllib.request.Request(OFFICIAL_MIRROR_INDEX, headers={"User-Agent": user_agent})
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            payload = json.loads(resp.read(4 << 20).decode("utf-8"))
-        releases = payload.get("releases")
-        if not isinstance(releases, list):
-            raise ValueError("官网镜像清单格式异常")
-        _OFFICIAL_MANIFEST_CACHE = payload
+    if manifest is None:
+        if _OFFICIAL_MANIFEST_CACHE is None:
+            _OFFICIAL_MANIFEST_CACHE = _fetch_official_manifest(timeout_s, user_agent)
+        manifest = _OFFICIAL_MANIFEST_CACHE
 
     # The standalone touch installer does not ship the desktop wizard package.
     # Pin explicit tags across channels and never choose a preview for "latest".
     selected = next((
-        row for row in _OFFICIAL_MANIFEST_CACHE["releases"]
+        row for row in manifest["releases"]
         if isinstance(row, dict) and (
             row.get("prerelease", False) is False if want_tag == "latest" else row.get("tag") == want_tag
         )
@@ -285,6 +292,92 @@ def _read_chunk(resp, size: int = DOWNLOAD_READ_CHUNK_BYTES) -> bytes:
     return resp.read(size)
 
 
+# Keep the standalone ramdisk in sync with elden_wizard.tablet_downloads.
+MIRRORS = {
+    "ghproxy_org": GITHUB_MIRROR_PREFIXES[0],
+    "wget_la": GITHUB_MIRROR_PREFIXES[1],
+    "hk_ghproxy": GITHUB_MIRROR_PREFIXES[2],
+    "direct": "",
+    "official": OFFICIAL_MIRROR_SENTINEL,
+}
+PREBUILT_FILES = (
+    "prebuilt-manifest.json",
+    "elden-prebuilt-boot.tar.zst",
+    "elden-prebuilt-kernel.tar.zst",
+    "elden-prebuilt-userland.tar.zst",
+)
+PROBE_SECONDS = 5.0
+
+
+class MirrorSession:
+    """Probe once per Wi-Fi connection. Only the download worker changes active."""
+
+    def __init__(self, base: str):
+        self.base = base.rstrip("/")
+        self.active: str | None = None
+        self.manual: str | None = None
+        self.latencies: dict[str, float] = {}
+        self.ready = threading.Event()
+        self.lock = threading.Lock()
+        self.deadline = 0.0
+        self.remaining = len(MIRRORS)
+
+    def probe(self):
+        self.deadline = time.monotonic() + PROBE_SECONDS
+        for prefix in MIRRORS.values():
+            threading.Thread(target=self._probe_one, args=(prefix,), daemon=True).start()
+
+    def _probe_one(self, prefix):
+        start = time.monotonic()
+        try:
+            if prefix == OFFICIAL_MIRROR_SENTINEL:
+                manifest = _fetch_official_manifest(PROBE_SECONDS, "elden-installer/1.0")
+                for name in ("PREBUILT-SHA256SUMS", *PREBUILT_FILES):
+                    _resolve_official_mirror_asset(f"{self.base}/{name}", manifest=manifest)
+            else:
+                req = urllib.request.Request(prefix + self.base + "/PREBUILT-SHA256SUMS",
+                                             headers={"User-Agent": "elden-installer/1.0"})
+                with urllib.request.urlopen(req, timeout=PROBE_SECONDS) as resp:
+                    body = resp.read(8192)
+                if b"elden-prebuilt-boot.tar.zst" not in body or b"prebuilt-manifest.json" not in body:
+                    return
+            end = time.monotonic()
+            with self.lock:
+                if end <= self.deadline:
+                    self.latencies[prefix] = end - start
+        except (OSError, ValueError, TypeError, AttributeError, http.client.HTTPException):
+            pass  # Probes are advisory. Keep every route available for failover.
+        finally:
+            with self.lock:
+                self.remaining -= 1
+                if not self.remaining:
+                    self.ready.set()
+
+    def fastest(self):
+        self.ready.wait(max(0, self.deadline - time.monotonic()))
+        with self.lock:
+            return min(self.latencies, key=self.latencies.get, default="")
+
+    def ordered(self, raw):
+        first = self.manual
+        if first is None:
+            first = self.active
+        if first is None:
+            first = self.fastest()
+        return [first + raw] + [p + raw for p in MIRRORS.values() if p != first]
+
+    def monitor(self, raw, current, progress):
+        self.active = current.removesuffix(raw)
+
+        def update(done, total):
+            if progress:
+                progress(done, total)
+            if self.manual is not None and self.manual != self.active and (not total or done < total):
+                raise InterruptedError("手动切换下载源")
+
+        return update
+
+
 def _is_resumable_network_error(exc: Exception) -> bool:
     if isinstance(exc, (urllib.error.HTTPError, ValueError, FileNotFoundError)):
         return False
@@ -375,12 +468,7 @@ def parse_prebuilt_sums(sums_path: Path) -> dict[str, str]:
         if len(parts) != 2 or len(parts[0]) != 64:
             raise ValueError(f"Malformed PREBUILT-SHA256SUMS line: {line!r}")
         result[parts[1]] = parts[0].lower()
-    for req in (
-        "elden-prebuilt-boot.tar.zst",
-        "elden-prebuilt-kernel.tar.zst",
-        "elden-prebuilt-userland.tar.zst",
-        "prebuilt-manifest.json",
-    ):
+    for req in PREBUILT_FILES:
         if req not in result:
             raise ValueError(f"PREBUILT-SHA256SUMS missing required entry '{req}'")
     return result
@@ -534,6 +622,7 @@ def download_file_verified(
     validator=None,
     user_agent: str = "elden-installer/1.0",
     status_cb=None,
+    mirrors: MirrorSession | None = None,
 ) -> Path:
     """Stream-download (HTTP/HTTPS with proxy, low-speed failover, Range resume & official mirror fallback) and verify SHA-256."""
     expected = expected_sha256.lower().strip()
@@ -551,12 +640,22 @@ def download_file_verified(
         if src_str.startswith(("http://", "https://")):
             if src_str.startswith("https://") and time.time() < MIN_VALID_CLOCK_EPOCH:
                 sync_system_clock()
-            urls = candidate_download_urls(src_str)
+            urls = mirrors.ordered(src_str) if mirrors else candidate_download_urls(src_str)
+            slow_routes: list[str] = []
+            original_progress = progress_cb
+            idx = -1
             last_err: Exception | None = None
             clock_retried = False
             resumable_part = False
-            for idx, cand_url in enumerate(urls):
-                has_fallback = idx + 1 < len(urls)
+            while urls or slow_routes:
+                idx += 1
+                # Drain slow routes only after normal attempts, without a second low-speed abort.
+                cand_url = (urls or slow_routes).pop(0)
+                if mirrors:
+                    progress_cb = mirrors.monitor(src_str, cand_url, original_progress)
+                    if status_cb:
+                        status_cb(f"正在连接 {_mirror_label(cand_url, src_str)}…")
+                has_fallback = bool(urls)
                 if idx == 0 and has_fallback and cand_url == src_str and _PREFERRED_GITHUB_MIRROR is None:
                     eff_timeout = min(timeout_s, 10.0)
                 elif has_fallback:
@@ -682,7 +781,19 @@ def download_file_verified(
                             resumable_part = False
                             clean_retried = True
                             continue
+                        if mirrors:
+                            manual = mirrors.manual
+                            if manual == mirrors.active:
+                                mirrors.manual = None
+                            elif manual is not None:
+                                # Keep the interrupted route available if the selected one fails.
+                                selected = manual + src_str
+                                urls = [selected, cand_url] + [url for url in urls if url != selected]
+                                if selected in slow_routes:
+                                    slow_routes.remove(selected)
                         if isinstance(exc, DownloadStalledError):
+                            if has_fallback and cand_url not in slow_routes:
+                                slow_routes.append(cand_url)
                             _clear_preferred_if_matches(src_str, cand_url)
                         if _is_resumable_network_error(exc) and expected and part.is_file() and part.stat().st_size > 0:
                             resumable_part = True
@@ -690,10 +801,10 @@ def download_file_verified(
                             part.unlink(missing_ok=True)
                             resumable_part = False
                         break
-                if has_fallback:
+                if urls or slow_routes:
                     if status_cb:
                         status_cb(
-                            f"{_mirror_label(cand_url, src_str)} 过慢或中断，正在切换下一个源 ({idx + 2}/{len(urls)})…"
+                            f"正在从 {_mirror_label(cand_url, src_str)} 切换到 {_mirror_label((urls or slow_routes)[0], src_str)}…"
                         )
                     continue
             assert last_err is not None
@@ -741,6 +852,7 @@ def download_and_verify_prebuilt(
     *,
     allow_remote_sums: bool = True,
     status_cb=None,
+    mirrors: MirrorSession | None = None,
 ) -> dict[str, Path]:
     """Download all 4 Plan A prebuilt artifacts, verify SHA-256s, and pass compliance audit.
 
@@ -757,13 +869,19 @@ def download_and_verify_prebuilt(
     active_sums_path = sums_path
     if is_http and src_str.startswith("https://") and time.time() < MIN_VALID_CLOCK_EPOCH:
         sync_system_clock()
+    if mirrors:
+        if status_cb:
+            status_cb("正在自动测速，检查五条线路的发布清单…")
+        mirrors.active = mirrors.fastest()
     if allow_remote_sums:
         remote_sums_dst = dest_dir / "PREBUILT-SHA256SUMS.remote"
         if is_http:
             sums_raw_url = f"{src_str}/PREBUILT-SHA256SUMS"
             sums_clock_retried = False
             last_sums_err: Exception | None = None
-            for cand_url in candidate_download_urls(sums_raw_url):
+            for cand_url in (mirrors.ordered(sums_raw_url) if mirrors else candidate_download_urls(sums_raw_url)):
+                if mirrors:
+                    mirrors.active = cand_url.removesuffix(sums_raw_url)
                 while True:
                     try:
                         if cand_url.startswith(OFFICIAL_MIRROR_SENTINEL):
@@ -785,6 +903,8 @@ def download_and_verify_prebuilt(
                         active_sums_path = remote_sums_dst
                         break
                     except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+                        if mirrors and mirrors.manual == mirrors.active:
+                            mirrors.manual = None
                         last_sums_err = exc
                         remote_sums_dst.unlink(missing_ok=True)
                         if is_cert_time_error(exc) and not sums_clock_retried:
@@ -808,12 +928,7 @@ def download_and_verify_prebuilt(
                 active_sums_path = local_sums
 
     sums = parse_prebuilt_sums(active_sums_path)
-    order = (
-        "prebuilt-manifest.json",
-        "elden-prebuilt-boot.tar.zst",
-        "elden-prebuilt-kernel.tar.zst",
-        "elden-prebuilt-userland.tar.zst",
-    )
+    order = PREBUILT_FILES
     out_files: dict[str, Path] = {}
 
     for idx, name in enumerate(order):
@@ -829,6 +944,7 @@ def download_and_verify_prebuilt(
             sums[name],
             progress_cb=_file_prog,
             status_cb=status_cb,
+            mirrors=mirrors,
         )
 
     # Cross-check prebuilt-manifest.json archive digests against PREBUILT-SHA256SUMS

@@ -1845,7 +1845,7 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
   <dialog id="dlg-mirror" aria-labelledby="dlg-mirror-title">
     <h3 id="dlg-mirror-title">网络下载加速与镜像设置</h3>
     <p style="margin:0 0 12px; font-size:12.5px; color:var(--text-2);">
-      安装器和预编译包会优先使用所选线路，下载或校验失败时自动换源。自定义、代理和离线模式按你的选择执行。
+      自动模式会在下载前比较官网、GitHub 直连和三个加速源的清单响应时间。也可指定优先线路，下载或校验失败时自动换源。自定义、代理和离线模式按你的选择执行。
     </p>
     <div class="field">
       <label for="sel-mirror-mode">选择下载线路</label>
@@ -3664,6 +3664,10 @@ def render_gui_html(*, session_token: str, release_tag: str) -> str:
           `<div>${{r.ok ? '✅' : '⚠️'}} <b>${{escapeHtml(r.mode)}}</b>：${{r.ok ? `${{r.latency_ms}} ms` : escapeHtml(r.error || '超时')}}</div>`
         ).join('');
         if (res.fastest) {{
+          if ($('sel-mirror-mode').value === 'auto') {{
+            $('probe-status').textContent = `当前最快：${{res.fastest}}（下载时将重新测速）`;
+            return;
+          }}
           $('sel-mirror-mode').value = res.fastest;
           toggleMirrorFields();
           $('probe-status').textContent = `最快源：${{res.fastest}}（点保存生效）`;

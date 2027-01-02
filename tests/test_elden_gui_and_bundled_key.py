@@ -354,6 +354,9 @@ class TestEldenGuiServerAndApi(unittest.TestCase):
         self.assertEqual(code, 200)
         data = json.loads(body)
         self.assertTrue(data["bundled_key"]["sha1_ok"])
+        self.assertEqual(data["state"]["mirror_mode"], "auto")
+        self.assertIn("auto", data["mirrors"])
+        self.assertIn("official", data["mirrors"])
         self.assertIn("ghproxy_org", data["mirrors"])
         self.assertIn("env", data)
 

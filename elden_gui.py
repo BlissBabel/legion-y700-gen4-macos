@@ -535,7 +535,7 @@ class WizardController:
 
     def __init__(self, work_dir: Path) -> None:
         self.work_dir = work_dir.expanduser().resolve()
-        self.state = WizardState.load(self.work_dir)
+        self.state = WizardState.load(self.work_dir, default_mirror="auto")
         self.env = host_tools.detect_host_environment()
         if not self.state.firehose_path:
             fh = host_tools.auto_discover_firehose()
@@ -557,7 +557,7 @@ class WizardController:
             "state": asdict(self.state),
             "bundled_key": get_bundled_aosp_key_status(),
             "status_app_available": toolkit.status_app() is not None,
-            "mirrors": network.MIRROR_PRESETS,
+            "mirrors": network.WIZARD_MIRROR_PRESETS,
             "mirror_label": network.mirror_status_label(self.state),
             "release_tag": network.DEFAULT_RELEASE_TAG,
         }
@@ -701,6 +701,7 @@ class WizardController:
 
     def _run_job_thread(self, job: JobRecord, cfg: dict[str, Any]) -> None:
         dry_run = bool(cfg.get("dry_run", False))
+        token = network.MIRROR_LOG.set(job.log)
         try:
             if job.action == "backup_9008":
                 self._exec_backup_9008(job, cfg, dry_run=dry_run)
@@ -736,6 +737,8 @@ class WizardController:
             job.error = str(exc)
             job.log(f"ERROR: {exc}")
             job.status = "error"
+        finally:
+            network.MIRROR_LOG.reset(token)
 
     def _require_path(self, raw: str, label: str, *, dry_run: bool, is_dir: bool = False) -> Path:
         if not raw:
