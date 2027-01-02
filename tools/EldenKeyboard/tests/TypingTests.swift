@@ -381,6 +381,92 @@ struct TypingTests {
         print("PASS opt-in touch/centered/sidebar/selection styles and customizable toolbars")
     }
 
+    static func checkGripAndRetap() {
+        // Adjustable drag grip defaults match upstream (visible, 30pt height).
+        var gripPrefs = Preferences()
+        precondition(gripPrefs.effectiveShowsGrip && gripPrefs.effectiveGripHeight == 30)
+        let visibleAppKit = CGRect(x: 0, y: 59, width: 762, height: 1128)
+        let panelAppKit = CGRect(x: 8, y: 67, width: 746, height: 376)
+        let defaultGrip = KeyboardGeometry.gripFrame(for: panelAppKit, in: visibleAppKit)
+        precondition(defaultGrip.height == 30 && defaultGrip.minY == panelAppKit.maxY)
+        let slimGrip = KeyboardGeometry.gripFrame(for: panelAppKit, in: visibleAppKit, height: 12)
+        precondition(slimGrip.height == 12 && slimGrip.minY == panelAppKit.maxY)
+        gripPrefs.effectiveGripHeight = 14
+        gripPrefs.effectiveShowsGrip = false
+        let encodedGrip = try! JSONEncoder().encode(gripPrefs)
+        let decodedGrip = try! JSONDecoder().decode(Preferences.self, from: encodedGrip)
+        precondition(!decodedGrip.effectiveShowsGrip && decodedGrip.effectiveGripHeight == 14)
+
+        // Lenient touch reopen tap, explicit cancellation rejection, and compact-container bounds.
+        var reopen = ReopenTap()
+        reopen.start(CGPoint(x: 100, y: 200))
+        reopen.moved(CGPoint(x: 118, y: 210)) // 20.6pt finger roll <= 28pt
+        precondition(reopen.finish(CGPoint(x: 120, y: 212)))
+        // Missed mouseDown still accepts mouseUp tap when not explicitly cancelled.
+        precondition(reopen.finish(CGPoint(x: 120, y: 212)))
+        // Explicit cancellation MUST reject a subsequent finish (e.g. cancelled multi-touch / scroll).
+        reopen.start(CGPoint(x: 100, y: 200))
+        reopen.cancel()
+        precondition(!reopen.finish(CGPoint(x: 100, y: 200)))
+        // Next fresh missed mouseDown after cancellation settles works again.
+        precondition(reopen.finish(CGPoint(x: 100, y: 200)))
+        // Scroll / drag gesture (> 28pt) must NOT reopen keyboard.
+        reopen.start(CGPoint(x: 100, y: 200))
+        reopen.moved(CGPoint(x: 100, y: 245))
+        precondition(!reopen.finish(CGPoint(x: 100, y: 245)))
+
+        let touch = CGPoint(x: 100, y: 200)
+        reopen.start(touch)
+        reopen.cancel()
+        precondition(!reopen.finish(touch, requireStart: true))
+        precondition(!reopen.finish(touch, requireStart: true))
+        reopen.start(touch)
+        precondition(reopen.finish(touch, requireStart: true))
+
+        // Compact composer container checks + editor proximity bounding (prevents tapping blank form space).
+        let editorRect = CGRect(x: 40, y: 620, width: 300, height: 36)
+        let formRect = CGRect(x: 20, y: 600, width: 600, height: 140)
+        precondition(isCompactEditorContainer(role: "AXGroup", frame: formRect))
+        precondition(isCompactEditorContainer(role: "AXScrollArea", frame: CGRect(x: 20, y: 600, width: 600, height: 180)))
+        precondition(!isCompactEditorContainer(role: "AXGroup", frame: CGRect(x: 0, y: 30, width: 762, height: 900)))
+        precondition(!isCompactEditorContainer(role: "AXButton", frame: CGRect(x: 20, y: 600, width: 80, height: 32)))
+        precondition(!isCompactEditorContainer(role: "AXGroup", frame: nil))
+        precondition(isPointNearEditorForCompactContainer(CGPoint(x: 350, y: 635), editorFrame: editorRect, containerFrame: formRect, margin: 24))
+        precondition(!isPointNearEditorForCompactContainer(CGPoint(x: 560, y: 720), editorFrame: editorRect, containerFrame: formRect, margin: 24))
+        precondition(!isPointNearEditorForCompactContainer(CGPoint(x: 560, y: 720), editorFrame: nil, containerFrame: formRect, margin: 24))
+
+        var reopenTracker = RetapTracker<Int>()
+        var reopenPolicy = FocusPolicy<Int>()
+        precondition(reopenPolicy.update(1, visible: false) == .show)
+        reopenPolicy.manualHide()
+        let cExtended = reopenTracker.recordClick(at: CGPoint(x: 150, y: 220), now: 50.0, ttl: 0.75)
+        precondition(reopenTracker.consumeIfValid(candidate: cExtended, hitEditor: true, sampled: 1, policy: reopenPolicy, now: 50.55))
+
+        // Direct-touch global event coordinate resolution.
+        let touchPts = resolveGlobalEventPoints(
+            cgLocation: CGPoint(x: 380, y: 950),
+            eventLocation: CGPoint(x: 380, y: 267),
+            mouseLocation: .zero,
+            primaryMaxY: 1217
+        )
+        precondition(touchPts.cg == CGPoint(x: 380, y: 950) && touchPts.appKit == CGPoint(x: 380, y: 267))
+        let evPts = resolveGlobalEventPoints(
+            cgLocation: nil,
+            eventLocation: CGPoint(x: 380, y: 267),
+            mouseLocation: .zero,
+            primaryMaxY: 1217
+        )
+        precondition(evPts.cg == CGPoint(x: 380, y: 950) && evPts.appKit == CGPoint(x: 380, y: 267))
+        let mousePts = resolveGlobalEventPoints(
+            cgLocation: nil,
+            eventLocation: .zero,
+            mouseLocation: CGPoint(x: 200, y: 400),
+            primaryMaxY: 1217
+        )
+        precondition(mousePts.cg == CGPoint(x: 200, y: 817) && mousePts.appKit == CGPoint(x: 200, y: 400))
+        print("PASS adjustable drag grip, ReopenTap cancellation, compact-container bounding & direct-touch coordinates")
+    }
+
     @MainActor static func main() async throws {
         setbuf(stdout, nil)
         try await checkShortcuts()
@@ -388,6 +474,7 @@ struct TypingTests {
         checkPanelSizes()
         checkPlacements()
         checkOptInLayoutsAndToolbars()
+        checkGripAndRetap()
         try checkSplit()
         try PackTests.run()
         checkNumberPad()

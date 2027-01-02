@@ -554,6 +554,8 @@ struct Preferences: Codable, Equatable {
     var symbolStyle: SymbolPanelStyle?
     var selectionStyle: SelectionPadStyle?
     var showAccessBadge: Bool?
+    var showsGrip: Bool?
+    var gripHeight: Double?
     var effectiveFullStyle: FullKeyboardStyle {
         get { fullStyle ?? .standard }
         set { fullStyle = newValue }
@@ -573,6 +575,14 @@ struct Preferences: Codable, Equatable {
     var showsAccessBadge: Bool {
         get { showAccessBadge == true }
         set { showAccessBadge = newValue }
+    }
+    var effectiveShowsGrip: Bool {
+        get { showsGrip ?? true }
+        set { showsGrip = newValue }
+    }
+    var effectiveGripHeight: CGFloat {
+        get { CGFloat(max(12.0, min(30.0, gripHeight ?? Double(KeyboardGeometry.gripSize.height)))) }
+        set { gripHeight = max(12.0, min(30.0, Double(newValue))) }
     }
     // Keep number/symbol pages distinct for each originating keyboard.
     var geometryBase: String { (split ? "split." : "single.") + activeLetters.rawValue }
@@ -1536,6 +1546,26 @@ struct KeyboardSettings: View {
                             model.resetPacksToDefault()
                         }
                     }
+                    Section("拖动横杆") {
+                        GripInlinePreview(model: model)
+                        Toggle("显示顶部拖动横杆", isOn: $model.prefs.effectiveShowsGrip)
+                        if model.prefs.effectiveShowsGrip {
+                            HStack(spacing: 10) {
+                                Text("拖动横杆高度")
+                                Slider(value: Binding(
+                                    get: { Double(model.prefs.effectiveGripHeight) },
+                                    set: { model.prefs.effectiveGripHeight = CGFloat($0) }
+                                ), in: 12...30, step: 2) {
+                                    Text("拖动横杆高度")
+                                }
+                                .labelsHidden()
+                                Text("\(Int(model.prefs.effectiveGripHeight.rounded())) pt")
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 42, alignment: .trailing)
+                            }
+                        }
+                    }
                     Section("按键反馈与权限") {
                         Toggle("按键音", isOn: $model.prefs.sounds)
                         Toggle("触感反馈", isOn: $model.prefs.haptics)
@@ -2435,6 +2465,104 @@ private struct TransparencyInlinePreview: View {
     }
 }
 
+private struct GripInlinePreview: View {
+    @ObservedObject var model: KeyboardState
+
+    var body: some View {
+        let shown = model.prefs.effectiveShowsGrip
+        let h = model.prefs.effectiveGripHeight
+        let visualGap = shown ? (7.0 + (h - 12.0) / 18.0 * 11.0) : 0.0
+        let pillH = max(2.5, min(6.0, h * 0.20))
+
+        HStack(spacing: 12) {
+            VStack(spacing: 0) {
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(Color.primary.opacity(0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 3)
+                            .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.7)
+                    )
+                    .overlay(
+                        Text("应用窗口")
+                            .font(.system(size: 8))
+                            .foregroundStyle(.secondary)
+                    )
+                    .frame(maxHeight: .infinity)
+
+                if shown {
+                    HStack(spacing: 3) {
+                        Spacer(minLength: 0)
+                        Capsule()
+                            .fill(Color.accentColor.opacity(0.85))
+                            .frame(width: 28, height: pillH)
+                        Spacer(minLength: 0)
+                    }
+                    .frame(height: visualGap)
+                    .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 2.5))
+                    .overlay(alignment: .trailing) {
+                        Rectangle()
+                            .fill(Color.accentColor.opacity(0.75))
+                            .frame(width: 1.5, height: max(4, visualGap - 2))
+                            .padding(.trailing, 3)
+                    }
+                    .padding(.vertical, 1)
+                } else {
+                    Spacer().frame(height: 2)
+                }
+
+                VStack(spacing: 2) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(Color.primary.opacity(0.14))
+                        .frame(height: 4)
+                    HStack(spacing: 2) {
+                        ForEach(0..<6, id: \.self) { _ in
+                            RoundedRectangle(cornerRadius: 1.5)
+                                .fill(Color.primary.opacity(0.20))
+                                .frame(height: 6)
+                        }
+                    }
+                }
+                .padding(3)
+                .background(Color.primary.opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.7)
+                )
+            }
+            .padding(4)
+            .frame(width: 82, height: 60)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.7))
+            .animation(.easeOut(duration: 0.14), value: shown)
+            .animation(.easeOut(duration: 0.10), value: h)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(shown ? "顶部拖动横杆 · \(Int(h.rounded())) pt" : "顶部拖动横杆已隐藏")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(shown ? .primary : .secondary)
+                    if !shown {
+                        Text("最大化空间")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                    } else if h <= 16 {
+                        Text("纤细紧凑")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                Text(shown
+                     ? "按住键盘上方胶囊可拖动位置；默认 30 pt，可按需调低高度减少占用空间。"
+                     : "隐藏后不再占用键盘上方高度，仍可拖动四角微调尺寸。")
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
 private struct ShortcutEditor: View {
     @ObservedObject var model: KeyboardState
     @State var draft: Shortcut
@@ -2644,11 +2772,13 @@ enum KeyboardGeometry {
 
     static let gripSize = CGSize(width: 104, height: 30)
 
-    static func gripFrame(for keyboard: CGRect, in screen: CGRect) -> CGRect {
+    static func gripFrame(for keyboard: CGRect, in screen: CGRect,
+                          height: CGFloat = gripSize.height) -> CGRect {
+        let clampedH = max(10, min(36, height))
         let above = keyboard.midY <= screen.midY
         return CGRect(x: keyboard.midX - gripSize.width / 2,
-                      y: above ? keyboard.maxY : keyboard.minY - gripSize.height,
-                      width: gripSize.width, height: gripSize.height)
+                      y: above ? keyboard.maxY : keyboard.minY - clampedH,
+                      width: gripSize.width, height: clampedH)
     }
 
     static func fit(_ size: CGSize, in available: CGSize, nine: Bool = false,
