@@ -631,7 +631,16 @@ struct Preferences: Codable, Equatable {
     // A preview has its own output and does not persist layout changes.
     @Published var previewText: String?
     @Published var shortcutNotice: String?
-    @Published var packSnapshot: KeyboardPackSnapshot = KeyboardPackRegistry.loadSnapshot()
+    @Published var packSnapshot: KeyboardPackSnapshot = KeyboardPackRegistry.loadSnapshot() {
+        didSet {
+            if prefs.split && oldValue.usesIPadSplit != packSnapshot.usesIPadSplit {
+                customLayoutChanged?()
+            }
+        }
+    }
+    var usesIPadSplit: Bool {
+        prefs.split && board == .touch && panel.isEmpty && packSnapshot.usesIPadSplit
+    }
     private var lastAppliedLayoutSlotId: String? = nil
     @Published var activeCustomLayoutId: String? = nil {
         didSet {
@@ -765,9 +774,13 @@ struct Preferences: Codable, Equatable {
                     activeCustomLayoutId = layout.id
                     if prefs.board != .full { prefs.selectLayout(.full) }
                 } else if let firstRaw = layout.spec.mappedBoards?.first,
-                          let targetBoard = Board(rawValue: firstRaw) {
+                          let targetBoard = Board(rawValue: firstRaw), allowedBoards.contains(targetBoard) {
                     activeCustomLayoutId = nil
-                    prefs.board = targetBoard
+                    if layout.spec.isIPadSplit {
+                        prefs.selectLayout(.split, splitInput: .touch)
+                    } else {
+                        prefs.board = targetBoard
+                    }
                 }
             }
         } else if snap.activeLayoutId == nil, lastAppliedLayoutSlotId != nil {
@@ -805,6 +818,7 @@ struct Preferences: Codable, Equatable {
     }
 
     func selectTheme(_ themeId: String) {
+        guard !packSnapshot.safeMode else { return }
         if previewText == nil {
             KeyboardPackRegistry.saveActiveTheme(themeId, postNotification: true)
         }
@@ -831,6 +845,8 @@ struct Preferences: Codable, Equatable {
 
     @discardableResult
     func setLayoutPackEnabled(_ layoutId: String, enabled: Bool) -> Bool {
+        guard !packSnapshot.safeMode,
+              let layout = packSnapshot.layouts.first(where: { $0.id == layoutId }) else { return false }
         var ids = packSnapshot.enabledLayoutIds
         if enabled {
             if !ids.contains(layoutId) { ids.append(layoutId) }
@@ -838,19 +854,20 @@ struct Preferences: Codable, Equatable {
             guard ids.count > 1 || !ids.contains(layoutId) else { return false }
             ids.removeAll { $0 == layoutId }
         }
-        let finalIds: [String]
+        let selected = enabled && layout.spec.isIPadSplit ? layoutId : nil
         if previewText == nil {
-            finalIds = KeyboardPackRegistry.saveEnabledLayouts(ids, postNotification: false)
-        } else {
-            finalIds = ids.isEmpty ? [KeyboardLayoutSpec.defaultFullId] : ids
+            KeyboardPackRegistry.saveEnabledLayouts(ids, selecting: selected)
+            reloadPacks()
+            return true
         }
+        let active = selected ?? packSnapshot.activeLayoutId.flatMap { ids.contains($0) ? $0 : nil }
         let updated = KeyboardPackSnapshot(
             themes: packSnapshot.themes,
             layouts: packSnapshot.layouts,
             activeThemeId: packSnapshot.activeThemeId,
-            enabledLayoutIds: finalIds,
+            enabledLayoutIds: ids,
             safeMode: packSnapshot.safeMode,
-            activeLayoutId: packSnapshot.activeLayoutId,
+            activeLayoutId: active,
             lexiconPacks: packSnapshot.lexiconPacks,
             symbolPacks: packSnapshot.symbolPacks,
             shortcutPacks: packSnapshot.shortcutPacks,
@@ -874,7 +891,7 @@ struct Preferences: Codable, Equatable {
 
     func resetPacksToDefault() {
         if previewText == nil {
-            KeyboardPackRegistry.resetKeyboardPacksToDefault(postNotification: false)
+            KeyboardPackRegistry.resetKeyboardPacksToDefault()
         }
         activeCustomLayoutId = nil
         reloadPacks()
@@ -1522,6 +1539,7 @@ struct KeyboardSettings: View {
                                     .tag(theme.id)
                             }
                         }
+                        .disabled(model.packSnapshot.safeMode)
                         if let desc = model.activeTheme.spec.description, !desc.isEmpty {
                             Text(desc).font(.caption).foregroundStyle(.secondary)
                         }
@@ -1540,7 +1558,7 @@ struct KeyboardSettings: View {
                                 )
                             )
                             .toggleStyle(.checkbox)
-                            .disabled(isLast)
+                            .disabled(isLast || model.packSnapshot.safeMode)
                         }
                         Button("重置默认皮肤与布局") {
                             model.resetPacksToDefault()

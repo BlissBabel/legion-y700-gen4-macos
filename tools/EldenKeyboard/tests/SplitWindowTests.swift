@@ -69,6 +69,33 @@ private extension EldenKeyboardAppDelegate {
         print("PASS external keyboard pause, focus, retained editor, re-entry and blur, split =", model.prefs.split)
     }
 
+    func verifySplitPacks() {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let packs = root.appendingPathComponent("plugins/builtin/keyboard-packs")
+        let empty = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let slotURL = empty.appendingPathComponent("slots.json")
+        defer { try? FileManager.default.removeItem(at: empty) }
+        func snapshot() -> KeyboardPackSnapshot {
+            KeyboardPackRegistry.loadSnapshot(
+                builtinDir: packs, adminDir: empty, userDir: empty.appendingPathComponent("Plugins"),
+                slotStateURL: slotURL, safeModeFlagURL: empty.appendingPathComponent("safe"))
+        }
+        model.prefs.selectLayout(.split, splitInput: .touch)
+        for (ipad, glass) in [(true, false), (true, true), (false, true), (false, false)] {
+            var slots = EldenSlotSelectionStore()
+            if ipad { slots.activeSlots["keyboard.layout"] = "org.elden.builtin.keyboard.layout.split_ipad" }
+            if glass { slots.activeSlots["keyboard.theme"] = "org.elden.builtin.keyboard.theme.split_liquid_glass" }
+            try! slots.save(to: slotURL)
+            model.packSnapshot = snapshot()
+            applyTheme(model.activeTheme)
+            precondition(canvas.window === panel && canvas.rightView?.window === rightPanel)
+            precondition(panel.hasShadow == glass && rightPanel?.hasShadow == glass)
+            canvas.verifySplitKeys(ipad: ipad)
+        }
+        print("PASS split keyboard pack switching, dual glass containers and key hit testing")
+    }
+
     func verifyPresentation() {
         model.previewText = ""
         model.prefs = Preferences()
@@ -156,12 +183,29 @@ private extension EldenKeyboardAppDelegate {
         verifyFocus()
         model.prefs.board = .split
         verifyFocus()
+        verifySplitPacks()
         print("PASS live presentation switching, toolbar, nonblocking gap and transparency")
     }
 }
 
 @MainActor
 private extension FullKeyboardCanvasView {
+    func verifySplitKeys(ipad: Bool) {
+        for numberRow in [false, true] {
+            model.prefs.numberRow = numberRow
+            let comma = keyRects.first { $0.0.id == "comma" }!.1
+            let dot = keyRects.first { $0.0.id == "dot" }!.1
+            precondition((comma.midY == dot.midY) == ipad)
+            precondition(keyRects.filter { $0.0.id == "space" }.count == 2)
+            let right = rightView!.bounds.offsetBy(dx: rightOffset.x, dy: rightOffset.y)
+            for (key, rect) in keyRects {
+                precondition(bounds.contains(rect) || right.contains(rect))
+                precondition(hitKeyAndRect(at: CGPoint(x: rect.midX, y: rect.midY))?.0.id == key.id)
+            }
+        }
+        model.prefs.numberRow = false
+    }
+
     func verifySingleSymbols() {
         model.previewText = ""
         model.prefs = Preferences()
