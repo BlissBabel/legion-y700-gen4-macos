@@ -322,10 +322,22 @@ def _validate_ranges(partitions: list[dict], first: int, last: int) -> None:
             raise ValueError(f"分区名称为空或重复：{name!r}")
         seen.add(name)
         if not first <= part["first_lba"] <= part["last_lba"] <= last:
+            zero_or_inverted = part["last_lba"] == 0 or part["last_lba"] < part["first_lba"]
             if name == "userdata":
+                if zero_or_inverted:
+                    raise ValueError(
+                        f"userdata 分区范围超出可用空间（检测到零长度或起止扇区倒置占位项："
+                        f"first_lba={part['first_lba']}, last_lba={part['last_lba']}；"
+                        "常见于未开机的第三方移植线刷包占位 GPT，不可直接用作本机多系统底稿，"
+                        "请用 9008 读回平板本机 gpt_main0.bin，或在向导首页使用「清理脏分区表」重建标准 sda16）"
+                    )
                 raise ValueError(
                     "userdata 分区范围超出可用空间（常见于第三方线刷包刷完未进安卓自动展开 userdata）；"
                     "可先在向导首页使用「清理脏分区表」一键重建标准 sda16 原厂分区，或先进安卓开机一次再重新备份。"
+                )
+            if zero_or_inverted:
+                raise ValueError(
+                    f"{name} 分区长度为零或起止扇区倒置（first_lba={part['first_lba']}, last_lba={part['last_lba']}）"
                 )
             raise ValueError(f"{name} 分区范围超出可用空间")
         if previous and part["first_lba"] <= previous["last_lba"]:

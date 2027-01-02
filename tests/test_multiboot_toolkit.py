@@ -1187,6 +1187,43 @@ class TestBootHookAndDoctorE2E(unittest.TestCase):
             self.assertTrue(all("/releases/latest/download/" in u for u in fetched_urls))
             self.assertTrue(any(u.endswith("elden-prebuilt-boot.tar.zst") for u in fetched_urls))
 
+    def test_pitfall178_zero_length_userdata_and_sparse_false_magic_guard(self):
+        import elden_gpt_carve as gpt
+        from multiboot.doctor import ANDROID_SPARSE_MAGIC, _audit_qdl_xml
+
+        # 1. Zero-length / inverted userdata placeholder (Issue #69 third-party package GPT)
+        bad_parts = [
+            {"name": "userdata", "first_lba": 5_972_392, "last_lba": 0},
+        ]
+        with self.assertRaises(ValueError) as ctx:
+            gpt._validate_ranges(bad_parts, 6, 5_972_394)
+        msg = str(ctx.exception)
+        self.assertIn("userdata 分区范围超出可用空间", msg)
+        self.assertIn("零长度或起止扇区倒置", msg)
+
+        # 2. Android sparse magic (0xED26FF3A) misdeclared as sparse="false" in qdl XML
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "super.img").write_bytes(ANDROID_SPARSE_MAGIC + b"\x00" * 60)
+            xml_path = root / "rawprogram_bad.xml"
+            xml_path.write_text(
+                '<?xml version="1.0"?>\n'
+                "<data>\n"
+                '  <program SECTOR_SIZE_IN_BYTES="4096" file_sector_offset="0" '
+                'filename="super.img" label="macos_esp" num_partition_sectors="262144" '
+                'physical_partition_number="0" sparse="false" start_sector="6000640" />\n'
+                "</data>\n",
+                encoding="utf-8",
+            )
+            layout = {
+                "by_name": {"macos_esp": {"lun": 0, "start_sector": 6000640, "num_sectors": 262144}},
+                "boot_a": {},
+                "backup_gpt_start_lba": 123871227,
+                "backup_gpt_num_sectors": 5,
+            }
+            errs = _audit_qdl_xml(xml_path, layout)
+            self.assertTrue(any("0xED26FF3A" in e and 'sparse="true"' in e for e in errs), f"unexpected errs: {errs}")
+
     def test_privacy_and_spdx_compliance_on_multiboot_files(self):
         import re
         import check_docs_and_pitfalls as cdp
