@@ -175,4 +175,87 @@ check('QQ 7.0.6 login window minimizes without pressing close', () => {
     assert.equal(presses.length, 0)
     assert.deepEqual(notices, ['QQ 已最小化'])
 })
+
+check('library reopen, pin, outside click, title drag and gesture toggle use one panel', () => {
+    const timers = new Set()
+    const actions = []
+    const win = {
+        contentView: { addSubview() {} },
+        setFrameOrigin() {},
+        makeKeyAndOrderFront() { this.isVisible = true; actions.push('front') },
+        orderOut() { this.isVisible = false },
+        performWindowDragWithEvent() { actions.push('drag') }
+    }
+    const view = { alloc: { initWithFrame: () => ({}) } }
+    const api = Object.assign(value => value, {
+        NSMakeRect: (x, y, width, height) => ({ origin: { x, y }, size: { width, height } }),
+        NSMakePoint: (x, y) => ({ x, y }),
+        NSNotificationCenter: { defaultCenter: { addObserverSelectorNameObject() {} } },
+        NSNormalWindowLevel: 0, NSFloatingWindowLevel: 3, NSColor: {},
+        NSFont: { systemFontOfSize() {} }, NSTextField: { labelWithString: () => ({ cell: {} }) },
+        NSImageView: view, Y700LibraryTouch: view,
+        NSRunLoop: { mainRunLoop: { addTimerForMode() {} } },
+        NSButton: { buttonWithTitleTargetAction: () => ({ setAccessibilityLabel() {} }) },
+        Y700LibraryPanel: { alloc: { initWithContentRectStyleMaskBackingDefer(frame) {
+            win.frame = frame
+            return win
+        } } },
+        NSRunningApplication: { runningApplicationsWithBundleIdentifier: () => ({ count: 1 }) },
+        NSDistributedNotificationCenter: { defaultCenter: {
+            postNotificationNameObjectUserInfoDeliverImmediately(name, object, info) { actions.push([name, info.toggle]) }
+        } }
+    })
+    const env = {
+        $: api, root: '', home: '/test', strip: {}, desktopRole: 'library', sleeping: false,
+        ObjC: {
+            registerSubclass({ name, methods }) { env[name] = methods },
+            deepUnwrap: value => value, unwrap: value => value
+        },
+        timer(seconds, name) {
+            timers.add(name)
+            return { get invalidate() { timers.delete(name) } }
+        },
+        files: {
+            contentsOfDirectoryAtPathError: dir => dir === '/Applications' ? ['Test.app'] : [],
+            fileExistsAtPath: () => true, displayNameAtPath: () => 'Test'
+        },
+        appImage: path => path,
+        stage: { isOpen: () => false }, pinyin: { dismiss() {} }, navigation: { closeShelf() {} }, pull: { close() {} },
+        glassWindow() {}, method: fn => fn, symbol: name => name, locked: () => false,
+        gesturePrefs: () => ({ libraryTouch: true }),
+        tabletScreen: () => ({ visibleFrame: api.NSMakeRect(0, 0, 800, 600) })
+    }
+    vm.runInNewContext(tablet.slice(end, tablet.indexOf('function appImage(', end)), env)
+    const library = env.library
+    library.open()
+    library.reopen({ userInfo: null })
+    assert.deepEqual(actions, ['front', 'front'])
+    assert.equal(win.level, 0)
+    assert.deepEqual([...timers], ['closeLibrary:'])
+    const title = { locationInWindow: { x: 380, y: 520 } }
+    env.Y700LibraryTouch['mouseDown:'](title)
+    env.Y700LibraryTouch['mouseUp:'](title)
+    assert.equal(actions.at(-1), 'drag')
+    assert.ok(library.visible())
+    library.togglePin()
+    library.dismiss()
+    assert.equal(win.level, 3)
+    assert.ok(library.visible())
+    assert.equal(timers.size, 0)
+    library.togglePin()
+    assert.equal(win.level, 0)
+    assert.equal(timers.size, 1)
+    library.dismiss()
+    assert.equal(library.visible(), false)
+    assert.equal(timers.size, 0)
+    library.reopen({ userInfo: { toggle: true } })
+    env.Y700LibraryTouch['mouseDown:']({ locationInWindow: { x: 92, y: 430 }, timestamp: 0 })
+    assert.ok(timers.has('gridHold:'))
+    library.reopen({ userInfo: { toggle: true } })
+    assert.equal(library.visible(), false)
+    assert.equal(timers.size, 0)
+    env.desktopRole = 'strip'
+    library.open()
+    assert.deepEqual(actions.at(-1), ['org.elden.desktop.reopen.library', true])
+})
 console.log('Verified ' + passed + ' gesture test groups; 9 inputs x 11 actions = 99 mapping round-trips')

@@ -1074,11 +1074,32 @@ function sortGrid(list,from,to){
 }
 var library=(function(){
     var win,overlay,items=[],page=0,metrics,cells=[],dots,touch,turnTimer,hold,dragImage
-    var orderFile=root+"AppOrder.json",idleTimer
+    var orderFile=root+"AppOrder.json",idleTimer,pinButton,pinned=false
     function visible(){return !!win && win.isVisible}
     function resetTimeout(){
         if(idleTimer) idleTimer.invalidate
-        idleTimer=timer(45,"closeLibrary:")
+        idleTimer=pinned ? null : timer(45,"closeLibrary:")
+    }
+    function bringForward(){
+        resetTimeout()
+        win.makeKeyAndOrderFront($())
+        win.orderFrontRegardless
+    }
+    function updatePin(){
+        win.level=pinned ? $.NSFloatingWindowLevel : $.NSNormalWindowLevel
+        pinButton.image=symbol(pinned ? "pin.fill" : "pin")
+        pinButton.contentTintColor=pinned ? $.NSColor.controlAccentColor : $.NSColor.whiteColor
+        pinButton.toolTip=pinned ? "取消置顶" : "置顶应用库"
+        pinButton.setAccessibilityLabel(pinButton.toolTip)
+    }
+    function togglePin(){
+        if(!visible() || sleeping || locked()) return close()
+        pinned=!pinned
+        updatePin()
+        bringForward()
+    }
+    function dismiss(){
+        if(!pinned && visible() && !win.ignoresMouseEvents) close()
     }
     function stopDrag(){
         if(turnTimer) turnTimer.invalidate
@@ -1097,6 +1118,7 @@ var library=(function(){
         }
         if(idleTimer) idleTimer.invalidate
         idleTimer=null
+        pinned=false
         stopDrag()
         items=[]
     }
@@ -1157,7 +1179,9 @@ var library=(function(){
         if (!visible() || sleeping || locked()) return close()
         resetTimeout()
         stopDrag()
-        var p=event.locationInWindow,idx=gridIndex(metrics,p.x,p.y)
+        var p=event.locationInWindow
+        if(p.y>=metrics.top) return win.performWindowDragWithEvent(event)
+        var idx=gridIndex(metrics,p.x,p.y)
         if (idx>=0) idx+=page*metrics.count
         touch={x:p.x,y:p.y,index:idx<items.length?idx:-1,time:event.timestamp}
         if(touch.index>=0){
@@ -1211,7 +1235,8 @@ var library=(function(){
         }
     }
     function release(event){
-        if (!touch || sleeping || locked()) return close()
+        if (!touch) return
+        if (sleeping || locked()) return close()
         resetTimeout()
         var p=event.locationInWindow,t=touch,action=gridAction(t,p.x,p.y,event.timestamp)
         var pos=gridIndex(metrics,p.x,p.y)
@@ -1242,17 +1267,24 @@ var library=(function(){
         if(action==="prev") page--
         render()
     }
+    ObjC.registerSubclass({name:"Y700LibraryPanel",superclass:"NSPanel",methods:{
+        "canBecomeKeyWindow":{types:["bool",[]],implementation:function(){return true}}
+    }})
     ObjC.registerSubclass({name:"Y700LibraryTouch",superclass:"NSView",methods:{
         "acceptsFirstMouse:":{types:["bool",["id"]],implementation:function(){return true}},
         "mouseDown:":method(press),"mouseDragged:":method(move),"mouseUp:":method(release)
     }})
     function create(width,height){
-        if (win) win.orderOut($())
+        var notifications=$.NSNotificationCenter.defaultCenter
+        if(win){
+            notifications.removeObserverNameObject(strip,$.NSWindowDidResignKeyNotification,win)
+            close()
+        }
         var rect=$.NSMakeRect(0,0,width,height)
-        win=$.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer(rect,128,2,false)
+        win=$.Y700LibraryPanel.alloc.initWithContentRectStyleMaskBackingDefer(rect,128,2,false)
         win.collectionBehavior=64|256
-        win.level=$.NSFloatingWindowLevel
         win.hidesOnDeactivate=false
+        notifications.addObserverSelectorNameObject(strip,"dismissLibrary:",$.NSWindowDidResignKeyNotification,win)
         glassWindow(win,30)
         var parent=win.contentView
         function text(title,x,y,w,h,size){
@@ -1286,22 +1318,35 @@ var library=(function(){
         parent.addSubview(dragImage)
         overlay=$.Y700LibraryTouch.alloc.initWithFrame(rect)
         parent.addSubview(overlay)
-        var dismiss=$.NSButton.buttonWithTitleTargetAction("×",strip,"closeLibrary:")
-        dismiss.frame=$.NSMakeRect(width-78,height-66,68,60)
-        dismiss.bordered=false
-        dismiss.font=$.NSFont.systemFontOfSize(28)
-        dismiss.setAccessibilityLabel("关闭应用库")
-        parent.addSubview(dismiss)
+        pinButton=$.NSButton.buttonWithTitleTargetAction("",strip,"pinLibrary:")
+        pinButton.frame=$.NSMakeRect(width-122,height-61,48,48)
+        pinButton.bordered=false
+        pinButton.imagePosition=1
+        parent.addSubview(pinButton)
+        var closeButton=$.NSButton.buttonWithTitleTargetAction("×",strip,"closeLibrary:")
+        closeButton.frame=$.NSMakeRect(width-70,height-61,48,48)
+        closeButton.bordered=false
+        closeButton.font=$.NSFont.systemFontOfSize(28)
+        closeButton.toolTip="关闭应用库"
+        closeButton.setAccessibilityLabel(closeButton.toolTip)
+        parent.addSubview(closeButton)
     }
     function open(){
         if (sleeping || locked()) return
         var touch = gesturePrefs().libraryTouch
         if (desktopRole === "strip") {
+            // The strip toggles a running library. EldenCenter's reopen command always raises it.
+            if (touch && Number($.NSRunningApplication.runningApplicationsWithBundleIdentifier("org.elden.desktop.library").count)) {
+                $.NSDistributedNotificationCenter.defaultCenter.postNotificationNameObjectUserInfoDeliverImmediately(
+                    $("org.elden.desktop.reopen.library"),$(),$({toggle:true}),true)
+                return
+            }
             if (touch && openDesktopPlugin("library")) return
             return openPath("/System/Applications/Apps.app")
         }
         if (desktopRole === "library") touch = true
         if (visible()) {
+            if(desktopRole === "library") return bringForward()
             close()
             if (touch) return
         }
@@ -1319,10 +1364,15 @@ var library=(function(){
         render()
         win.setFrameOrigin($.NSMakePoint(frame.origin.x+12,frame.origin.y+32))
         win.ignoresMouseEvents=false
-        resetTimeout()
-        win.orderFrontRegardless
+        updatePin()
+        bringForward()
     }
-    return {open:open,close:close,visible:visible,lift:lift,turn:turn}
+    function reopen(notification){
+        var info=ObjC.deepUnwrap(notification.userInfo)
+        if(visible() && info && info.toggle) close()
+        else open()
+    }
+    return {open:open,reopen:reopen,close:close,dismiss:dismiss,togglePin:togglePin,visible:visible,lift:lift,turn:turn}
 })()
 function appImage(path){
     if(path==="/System/Applications/App Store.app"){
@@ -2161,7 +2211,7 @@ function frontChanged(notification) {
     if (!secure && app) {
         dock.front(app)
         if (notification && Number(app.activationPolicy)===0) {
-            library.close()
+            library.dismiss()
             corners.close()
             if (!desktopRole) {
                 windowTools.activate(app)
@@ -2345,7 +2395,10 @@ ObjC.registerSubclass({
         "closeAfterFull:":method(windowTools.closeAfterFull),
         "clearNotice:":method(function(){if (!start) navigation.hideHint()}),
         "library:":method(library.open),
+        "reopenLibrary:":method(library.reopen),
         "closeLibrary:":method(library.close),
+        "dismissLibrary:":method(library.dismiss),
+        "pinLibrary:":method(library.togglePin),
         "gridHold:":method(library.lift),
         "turnPage:":method(library.turn),
         "checkInput:":method(inputAssist.check),
@@ -2422,10 +2475,11 @@ function run() {
     if (desktopRole === "library") {
         strip = $.Y700StripView.alloc.initWithFrame($.NSMakeRect(0,0,1,1))
         var distributed = $.NSDistributedNotificationCenter.defaultCenter
-        distributed.addObserverSelectorNameObject(strip,"library:",$("org.elden.desktop.reopen.library"),$())
+        distributed.addObserverSelectorNameObject(strip,"reopenLibrary:",$("org.elden.desktop.reopen.library"),$())
         distributed.addObserverSelectorNameObject(strip,"closeLibrary:",$("com.apple.screenIsLocked"),$())
         var notifications = workspace.notificationCenter
         notifications.addObserverSelectorNameObject(strip,"closeLibrary:",$.NSWorkspaceScreensDidSleepNotification,$())
+        notifications.addObserverSelectorNameObject(strip,"closeLibrary:",$.NSWorkspaceWillSleepNotification,$())
         notifications.addObserverSelectorNameObject(strip,"closeLibrary:",$.NSWorkspaceActiveSpaceDidChangeNotification,$())
         library.open()
         return
