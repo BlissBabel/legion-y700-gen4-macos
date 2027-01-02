@@ -83,6 +83,7 @@ github = "shuohaowang"
 roles = ["code"]
 highlights = [
   { summary = "新增九宫格拼音、触控快捷键及独立语音浮窗 EldenVoice", ref = "#43" },
+  { summary = "usb: add opt-in SuperSpeed device mode for the long-edge port", ref = "#74" },
 ]
 
 [[contributors]]
