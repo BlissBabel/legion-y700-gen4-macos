@@ -1276,7 +1276,7 @@ index 00000000..7533e276
 +    }
 +};
 diff --git a/drivers/board/erhai/touch/Nt36536.cpp b/drivers/board/erhai/touch/Nt36536.cpp
-index 9352e26c..2163940e 100644
+index 9352e26c..187d7f3f 100644
 --- a/drivers/board/erhai/touch/Nt36536.cpp
 +++ b/drivers/board/erhai/touch/Nt36536.cpp
 @@ -1,6 +1,9 @@
@@ -3272,7 +3272,7 @@ index 9352e26c..2163940e 100644
      setProperty("ErhaiTouchInjectEnabled", injectEnabled);
      if (injectEnabled) {
          setProperty("ErhaiTouchInjectPlayed", uint64_t(injectPlayed), 64);
-@@ -463,24 +1952,146 @@ void ErhaiTouchHID::publishNativeProps() {
+@@ -463,24 +1952,154 @@ void ErhaiTouchHID::publishNativeProps() {
  
  bool ErhaiTouchHID::eventServicePublished(void *target, void *, IOService *service, IONotifier *) {
      auto *self = static_cast<ErhaiTouchHID *>(target);
@@ -3391,7 +3391,12 @@ index 9352e26c..2163940e 100644
 +
 +void ErhaiTouchHID::syncNativeScreen() {
 +    char uuid[40]{};
-+    if (!nativeUuidLatch.takePending(screenLock, uuid, sizeof(uuid))) return;
++    if (!nativeUuidLatch.takePending(screenLock, uuid, sizeof(uuid))) {
++        if (!nativeUuidLatch.penRetryAtMs || shouldSleep()) return;
++        if (nativeUuidLatch.takePenRetry(screenLock, uuid, sizeof(uuid), nowMs()) && !publishPen(uuid))
++            IOLog("EldenPen: HID startup retry failed\n");
++        return;
++    }
 +    // Serialize updates with first-publish callbacks. Starting a HID can invoke them synchronously.
 +    IOLockLock(screenLock);
 +    if (screen) {
@@ -3407,7 +3412,10 @@ index 9352e26c..2163940e 100644
 +    } else {
 +        publishNative(uuid);
 +    }
-+    if (eldenPenEnabled && !pen && !publishPen(uuid)) IOLog("EldenPen: HID startup failed\n");
++    if (eldenPenEnabled && !pen && !publishPen(uuid)) {
++        nativeUuidLatch.schedulePenRetry(nowMs());
++        IOLog("EldenPen: HID startup failed, retry scheduled\n");
++    }
  }
  
  void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
@@ -3426,7 +3434,7 @@ index 9352e26c..2163940e 100644
      }
      snprintf(out, size,
               "published=%u driver=%s dispint=%d builtin=%d collection=%d usage=%#x/%#x "
-@@ -488,13 +2099,13 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
+@@ -488,13 +2107,13 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
               "downs=%u ups=%u cancels=%u palms=%u full=%u maxfingers=%u "
               "phase=%u wakes=%u reloads=%u skips=%u drained=%u "
               "irqlive=%u irqarmed=%u irqlatched=%u gpiolvl=%u intrcfg=%#x edges=%llu badcsum=%u "
@@ -3447,7 +3455,7 @@ index 9352e26c..2163940e 100644
               unsigned(wakeState.phase), wakeState.wakes, wakeState.reloads,
               wakeState.aliveSkips, wakeState.drainedFrames,
               irqPin.live() ? 1u : 0u, irqHwArmed() ? 1u : 0u,
-@@ -506,7 +2117,8 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
+@@ -506,7 +2125,8 @@ void ErhaiTouchHID::nativeStatus(char *out, size_t size) {
               (unsigned long long)__atomic_load_n(&penFrames, __ATOMIC_RELAXED),
               __atomic_load_n(&penReleases, __ATOMIC_RELAXED),
               __atomic_load_n(&penIdFrames, __ATOMIC_RELAXED),
@@ -3457,7 +3465,7 @@ index 9352e26c..2163940e 100644
  }
  
  void ErhaiTouchHID::injectStatusLine(char *out, size_t size) {
-@@ -530,28 +2142,85 @@ int ErhaiTouchHID::injectWrite(const char *text, unsigned len) {
+@@ -530,28 +2150,85 @@ int ErhaiTouchHID::injectWrite(const char *text, unsigned len) {
      return 0;
  }
  
@@ -3548,7 +3556,7 @@ index 9352e26c..2163940e 100644
  }
  
  void ErhaiTouchHID::playInject() {
-@@ -562,11 +2231,12 @@ void ErhaiTouchHID::playInject() {
+@@ -562,11 +2239,12 @@ void ErhaiTouchHID::playInject() {
  
      const char *why = (shouldSleep() || wakeState.asleep()) ? "display asleep"
                      : (recoveryPending || wakeState.reloading()) ? "firmware recovery pending"
@@ -3564,7 +3572,7 @@ index 9352e26c..2163940e 100644
      if (why) {
          ++injectRefused;
          snprintf(injectStatus, sizeof(injectStatus), "refused %u: %s", injectRefused, why);
-@@ -576,9 +2246,9 @@ void ErhaiTouchHID::playInject() {
+@@ -576,9 +2254,9 @@ void ErhaiTouchHID::playInject() {
      }
  
      const InjectScript &sc = *injectPlay;
@@ -3577,7 +3585,7 @@ index 9352e26c..2163940e 100644
      const uint64_t t0 = nowMs();
      uint32_t frames = 0;
      InjectPoint pts[kInjectMaxContacts], first[kInjectMaxContacts];
-@@ -595,15 +2265,7 @@ void ErhaiTouchHID::playInject() {
+@@ -595,15 +2273,7 @@ void ErhaiTouchHID::playInject() {
              for (unsigned j = 0; j < n; ++j)
                  if (pts[j].px != first[j].px || pts[j].py != first[j].py) { moveAbs = mach_absolute_time(); break; }
          }
@@ -3594,7 +3602,7 @@ index 9352e26c..2163940e 100644
          ++frames;
          if (t >= sc.totalMs) break;
          // Pace synthetic keyframes to script timestamps (lenzhang/UniXNU-xiaomipad8pro@ba3f4c8).
-@@ -611,7 +2273,7 @@ void ErhaiTouchHID::playInject() {
+@@ -611,7 +2281,7 @@ void ErhaiTouchHID::playInject() {
          if (due > cur) IOSleep(uint32_t(due - cur));
      }
      // Ensure every injected finger lifts cleanly after the final segment (lenzhang/UniXNU-xiaomipad8pro@ba3f4c8).
@@ -3603,7 +3611,7 @@ index 9352e26c..2163940e 100644
          if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE)) break;
          IOSleep(injectPeriodMs);
          processContacts(nullptr, 0);
-@@ -623,8 +2285,8 @@ void ErhaiTouchHID::playInject() {
+@@ -623,8 +2293,8 @@ void ErhaiTouchHID::playInject() {
      snprintf(injectStatus, sizeof(injectStatus),
               "played %u: %u frames in %llu ms; reports=%u downs=%u ups=%u cancels=%u move_abs=%llu",
               injectPlayed, frames, (unsigned long long)(nowMs() - t0),
@@ -3614,7 +3622,7 @@ index 9352e26c..2163940e 100644
               (unsigned long long)moveAbs);
      publishNativeProps();
      IOLog("ErhaiTouch: inject %s\n", injectStatus);
-@@ -651,20 +2313,6 @@ IOReturn ErhaiTouchHID::setProperties(OSObject *properties) {
+@@ -651,20 +2321,6 @@ IOReturn ErhaiTouchHID::setProperties(OSObject *properties) {
          kickWorker();
          return kIOReturnSuccess;
      }
@@ -3635,7 +3643,7 @@ index 9352e26c..2163940e 100644
      auto *value = dict ? dict->getObject(PAT_PROPERTY) : nullptr;
      if (!value) return IOService::setProperties(properties);
      auto *number = OSDynamicCast(OSNumber, value);
-@@ -679,41 +2327,186 @@ IOReturn ErhaiTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, vo
+@@ -679,41 +2335,186 @@ IOReturn ErhaiTouchHID::callPlatformFunction(const OSSymbol *name, bool wait, vo
      return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
  }
  
@@ -3846,7 +3854,7 @@ index 9352e26c..2163940e 100644
      uint64_t ns = 0;
      absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
      const uint32_t readUs = uint32_t(ns / 1000);
-@@ -723,10 +2516,19 @@ bool ErhaiTouchHID::report() {
+@@ -723,10 +2524,19 @@ bool ErhaiTouchHID::report() {
      if (spiReadCount == 1 || (spiReadCount & 63u) == 0) {
          setProperty("TouchSpiReadMeanUs", uint64_t(spiReadTotalUs / spiReadCount), 32);
          setProperty("TouchSpiReadMaxUs", uint64_t(spiReadMaxUs), 32);
@@ -3869,7 +3877,7 @@ index 9352e26c..2163940e 100644
          recoveryPending = true;
          releasePen();
          cancelAllTouches();
-@@ -734,28 +2536,123 @@ bool ErhaiTouchHID::report() {
+@@ -734,28 +2544,123 @@ bool ErhaiTouchHID::report() {
      }
      // Validate the 65-byte touch half before parsing fingers or pen (yzddmr6/linux-sm8750@e87020348141
      // drivers/input/touchscreen/nt36536/nt36536.c:892-898, 1006).
@@ -4002,7 +4010,7 @@ index 9352e26c..2163940e 100644
      processContacts(pts, count);
      return true;
  }
-@@ -775,11 +2672,11 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
+@@ -775,11 +2680,11 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
      switch (type) {
      case kIOMessageSystemWillSleep:
          __atomic_store_n(&self->systemAsleep, 1u, __ATOMIC_RELEASE);
@@ -4017,7 +4025,7 @@ index 9352e26c..2163940e 100644
              if (stale) acknowledgeSleepWakeNotification(stale);
              // ErhaiPump.cpp kSleepAckUs: allow up to 5 s for the worker to park SPI before s2idle.
              note->returnValue = 5000000;
-@@ -787,7 +2684,12 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
+@@ -787,7 +2692,12 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
          self->kickWorker();
          break;
      case kIOMessageSystemWillNotSleep:
@@ -4030,7 +4038,7 @@ index 9352e26c..2163940e 100644
          __atomic_store_n(&self->systemAsleep, 0u, __ATOMIC_RELEASE);
          self->kickWorker();
          break;
-@@ -798,27 +2700,60 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
+@@ -798,27 +2708,60 @@ IOReturn ErhaiTouchHID::sleepWakeEntry(void *target, void *, UInt32 type, IOServ
  }
  
  void ErhaiTouchHID::ackPendingSleep() {
@@ -4098,7 +4106,7 @@ index 9352e26c..2163940e 100644
      OSSafeReleaseNULL(owned);
      if (ok && irqPin.ok) irqPin.clear();
      recoveryPending = !ok;
-@@ -829,17 +2764,29 @@ bool ErhaiTouchHID::reloadCascadeFirmware() {
+@@ -829,17 +2772,29 @@ bool ErhaiTouchHID::reloadCascadeFirmware() {
  
  // Both execution paths serialize SPI transfers on their sole worker through TouchWakeMachine.
  uint32_t ErhaiTouchHID::serviceStep() {
@@ -4130,7 +4138,7 @@ index 9352e26c..2163940e 100644
              uint32_t want = __atomic_load_n(&self->penWanted, __ATOMIC_ACQUIRE);
              const uint8_t applied = __atomic_load_n(&self->penApplied, __ATOMIC_RELAXED);
              if (!self->penKnown || want != applied) {
-@@ -866,8 +2813,24 @@ uint32_t ErhaiTouchHID::serviceStep() {
+@@ -866,8 +2821,24 @@ uint32_t ErhaiTouchHID::serviceStep() {
          }
      } ops{this};
  
@@ -4156,16 +4164,19 @@ index 9352e26c..2163940e 100644
      recoveryPending = wakeState.forceReload;
      const bool asleepNow = wakeState.asleep();
      if (asleepNow != publishedAsleep || wakeState.wakes != publishedWakes ||
-@@ -883,7 +2846,7 @@ uint32_t ErhaiTouchHID::serviceStep() {
+@@ -883,7 +2854,10 @@ uint32_t ErhaiTouchHID::serviceStep() {
          setProperty("TouchIrqLive", irqPin.live());
          setProperty("TouchIrqArmed", irqHwArmed());
      }
 -    return penRange.waitMs(nowMs(), waitMs);
-+    return asleepNow ? waitMs : penPalmGuard.waitMs(nowMs(), waitMs);
++    if (asleepNow) return waitMs;
++    const uint64_t now = nowMs();
++    const uint32_t awakeWait = penPalmGuard.waitMs(now, waitMs);
++    return listening ? awakeWait : nativeUuidLatch.penWaitMs(now, awakeWait);
  }
  
  void ErhaiTouchHID::pollTick(OSObject *owner, IOTimerEventSource *timer) {
-@@ -891,21 +2854,21 @@ void ErhaiTouchHID::pollTick(OSObject *owner, IOTimerEventSource *timer) {
+@@ -891,21 +2865,21 @@ void ErhaiTouchHID::pollTick(OSObject *owner, IOTimerEventSource *timer) {
      if (__atomic_load_n(&dev->stopping, __ATOMIC_ACQUIRE)) return;
      const uint32_t waitMs = dev->serviceStep();
      if (!__atomic_load_n(&dev->stopping, __ATOMIC_ACQUIRE) && !dev->shouldSleep()) {
@@ -4192,7 +4203,7 @@ index 9352e26c..2163940e 100644
      uint64_t waitAbs = 0, leewayAbs = 0;
      nanoseconds_to_absolutetime(uint64_t(clampedMs) * 1000000ULL, &waitAbs);
      nanoseconds_to_absolutetime(uint64_t(leewayMs) * 1000000ULL, &leewayAbs);
-@@ -915,8 +2878,8 @@ void ErhaiTouchHID::waitWorker(volatile uint32_t *event, uint32_t seen, uint32_t
+@@ -915,8 +2889,8 @@ void ErhaiTouchHID::waitWorker(volatile uint32_t *event, uint32_t seen, uint32_t
                                       mach_absolute_time() + waitAbs, leewayAbs);
      if (__atomic_load_n(&stopping, __ATOMIC_ACQUIRE) ||
          sm8750irq::generation(event) != seen ||
@@ -4203,7 +4214,7 @@ index 9352e26c..2163940e 100644
          (injectEnabled && __atomic_load_n(&injectPending, __ATOMIC_ACQUIRE))) {
          clear_wait(current_thread(), THREAD_AWAKENED);
          return;
-@@ -969,70 +2932,200 @@ void ErhaiTouchHID::releaseBus() {
+@@ -969,70 +2943,200 @@ void ErhaiTouchHID::releaseBus() {
      }
      ackPendingSleep();
      OSSafeReleaseNULL(firmware);
@@ -4435,7 +4446,7 @@ index 9352e26c..2163940e 100644
  
      if (injectEnabled) {
          injectLock = IOLockAlloc();
-@@ -1051,14 +3144,19 @@ bool ErhaiTouchHID::start(IOService *provider) {
+@@ -1051,14 +3155,19 @@ bool ErhaiTouchHID::start(IOService *provider) {
      }
      __atomic_store_n(&displayDark, displayFollow.dark() ? 1u : 0u, __ATOMIC_RELEASE);
      setName(SM8750_TOUCH_SERVICE);
@@ -4457,7 +4468,7 @@ index 9352e26c..2163940e 100644
      if (!irqOk) {
          IOLog("ErhaiTouch: IRQ setup failed: %s; falling back to 2 ms polling\n", why);
          // open() leaves the pin masked with raw-status latching enabled.
-@@ -1069,7 +3167,7 @@ bool ErhaiTouchHID::start(IOService *provider) {
+@@ -1069,7 +3178,7 @@ bool ErhaiTouchHID::start(IOService *provider) {
              IOLog("ErhaiTouch: polling worker setup failed\n");
              releaseBus(); IOService::stop(provider); return false;
          }
@@ -7839,7 +7850,7 @@ index 6a0d2155..0fa9787e 100644
      return 0;
  }
 diff --git a/drivers/common/touch/TouchDisplaySync.h b/drivers/common/touch/TouchDisplaySync.h
-index ff551997..c1da4a74 100644
+index ff551997..12e5f3d0 100644
 --- a/drivers/common/touch/TouchDisplaySync.h
 +++ b/drivers/common/touch/TouchDisplaySync.h
 @@ -14,6 +14,8 @@ namespace sm8750touch {
@@ -7851,10 +7862,25 @@ index ff551997..c1da4a74 100644
      OSObject *obj = display->copyProperty("IOMFBUUID");
      const OSString *u = OSDynamicCast(OSString, obj);
      const bool ok = u && screenUuidValid(u->getCStringNoCopy());
-@@ -57,6 +59,19 @@ struct DisplayUuidLatch {
+@@ -57,9 +59,44 @@ struct DisplayUuidLatch {
  
      bool hasPending() const { return __atomic_load_n(&pending, __ATOMIC_ACQUIRE) != 0; }
  
++    // Worker only. Reusing pending here would bypass the IRQ worker's sleep.
++    uint64_t penRetryAtMs = 0;
++    void schedulePenRetry(uint64_t nowMs) { penRetryAtMs = nowMs + 500; }
++
++    uint32_t penWaitMs(uint64_t nowMs, uint32_t idleMs) const {
++        if (!penRetryAtMs) return idleMs;
++        const uint64_t delay = penRetryAtMs > nowMs ? penRetryAtMs - nowMs : 1;
++        return delay < idleMs ? static_cast<uint32_t>(delay) : idleMs;
++    }
++
++    bool takePenRetry(IOLock *lock, char *out, size_t size, uint64_t nowMs) {
++        if (!penRetryAtMs || nowMs < penRetryAtMs) return false;
++        return consumeUuid(lock, out, size);
++    }
++
 +    // Set displayUUID in first-publish, before WindowServer/BackBoard reads the event service.
 +    bool bindEventService(IOLock *lock, IOService *service, IOService *&slot, char *out, size_t size) const {
 +        service->retain();
@@ -7871,6 +7897,16 @@ index ff551997..c1da4a74 100644
      // Called on the worker/start thread to consume a pending UUID publication or update.
      bool takePending(IOLock *lock, char *out, size_t size) {
          if (!__atomic_exchange_n(&pending, 0u, __ATOMIC_ACQ_REL)) return false;
++        return consumeUuid(lock, out, size);
++    }
++
++private:
++    bool consumeUuid(IOLock *lock, char *out, size_t size) {
++        // A new display notification supersedes the one-shot retry.
++        penRetryAtMs = 0;
+         IOLockLock(lock);
+         snprintf(out, size, "%s", uuid);
+         IOLockUnlock(lock);
 diff --git a/drivers/common/touch/TouchScreen.cpp b/drivers/common/touch/TouchScreen.cpp
 index 21d1f6ef..5ba9afcc 100644
 --- a/drivers/common/touch/TouchScreen.cpp
@@ -7912,7 +7948,7 @@ index 0739ff86..1157b7d6 100644
          }
  
 diff --git a/drivers/common/touch/tests/display-sync.cpp b/drivers/common/touch/tests/display-sync.cpp
-index 01a57727..87b9bdf2 100644
+index 01a57727..315cb86f 100644
 --- a/drivers/common/touch/tests/display-sync.cpp
 +++ b/drivers/common/touch/tests/display-sync.cpp
 @@ -24,6 +24,8 @@ struct TouchHarness {
@@ -7924,29 +7960,55 @@ index 01a57727..87b9bdf2 100644
      sm8750touch::DisplayUuidLatch latch{};
      sm8750display::Follow follow{};
      int kicks = 0;
-@@ -47,12 +49,18 @@ struct TouchHarness {
+@@ -40,26 +42,47 @@ struct TouchHarness {
+         }
+     }
+
+-    void sync()
++    int penAttempts = 0;
++    int penFailures = 0;
++
++    bool publishPen(const char *uuid)
++    {
++        if (++penAttempts <= penFailures) return false;
++        pen = new IOService("ErhaiStylusHID");
++        pen->setProperty("displayUUID", uuid);
++        return true;
++    }
++
++    void sync(uint64_t nowMs = 0)
+     {
+         char uuid[40]{};
+-        if (!latch.takePending(lock, uuid, sizeof(uuid))) return;
++        if (!latch.takePending(lock, uuid, sizeof(uuid))) {
++            if (latch.takePenRetry(lock, uuid, sizeof(uuid), nowMs)) publishPen(uuid);
++            return;
++        }
          if (!screen) {
              screen = new IOService("Sm8750TouchScreen");
              screen->setProperty("displayUUID", uuid);
 -            eventService = new IOService("IOHIDEventDriver");
 -            eventService->setProperty("displayUUID", uuid);
 -            uuidOnService = 1;
+-            return;
 +            auto *event = new IOService("IOHIDEventDriver");
 +            char bound[40]{};
 +            uuidOnService = latch.bindEventService(lock, event, eventService, bound, sizeof(bound));
 +            event->release();
-+            pen = new IOService("ErhaiStylusHID");
-+            pen->setProperty("displayUUID", uuid);
-             return;
++        } else {
++            IOLockLock(lock);
++            const int st = sm8750touch::updateScreenDisplayUuid(screen, eventService, uuid);
++            sm8750touch::updateScreenDisplayUuid(pen, penEventService, uuid);
++            IOLockUnlock(lock);
++            if (st >= 0) uuidOnService = st;
++            ++screenUpdates;
          }
-+        IOLockLock(lock);
-         const int st = sm8750touch::updateScreenDisplayUuid(screen, eventService, uuid);
-+        sm8750touch::updateScreenDisplayUuid(pen, penEventService, uuid);
-+        IOLockUnlock(lock);
-         if (st >= 0) uuidOnService = st;
-         ++screenUpdates;
+-        const int st = sm8750touch::updateScreenDisplayUuid(screen, eventService, uuid);
+-        if (st >= 0) uuidOnService = st;
+-        ++screenUpdates;
++        if (!pen && !publishPen(uuid)) latch.schedulePenRetry(nowMs);
      }
-@@ -60,6 +68,8 @@ struct TouchHarness {
+
      void teardown()
      {
          follow.stop();
@@ -7955,7 +8017,7 @@ index 01a57727..87b9bdf2 100644
          OSSafeReleaseNULL(eventService);
          OSSafeReleaseNULL(screen);
          if (lock) {
-@@ -79,14 +89,14 @@ testLatePublishAndInvalidUuidRejection()
+@@ -79,14 +102,14 @@ testLatePublishAndInvalidUuidRejection()
 
      // Before NativeGopDisplay publishes, no screen is published (no 60 s fallback without displayUUID).
      th.sync();
@@ -7972,7 +8034,7 @@ index 01a57727..87b9bdf2 100644
 
      // Marked panel arrives late with valid IOMFBUUID -> wakes worker and publishes screen + eventService.
      auto *panel = new IOService("NativeGopDisplay");
-@@ -106,6 +116,90 @@ testLatePublishAndInvalidUuidRejection()
+@@ -106,6 +129,122 @@ testLatePublishAndInvalidUuidRejection()
      assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
  }
 
@@ -8060,15 +8122,68 @@ index 01a57727..87b9bdf2 100644
 +    assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
 +}
 +
++void
++testPenPublishRetry()
++{
++    for (int failures : {1, 2}) {
++        host_iokit::reset();
++        TouchHarness th;
++        th.lock = IOLockAlloc();
++        th.penFailures = failures;
++        assert(th.follow.start(&TouchHarness::onPower, &th, &TouchHarness::onDisplayPublished));
++        auto *panel = new IOService("NativeGopDisplay");
++        const char *uuid = "4E474F50-4449-5350-0000-000000008750";
++        panel->setProperty("IOMFBUUID", uuid);
++        host_iokit::publishService(panel);
++        th.sync(1000);
++        auto *screen = th.screen;
++        assert(screen && !th.pen && !th.latch.hasPending());
++        assert(th.latch.penWaitMs(1000, 60000) == 500);
++        assert(th.latch.penWaitMs(1200, 2) == 2);
++        th.sync(1499);
++        assert(th.penAttempts == 1 && th.latch.penWaitMs(1499, 60000) == 1);
++        th.sync(1500);
++        if (failures == 1) assert(readPropString(th.pen, "displayUUID") == uuid);
++        else assert(!th.pen);
++        assert(!th.latch.hasPending() && th.latch.penWaitMs(1500, 60000) == 60000);
++        th.sync(3000);
++        assert(th.penAttempts == 2 && th.screen == screen && th.screenUpdates == 0);
++        th.teardown();
++        panel->release();
++        assert(host_iokit::liveLocks == 0 && host_iokit::liveNotifiers == 0 && host_iokit::liveObjects == 0);
++    }
++}
++
  void
  testPanelReplacementUpdatesScreenAndEventService()
  {
-@@ -149,6 +243,8 @@ int
+@@ -117,8 +256,10 @@ testPanelReplacementUpdatesScreenAndEventService()
+     // Unmarked instance publishes first with uuid1 -> screen & IOHIDEventService bind to uuid1.
+     auto *unmarked = new IOService("NativeGopDisplay");
+     unmarked->setProperty("IOMFBUUID", "00000000-0000-0000-0000-000000000001");
++    th.penFailures = 1;
+     host_iokit::publishService(unmarked);
+     th.sync();
++    assert(!th.pen && th.latch.penRetryAtMs);
+     assert(readPropString(th.screen, "displayUUID") == "00000000-0000-0000-0000-000000000001");
+     assert(readPropString(th.eventService, "displayUUID") == "00000000-0000-0000-0000-000000000001");
+
+@@ -130,6 +271,8 @@ testPanelReplacementUpdatesScreenAndEventService()
+     assert(th.kicks == 2 && th.latch.hasPending());
+     th.sync();
+     assert(th.screenUpdates == 1);
++    assert(!th.latch.penRetryAtMs && th.penAttempts == 2);
++    assert(readPropString(th.pen, "displayUUID") == "4E474F50-4449-5350-0000-000000008750");
+     assert(readPropString(th.screen, "displayUUID") == "4E474F50-4449-5350-0000-000000008750");
+     assert(readPropString(th.eventService, "displayUUID") == "4E474F50-4449-5350-0000-000000008750");
+     assert(th.uuidOnService == 1);
+@@ -149,6 +292,9 @@ int
  main()
  {
      testLatePublishAndInvalidUuidRejection();
 +    testExternalDisplayPublishesFirst();
 +    testPenFollowsInternalPanel();
++    testPenPublishRetry();
      testPanelReplacementUpdatesScreenAndEventService();
      std::printf("PASS touch display-sync host\n");
      return 0;

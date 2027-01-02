@@ -404,8 +404,8 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
             PREBUILT.hydrate_prebuilt(dist, root / "legacy", self.cfg)
             self.assertEqual((root / "legacy/UniXNU.efi").read_bytes(), old_menu)
             issues = PREBUILT.verify_prebuilt_dist(dist, self.cfg, require_current_drivers=True)
-            self.assertEqual(len(issues), 3, issues)
-            for feature in ("menu preferences", "scanout rect", "displayUUID"):
+            self.assertEqual(len(issues), 4, issues)
+            for feature in ("menu preferences", "scanout rect", "displayUUID", "pen startup retry"):
                 self.assertIn(feature, " ".join(issues))
 
             before = {p.name: PREBUILT.sha256_file(p) for p in dist.iterdir()}
@@ -417,6 +417,10 @@ class TestPrebuiltPackerCompliance(unittest.TestCase):
                 PREBUILT.pack_prebuilt(**args)
             with (out / "native-kexts/ErhaiTouch/Nt36536.o").open("ab") as obj:
                 obj.write(b"EldenPen: event service displayUUID\0")
+            with self.assertRaisesRegex(ValueError, "pen startup retry"):
+                PREBUILT.pack_prebuilt(**args)
+            with (out / "native-kexts/ErhaiTouch/Nt36536.o").open("ab") as obj:
+                obj.write(b"EldenPen: HID startup retry failed\0")
             for marker in (b"Menu prefs loaded\n\0", b"Menu prefs verified\n\0"):
                 with self.subTest(only=marker):
                     built.write_bytes(old_menu + marker)

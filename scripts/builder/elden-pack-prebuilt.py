@@ -735,6 +735,7 @@ DRIVER_MARKERS = (
 DRIVER_MARKERS_V11 = (
     ("NativeGopDisplay", "NativeGopDisplay.o", b"scanout rect", "display mirroring scanout rect"),
     ("ErhaiTouch", "Nt36536.o", b"EldenPen: event service displayUUID", "pen event service displayUUID"),
+    ("ErhaiTouch", "Nt36536.o", b"EldenPen: HID startup retry failed", "pen startup retry"),
 )
 
 

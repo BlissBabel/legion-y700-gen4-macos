@@ -2555,7 +2555,7 @@ workspace_ids = []
 severity = "P1"
 subsystem = "mirrored_scanout_and_pen"
 enforcement = "automated_guard"
-summary = "Validate a mirrored scanout against the active output mode. The external display has no boot framebuffer dimensions and dropping its destination rectangle stretches the desktop relative to the cursor. Keep both pen HID and its event service bound to the internal display across reconnects."
+summary = "Validate a mirrored scanout against the active output mode to avoid stretching the desktop relative to the cursor. Bind pen HID and its event service to the internal display across reconnects. Retry transient pen startup failure once without spinning the touch worker."
 guards = [
   "test_verify_release.py::test_mirror_flip_geometry",
   "test_verify_release.py::test_display_input_routing",
