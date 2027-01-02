@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "scripts/elden_kb.py",
   "counts": {
-    "total": 239,
+    "total": 240,
     "troubleshooting": 38,
-    "pitfalls": 178,
+    "pitfalls": 179,
     "playbook": 23
   },
   "entries": [
@@ -697,7 +697,7 @@
       "section": "7.10",
       "anchor": "#apple-id-missing-identity",
       "start_line": 384,
-      "end_line": 422,
+      "end_line": 424,
       "title": "7.10 机内安装器装机后 Apple ID 登录报「验证失败 发生未知错误」（缺 `EFI/DARWIN/IDENTITY.BIN`，Pitfall #158）",
       "display_title": "机内安装器装机后 Apple ID 登录报「验证失败 发生未知错误」（缺 `EFI/DARWIN/IDENTITY.BIN`，Pitfall #158）",
       "pitfalls": [
@@ -732,8 +732,8 @@
       "level": 3,
       "section": "7.11",
       "anchor": "#apple-music-nohls",
-      "start_line": 424,
-      "end_line": 433,
+      "start_line": 426,
+      "end_line": 435,
       "title": "7.11 Apple Music 在线播放失败或自动跳歌（HLS / `-42765`，Pitfall #160）",
       "display_title": "Apple Music 在线播放失败或自动跳歌（HLS / `-42765`，Pitfall #160）",
       "pitfalls": [
@@ -759,8 +759,8 @@
       "level": 3,
       "section": "7.12",
       "anchor": "#airplay-extend-display",
-      "start_line": 435,
-      "end_line": 451,
+      "start_line": 437,
+      "end_line": 453,
       "title": "7.12 MacBook 把平板当 AirPlay 扩展屏时连接成功但全黑（Pitfall #161）",
       "display_title": "MacBook 把平板当 AirPlay 扩展屏时连接成功但全黑（Pitfall #161）",
       "pitfalls": [
@@ -778,8 +778,8 @@
       "level": 3,
       "section": "7.13",
       "anchor": "#loginwindow-tccd-zombie-storm",
-      "start_line": 453,
-      "end_line": 462,
+      "start_line": 455,
+      "end_line": 464,
       "title": "7.13 开关「屏幕共享 / 远程管理」或辅助功能权限后黑屏（残留 `loginwindow` 实例风暴，Pitfall #162）",
       "display_title": "开关「屏幕共享 / 远程管理」或辅助功能权限后黑屏（残留 `loginwindow` 实例风暴，Pitfall #162）",
       "pitfalls": [
@@ -801,8 +801,8 @@
       "level": 2,
       "section": "8",
       "anchor": "#dual-usbc-charging",
-      "start_line": 464,
-      "end_line": 474,
+      "start_line": 466,
+      "end_line": 476,
       "title": "8. 双 USB-C 口（长边 / 短边）同时连电脑与充电行为说明",
       "display_title": "双 USB-C 口（长边 / 短边）同时连电脑与充电行为说明",
       "pitfalls": [],
@@ -821,8 +821,8 @@
       "level": 3,
       "section": "8.1",
       "anchor": "#windows-usb-serial-ssh",
-      "start_line": 476,
-      "end_line": 496,
+      "start_line": 478,
+      "end_line": 498,
       "title": "8.1 Windows / 跨平台通过 USB 串口（`ERHAIDBG3`）与 USB NCM / SSH 排障",
       "display_title": "Windows / 跨平台通过 USB 串口（`ERHAIDBG3`）与 USB NCM / SSH 排障",
       "pitfalls": [
@@ -852,8 +852,8 @@
       "level": 2,
       "section": "9",
       "anchor": "#screen-sharing",
-      "start_line": 498,
-      "end_line": 544,
+      "start_line": 500,
+      "end_line": 546,
       "title": "9. macOS 原生屏幕共享卡在“正在连接”（Issue #27）",
       "display_title": "macOS 原生屏幕共享卡在“正在连接”（Issue #27）",
       "pitfalls": [],
@@ -872,8 +872,8 @@
       "level": 2,
       "section": "10",
       "anchor": "#wifi-compat",
-      "start_line": 546,
-      "end_line": 555,
+      "start_line": 548,
+      "end_line": 557,
       "title": "10. Wi-Fi 连不上特定路由器或连上后假死断流（Pitfall #140 / #154 / #155）",
       "display_title": "Wi-Fi 连不上特定路由器或连上后假死断流（Pitfall #140 / #154 / #155）",
       "pitfalls": [
@@ -893,8 +893,8 @@
       "level": 2,
       "section": "11",
       "anchor": "#external-display",
-      "start_line": 557,
-      "end_line": 566,
+      "start_line": 559,
+      "end_line": 568,
       "title": "11. 外接显示器（DP / HDMI）分辨率、高刷与音频排障（Pitfall #112 / #125 / #126）",
       "display_title": "外接显示器（DP / HDMI）分辨率、高刷与音频排障（Pitfall #112 / #125 / #126）",
       "pitfalls": [
@@ -915,8 +915,8 @@
       "level": 2,
       "section": "12",
       "anchor": "#ota-unlock-tcc",
-      "start_line": 568,
-      "end_line": 583,
+      "start_line": 570,
+      "end_line": 585,
       "title": "12. 机内 OTA 授权与回滚、触控锁屏（`EldenUnlock`）与更新后权限失效（Pitfall #116 / #120 / #123 / #168）",
       "display_title": "机内 OTA 授权与回滚、触控锁屏（`EldenUnlock`）与更新后权限失效（Pitfall #116 / #120 / #123 / #168）",
       "pitfalls": [
@@ -948,8 +948,8 @@
       "level": 3,
       "section": "12.1",
       "anchor": "#ota-release-pairing",
-      "start_line": 585,
-      "end_line": 588,
+      "start_line": 587,
+      "end_line": 590,
       "title": "12.1 正式版旧键盘文件被拒绝，或系统和配套工具版本不一致（Pitfall #159）",
       "display_title": "正式版旧键盘文件被拒绝，或系统和配套工具版本不一致（Pitfall #159）",
       "pitfalls": [
@@ -968,8 +968,8 @@
       "level": 3,
       "section": "12.2",
       "anchor": "#thermal-emergency-sleep-black-screen",
-      "start_line": 590,
-      "end_line": 597,
+      "start_line": 592,
+      "end_line": 599,
       "title": "12.2 息屏/锁屏后按电源键永久黑屏，但调试口/SSH 在线且报 `Cannot sustain full wake due to emergency sleep`（Pitfall #164）",
       "display_title": "息屏/锁屏后按电源键永久黑屏，但调试口/SSH 在线且报 `Cannot sustain full wake due to emergency sleep`（Pitfall #164）",
       "pitfalls": [
@@ -992,8 +992,8 @@
       "level": 2,
       "section": "13",
       "anchor": "#known-investigating",
-      "start_line": 599,
-      "end_line": 618,
+      "start_line": 601,
+      "end_line": 620,
       "title": "13. 近期社区上报、尚在排查中的已知现象与临时规避",
       "display_title": "近期社区上报、尚在排查中的已知现象与临时规避",
       "pitfalls": [],
@@ -5141,13 +5141,37 @@
       "section": "#178",
       "anchor": "",
       "start_line": 2494,
-      "end_line": 2505,
-      "title": "Pitfall #178 [P1] desktop_window_controls",
+      "end_line": 2507,
+      "title": "Pitfall #178 [P1] center_update_window_and_multiboot_sparse_guard",
+      "display_title": "center_update_window_and_multiboot_sparse_guard",
+      "severity": "P1",
+      "subsystem": "center_update_window_and_multiboot_sparse_guard",
+      "pitfalls": [
+        178
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "center_update_window_and_multiboot_sparse_guard",
+        "hosting.sizingOptions = []",
+        "ANDROID_SPARSE_MAGIC"
+      ],
+      "excerpt": "Issue #119 and #69. NSHostingController with sizingOptions=[.preferredContentSize] on SystemUpdate's animated SwiftUI window triggered an AppKit _postWindowNeedsUpdateConstraints NSGenericException crash on macOS 27.3; use NSHostingView wi…"
+    },
+    {
+      "id": "pitfall:179",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#179",
+      "anchor": "",
+      "start_line": 2509,
+      "end_line": 2520,
+      "title": "Pitfall #179 [P1] desktop_window_controls",
       "display_title": "desktop_window_controls",
       "severity": "P1",
       "subsystem": "desktop_window_controls",
       "pitfalls": [
-        178
+        179
       ],
       "related_troubleshooting": [],
       "signatures": [

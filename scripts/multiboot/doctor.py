@@ -42,6 +42,8 @@ from .gpt_planner import (
 from .menu_builder import validate_unixnu_toml
 from .os_catalog import GUID_EFI_SYSTEM, GUID_MACOS_NVRAM, GUID_MS_BASIC_DATA
 
+ANDROID_SPARSE_MAGIC = b"\x3a\xff\x26\xed"  # 0xED26FF3A little-endian Android sparse image header
+
 # User-supplied local payloads that may legitimately be added in a later step when staging a template bundle
 USER_SUPPLIED_ESP_PATHS = frozenset({
     "/EFI/DARWIN/BOOT.BIN",
@@ -85,7 +87,20 @@ def _audit_qdl_xml(xml_path: Path, layout: dict) -> list[str]:
         count = int(a.get("num_partition_sectors", "0"))
         sec_sz = int(a.get("SECTOR_SIZE_IN_BYTES", "0"))
         fso = a.get("file_sector_offset")
+        filename = a.get("filename", "").strip()
+        sparse_flag = a.get("sparse", "false").strip().lower()
         end_incl = start + count - 1
+
+        if filename and sparse_flag != "true":
+            candidate = xml_path.parent / filename
+            if candidate.is_file():
+                with candidate.open("rb") as fh:
+                    magic = fh.read(4)
+                if magic == ANDROID_SPARSE_MAGIC:
+                    errs.append(
+                        f"{xml_path.name} #{idx} ({label}): '{filename}' has Android sparse header (0xED26FF3A) "
+                        f"but sparse={a.get('sparse', 'false')!r}; set sparse=\"true\" or unpack raw image first"
+                    )
 
         if sec_sz != SECTOR_SIZE:
             errs.append(f"{xml_path.name} #{idx} ({label}): SECTOR_SIZE_IN_BYTES={sec_sz} != {SECTOR_SIZE}")

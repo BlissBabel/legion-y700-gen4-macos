@@ -2494,6 +2494,21 @@ guards = [
 id = 178
 workspace_ids = []
 severity = "P1"
+subsystem = "center_update_window_and_multiboot_sparse_guard"
+enforcement = "automated_guard"
+summary = "Issue #119 and #69. NSHostingController with sizingOptions=[.preferredContentSize] on SystemUpdate's animated SwiftUI window triggered an AppKit _postWindowNeedsUpdateConstraints NSGenericException crash on macOS 27.3; use NSHostingView with sizingOptions=[] inside a scrollable resizable window. Also diagnose zero-length/inverted userdata GPT entries and flag qdl XML entries marking 0xED26FF3A Android sparse files as sparse=\"false\"."
+guards = [
+  "tools/SystemUpdate.swift::token:hosting.sizingOptions = []",
+  "tools/SystemUpdate.swift::token:_testVerifyHostingWindowNoConstraintLoop",
+  "tools/EldenToolbox/tests/test_elden_toolbox.swift::token:_testVerifyHostingWindowNoConstraintLoop",
+  "scripts/multiboot/doctor.py::token:ANDROID_SPARSE_MAGIC",
+  "test_multiboot_toolkit.py::test_pitfall178_zero_length_userdata_and_sparse_false_magic_guard",
+]
+
+[[pitfalls]]
+id = 179
+workspace_ids = []
+severity = "P1"
 subsystem = "desktop_window_controls"
 enforcement = "automated_guard"
 summary = "A disabled full-screen close button can acknowledge AXPress without closing. Recheck the focused window after leaving full screen. Minimize the QQ 7.0.6 login window to avoid its close crash."

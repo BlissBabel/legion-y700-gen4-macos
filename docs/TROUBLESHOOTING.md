@@ -5,7 +5,7 @@
 <!-- AUTO-INDEX:START -->
 ## 快速排障索引（症状 / 报错签名速查）
 
-> **命令行检索**覆盖本文、全部 178 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
+> **命令行检索**覆盖本文、全部 179 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
 > `python3 scripts/elden_kb.py search "<报错码或症状>" --json` · `python3 scripts/elden_kb.py diagnose <黑匣子日志.txt>`
 
 | 章节 | 症状 / 排障主题 | 关联 Pitfall | 跳转 |
@@ -419,7 +419,9 @@ scripts/restore_android_boot.sh --boot-img <259原厂boot_a.img> --allow-stock-o
     - **AirDrop（平板端设为「仅联系人」）**：发送方向（平板 → iPhone/Mac）正常，但接收方向对端看不到平板；根因为 `AirDropNW.IDS` 假名（pseudonym）预置报 `IDSPseudonymErrorDomain Code=400 "Invalid URI"`（与 IDS 注册失败同源），日常请将平板端保持「所有人」即可。
     - **Game Center**：面板登录与配置包缓存正常，但好友/联机等依赖 IDS 批量查询的功能受限。
   - **❌ 平台级硬件限制（无 Apple SEP → 服务端 BAA 拒签 IDS）**：macOS 26.7+/27 对 Apple 芯片机型（`Mac17,11`）的 **IDS 服务注册**强制要求安全隔区（SEP）出具出厂硬件引用密钥证明（BAA）。由于高通平台无 SEP，`identityservicesd` 报 `IDSBAASignerErrorDomain Code=4` / `x-apple-baa-error`，Apple 服务器拒绝注册全部 IDS 服务（`ErrorCode=20 / InternalErrorCode=31`，iMessage 报 `FTErrorDomain Code=6001`）。因此 **iMessage、FaceTime、接力（Handoff）、通用剪贴板、连续互通相机、iPhone 镜像、Apple Pay / 钱包** 均属硬件平台边界，无法通过本机设置绕过。
-  - **防账号风控提醒**：**请勿在已确认上述现象后高频反复重试登录 iMessage / FaceTime**，以免触发 Apple 服务器风控限制。
+  - **防账号风控提醒（重要）**：
+    - 即使 `IDENTITY.BIN` 与设备序列号正常，macOS 27.3 同平台上仍有部分账号在同意条款后遇到 `AKAuthenticationError -7003`（「无法更新账户 — 发生未知错误」，卡在 Apple 服务端认证页，属上游跟踪中的共性问题）。
+    - **严禁在报错后拿主力 Apple 账户在「系统设置 / App Store / Xcode / iMessage / FaceTime」中高频反复重试登录**，否则极易触发 Apple 新设备风控保护导致账号被锁定。建议优先使用备用测试账号并失败一次即停；如账号已被锁定，请直接前往 `iforgot.apple.com` 或联系 Apple 官方支持解锁，切勿继续在平板上重复提交密码。
 
 ### 7.11 Apple Music 在线播放失败或自动跳歌（HLS / `-42765`，Pitfall #160） {#apple-music-nohls}
 

@@ -910,6 +910,10 @@ struct TestEldenToolbox {
             assertionFailure("could not locate registry/plugins-v2.json from \(cwd.path)")
         }
 
+        await MainActor.run {
+            SystemUpdate._testVerifyHostingWindowNoConstraintLoop()
+        }
+        print("PASS: SystemUpdate NSHostingView sizingOptions=[] layout cycle test (Issue #119)")
         print("PASS: EldenToolbox probe parsing, unauthorized filtering, sorting, device identity, native GUI OTA diagnostics, Settings targets, and Protocol v2 store/packs")
     }
 }
