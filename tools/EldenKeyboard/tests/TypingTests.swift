@@ -467,6 +467,75 @@ struct TypingTests {
         print("PASS adjustable drag grip, ReopenTap cancellation, compact-container bounding & direct-touch coordinates")
     }
 
+    static func checkHapticsAndSpaceTrackpad() {
+        // Dual AW86937 default matches legacy shorthand preset 2 (motorMask=3, gain=0x4c, wave=2, 12ms).
+        let defaultPrefs = Preferences()
+        let defaultHaptic = defaultPrefs.hapticConfig
+        precondition(defaultHaptic.mode == .medium && defaultHaptic.motor == .both)
+        precondition(defaultHaptic.hardwareGain == 0x4c && defaultHaptic.packedCommand == 0x034c02)
+        precondition(defaultHaptic.duration == 0.012)
+        // 2D spacebar trackpad is strictly opt-in so existing 1D spaceCursor defaults remain unchanged.
+        precondition(defaultPrefs.spaceCursor && !defaultPrefs.effectiveSpaceTrackpad2D)
+
+        var customPrefs = Preferences()
+        customPrefs.effectiveHapticMode = .crisp
+        customPrefs.effectiveHapticIntensity = 0.50
+        customPrefs.effectiveHapticMotor = .left
+        customPrefs.effectiveSpaceTrackpad2D = true
+        precondition(customPrefs.hapticConfig.hardwareGain == 48)
+        precondition(customPrefs.hapticConfig.packedCommand == ((1 << 16) | (48 << 8) | 1))
+        precondition(customPrefs.hapticConfig.duration == 0.006)
+        customPrefs.effectiveHapticIntensity = 2.0 // clamped safely to 1.0 -> 0x60 cap
+        customPrefs.effectiveHapticMode = .heavy
+        customPrefs.effectiveHapticMotor = .right
+        precondition(customPrefs.hapticConfig.hardwareGain == 0x60)
+        precondition(customPrefs.hapticConfig.packedCommand == ((2 << 16) | (0x60 << 8) | 3))
+        let encoded = try! JSONEncoder().encode(customPrefs)
+        let decoded = try! JSONDecoder().decode(Preferences.self, from: encoded)
+        precondition(decoded.hapticConfig == customPrefs.hapticConfig)
+        precondition(decoded.effectiveSpaceTrackpad2D)
+
+        // Frame-rate consistent damped 2D SpaceTrackpadEngine physics.
+        var tp60 = SpaceTrackpadEngine()
+        var tp120 = SpaceTrackpadEngine()
+        tp60.begin(at: CGPoint(x: 200, y: 200), time: 0.0)
+        tp120.begin(at: CGPoint(x: 200, y: 200), time: 0.0)
+        var steps60 = 0, stepsY60 = 0
+        for i in 1...12 {
+            let (dx, dy) = tp60.update(to: CGPoint(x: 200 + CGFloat(i) * 8, y: 200 + CGFloat(i % 2)), time: Double(i) / 60.0)
+            steps60 += dx
+            stepsY60 += abs(dy)
+        }
+        var steps120 = 0, stepsY120 = 0
+        for i in 1...24 {
+            let (dx, dy) = tp120.update(to: CGPoint(x: 200 + CGFloat(i) * 4, y: 200 + CGFloat(i % 2)), time: Double(i) / 120.0)
+            steps120 += dx
+            stepsY120 += abs(dy)
+        }
+        precondition(steps60 >= 6 && abs(steps60 - steps120) <= 1)
+        precondition(stepsY60 == 0 && stepsY120 == 0)
+
+        var tpV = SpaceTrackpadEngine()
+        tpV.begin(at: CGPoint(x: 200, y: 200), time: 0.0)
+        var upSteps = 0, driftX = 0
+        for i in 1...15 {
+            let (dx, dy) = tpV.update(to: CGPoint(x: 200, y: 200 - CGFloat(i) * 6), time: Double(i) / 60.0)
+            driftX += abs(dx)
+            upSteps += dy
+        }
+        precondition(upSteps <= -3 && driftX == 0)
+
+        var revSteps = 0
+        for i in 1...10 {
+            let (dx, _) = tp60.update(to: CGPoint(x: 296 - CGFloat(i) * 10, y: 200), time: 0.2 + Double(i) / 60.0)
+            revSteps += dx
+        }
+        precondition(revSteps <= -4)
+        tp60.reset()
+        precondition(!tp60.active)
+        print("PASS AW86937 haptics config packing and opt-in 2D spacebar trackpad physics")
+    }
+
     @MainActor static func main() async throws {
         setbuf(stdout, nil)
         try await checkShortcuts()
@@ -476,6 +545,7 @@ struct TypingTests {
         checkPlacements()
         checkOptInLayoutsAndToolbars()
         checkGripAndRetap()
+        checkHapticsAndSpaceTrackpad()
         try checkSplit()
         try PackTests.run()
         checkNumberPad()

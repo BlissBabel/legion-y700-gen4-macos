@@ -10,6 +10,7 @@ struct SplitWindowTests {
         EldenKeyboardAppDelegate().verifyPresentation()
         let canvas = FullKeyboardCanvasView(frame: CGRect(x: 0, y: 0, width: 800, height: 300), preview: true)
         canvas.model = KeyboardState()
+        canvas.verifySpaceTrackpad()
         canvas.verifySingleSymbols()
         canvas.verifyLayout()
     }
@@ -162,6 +163,48 @@ private extension EldenKeyboardAppDelegate {
 
 @MainActor
 private extension FullKeyboardCanvasView {
+    func verifySpaceTrackpad() {
+        model.previewText = ""
+        model.prefs = Preferences()
+        model.prefs.board = .touch
+        model.prefs.glide = true
+        model.sourceMode = .english
+        lexicon = try! Lexicon(url: URL(fileURLWithPath: "Pinyin.txt"))
+        switchPage()
+        _ = capsTracker.syncSystemCapsLock(false)
+        func center(_ id: String) -> CGPoint {
+            let rect = keyRects.first { $0.0.id == id }!.1
+            return CGPoint(x: rect.midX, y: rect.midY)
+        }
+        let space = center("space")
+        let shift = center("lshift")
+        pointerDown(token: 1, point: space)
+        precondition(activeSlots[1]?.repeatTickTimer != nil)
+        pointerUp(token: 1, point: space, cancelled: false)
+        precondition(model.previewText == " ")
+
+        model.prefs.effectiveSpaceTrackpad2D = true
+        pointerDown(token: 1, point: space)
+        pointerDown(token: 2, point: shift)
+        activeSlots[1]?.holdTimer?.fire()
+        precondition(isSpaceTrackpadActive && effectiveFlags().contains(.maskShift))
+        pointerUp(token: 2, point: shift, cancelled: false)
+        precondition(effectiveFlags().isEmpty)
+        pointerUp(token: 1, point: space, cancelled: false)
+
+        pointerDown(token: 3, point: center("a"))
+        pointerMoved(token: 3, point: center("d"))
+        precondition(trail.path != nil)
+        pointerDown(token: 4, point: space)
+        pointerMoved(token: 4, point: center("f"))
+        precondition(trail.path == nil && rightTrail.path == nil && isTrackpadSelecting)
+        pointerUp(token: 3, point: center("d"), cancelled: false)
+        precondition(isSpaceTrackpadActive && !isTrackpadSelecting)
+        pointerUp(token: 4, point: center("f"), cancelled: true)
+        precondition(!isSpaceTrackpadActive && activeSlots.isEmpty && model.previewText == " ")
+        print("PASS Space repeat, Shift during pending trackpad hold, glide handoff and cancellation")
+    }
+
     func verifySingleSymbols() {
         model.previewText = ""
         model.prefs = Preferences()

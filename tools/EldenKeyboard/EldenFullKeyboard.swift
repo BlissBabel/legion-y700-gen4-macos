@@ -254,21 +254,35 @@ private final class KeyClickAudio: KeyClickOutput {
 
 private final class KeyHaptics {
     var enabled = true
+    var config = HapticConfig()
     private let queue = DispatchQueue(label:"org.elden.keyboard.feedback",qos:.userInteractive)
     // Bound the queue during a stalled driver without dropping ordinary two-finger taps.
     private let slots = DispatchSemaphore(value: 10)
     private var nextPulse: TimeInterval = 0  // feedback queue only
+    private var lastTickTime: TimeInterval = 0  // main actor only
 
-    private func sendPulse() -> kern_return_t {
+    private func sendPulse(command: UInt32) -> kern_return_t {
         guard let match = IOServiceMatching("ErhaiButtons") else { return kIOReturnNotReady }
         let service = IOServiceGetMatchingService(kIOMainPortDefault, match)
         guard service != IO_OBJECT_NULL else { return kIOReturnNotReady }
         defer { IOObjectRelease(service) }
-        let request: NSDictionary = ["elden-haptic-pulse": NSNumber(value:2)]
+        let request: NSDictionary = ["elden-haptic-pulse": NSNumber(value: command)]
         return IORegistryEntrySetCFProperties(service, request)
     }
 
     func pulse() {
+        enqueue(config)
+    }
+
+    /// Subtle micro-tick for cursor trackpad steps (6ms crisp wave at ~42% gain, rate-limited >= 28ms).
+    func tick() {
+        let now = CACurrentMediaTime()
+        guard now - lastTickTime >= 0.028 else { return }
+        lastTickTime = now
+        enqueue(HapticConfig(mode: .crisp, intensity: config.intensity * 0.42, motor: config.motor))
+    }
+
+    private func enqueue(_ cfg: HapticConfig) {
         guard enabled, slots.wait(timeout: .now()) == .success else { return }
         let expires = Date().addingTimeInterval(0.40)
         queue.async { [self] in
@@ -285,15 +299,16 @@ private final class KeyHaptics {
                 timer.cancel()
             }
             guard Date() < expires else { return }
-            var result = sendPulse()
+            let cmd = cfg.packedCommand
+            var result = sendPulse(command: cmd)
             // NotReady means neither motor started. Never replay a partial I/O failure.
             if result == kIOReturnNotReady {
                 Thread.sleep(forTimeInterval: 0.035)
                 guard Date() < expires else { return }
-                result = sendPulse()
+                result = sendPulse(command: cmd)
             }
-            // Preset 2 lasts 12 ms. The next GO stops the previous waveform.
-            nextPulse = CACurrentMediaTime() + 0.012
+            // Wait for the selected SRAM waveform duration (6 / 12 / 18 ms). The next GO stops the previous waveform.
+            nextPulse = CACurrentMediaTime() + cfg.duration
             if result != KERN_SUCCESS {
                 NSLog("[EldenKeyboard] haptic request failed 0x%08x", result)
             }
@@ -1089,6 +1104,10 @@ private final class FullKeyboardCanvasView: NSView {
         get { haptics.enabled }
         set { haptics.enabled = newValue }
     }
+    var hapticConfig: HapticConfig {
+        get { haptics.config }
+        set { haptics.config = newValue }
+    }
     private let callout = KeyCalloutPopup()
 
     private var stickyMods: [ModKind: StickyState] = [
@@ -1103,6 +1122,11 @@ private final class FullKeyboardCanvasView: NSView {
     }
 
     private var activeSlots: [Int: ActiveTouchSlot] = [:]
+    private var spaceTrackpadToken: Int? = nil
+    private var trackpadSelectTokens: Set<Int> = []
+    private var trackpadEngine = SpaceTrackpadEngine()
+    private var isSpaceTrackpadActive: Bool { spaceTrackpadToken != nil }
+    private var isTrackpadSelecting: Bool { !trackpadSelectTokens.isEmpty }
     private var releaseFlashKeyIds: Set<String> = []
     private var keyRects: [(KeyDef, CGRect)] = []
     private var layoutRows = [[KeyDef]]()
@@ -1673,15 +1697,89 @@ private final class FullKeyboardCanvasView: NSView {
         return model.prefs.shortcuts.first(where: { $0.id == id })
     }
 
+    private func canUseTouchSpaceTrackpad() -> Bool {
+        model.board == .touch && !model.prefs.split && model.panel.isEmpty
+            && model.activeCustomLayout == nil
+            && model.prefs.spaceCursor && model.prefs.effectiveSpaceTrackpad2D
+            && model.raw.isEmpty && !model.secure
+    }
+
+    private func activateSpaceTrackpad(_ slot: ActiveTouchSlot, at point: CGPoint) {
+        guard !slot.scrubbing else { return }
+        slot.stopRepeat()
+        slot.scrubbing = true
+        markHeldModifiersAsChordUsed()
+        spaceTrackpadToken = slot.token
+        trackpadSelectTokens.removeAll()
+        // Reconcile pre-existing non-owner contacts so hidden keys cannot fire or repeat:
+        // preserve held modifiers, retire ordinary key slots, and transfer them to selection.
+        for (otherToken, otherSlot) in Array(activeSlots) where otherToken != slot.token {
+            if let key = otherSlot.key, case .modifier = key.action {
+                otherSlot.cancelHold()
+                continue
+            }
+            if let ownerID = otherSlot.holdShortcutOwner {
+                otherSlot.holdShortcutOwner = nil
+                if model.shortcutPress.owner == .gesture(ownerID) {
+                    model.shortcutPress.stop()
+                }
+            }
+            if otherSlot.holdReady { callout.hideNow() }
+            if otherSlot.gliding { clearTrail() }
+            otherSlot.stopRepeat()
+            activeSlots.removeValue(forKey: otherToken)
+            trackpadSelectTokens.insert(otherToken)
+        }
+        trackpadEngine.begin(at: point, time: CACurrentMediaTime())
+        haptics.pulse()
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let t = CATransition()
+            t.type = .fade
+            t.duration = 0.13
+            layer?.add(t, forKey: "trackpad")
+        }
+        redraw()
+    }
+
+    private func deactivateSpaceTrackpad(animated: Bool = true) {
+        guard spaceTrackpadToken != nil || !trackpadSelectTokens.isEmpty else { return }
+        spaceTrackpadToken = nil
+        trackpadSelectTokens.removeAll()
+        trackpadEngine.reset()
+        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let t = CATransition()
+            t.type = .fade
+            t.duration = 0.13
+            layer?.add(t, forKey: "trackpad")
+        }
+        redraw()
+    }
+
     private func startPress(token: Int) {
         guard let slot = activeSlots[token] else { return }
         slot.stopRepeat()
         guard let key = slot.key else { return }
         if case .modifier = key.action {
-            for other in activeSlots.values {
+            // Modifiers suppress alternate characters, but can be held while Space arms the trackpad.
+            for other in activeSlots.values where other.key?.hold != nil {
                 if other.holdReady { callout.hideNow() }
                 other.cancelHold()
             }
+        }
+        if key.id == "space" && slot.origin == "space" && canUseTouchSpaceTrackpad() {
+            // Optional iOS-style long-press on Spacebar transforms the Touch layout into a 2D cursor trackpad.
+            let timer = Timer(timeInterval: 0.26, repeats: false) { [weak self, weak slot] timer in
+                MainActor.assumeIsolated {
+                    guard let self, let slot, self.activeSlots[slot.token] === slot,
+                          slot.holdTimer === timer, !slot.scrubbing,
+                          self.canUseTouchSpaceTrackpad() else { return }
+                    let pt = slot.path.last ?? CGPoint(x: slot.rect.midX, y: slot.rect.midY)
+                    self.activateSpaceTrackpad(slot, at: pt)
+                }
+            }
+            slot.holdTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+            return
         }
         if !key.repeatable || (key.id == "space" && !model.raw.isEmpty) {
             armHold(slot, key: key)
@@ -1711,6 +1809,12 @@ private final class FullKeyboardCanvasView: NSView {
     private func pointerDown(token: Int, point: CGPoint) {
         model.shortcutPress.stop()
         if model.strip != .normal { model.strip = .normal }
+        if isSpaceTrackpadActive && token != spaceTrackpadToken {
+            trackpadSelectTokens.insert(token)
+            haptics.tick()
+            redraw()
+            return
+        }
         if let prev = activeSlots.removeValue(forKey: token) {
             prev.stopRepeat()
             invalidateKey(prev.key,prev.rect)
@@ -1740,6 +1844,7 @@ private final class FullKeyboardCanvasView: NSView {
     }
 
     private func pointerMoved(token: Int, point: CGPoint) {
+        if trackpadSelectTokens.contains(token) { return }
         guard let slot = activeSlots[token] else { return }
         if let ownerID = slot.holdShortcutOwner {
             if !slot.rect.insetBy(dx: -24, dy: -24).contains(point) {
@@ -1774,6 +1879,10 @@ private final class FullKeyboardCanvasView: NSView {
     }
 
     private func pointerUp(token: Int, point: CGPoint, cancelled: Bool) {
+        if trackpadSelectTokens.remove(token) != nil {
+            redraw()
+            return
+        }
         guard let slot = activeSlots.removeValue(forKey: token) else { return }
         let held = slot.holdReady && effectiveFlags().isEmpty
         if slot.holdReady { callout.hideNow() }
@@ -1807,7 +1916,11 @@ private final class FullKeyboardCanvasView: NSView {
             if !cancelled && effectiveFlags().isEmpty { finishGlide(slot,point:point) }
             return
         }
-        if slot.scrubbing { clearOneShotStickyModifiers(); return }
+        if slot.scrubbing {
+            if token == spaceTrackpadToken { deactivateSpaceTrackpad(animated: !cancelled) }
+            clearOneShotStickyModifiers()
+            return
+        }
         guard !cancelled, let key = slot.key,
               !held || slot.rect.insetBy(dx: -2, dy: -2).contains(point) else {
             return
@@ -1880,6 +1993,10 @@ private final class FullKeyboardCanvasView: NSView {
     func drawKeys(_ dirtyRect: NSRect) {
         if keyRects.isEmpty { recomputeRects() }
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if isSpaceTrackpadActive {
+            drawSpaceTrackpad(in: dirtyRect, isDark: isDark)
+            return
+        }
         let shiftActive = isShiftEffective()
         let heldMods = heldModifiers()
         let heldIds = Set(activeSlots.values.compactMap { $0.holdReady ? $0.key?.id : nil })
@@ -2087,6 +2204,76 @@ private final class FullKeyboardCanvasView: NSView {
                 NSBezierPath(ovalIn: dotRect).fill()
             }
         }
+    }
+
+    private func drawSpaceTrackpad(in dirtyRect: NSRect, isDark: Bool) {
+        var padBounds = CGRect.null
+        for (key, rect) in keyRects {
+            if key.style == .chin { continue }
+            padBounds = padBounds.union(rect)
+            guard rect.intersects(dirtyRect) else { continue }
+            let radius: CGFloat = min(9.5, rect.height * 0.22)
+            let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+            let fill = isDark ? NSColor(white: 0.25, alpha: 0.26) : NSColor(white: 0.96, alpha: 0.34)
+            fill.setFill()
+            path.fill()
+            let stroke = isDark ? NSColor.white.withAlphaComponent(0.06) : NSColor.black.withAlphaComponent(0.05)
+            stroke.setStroke()
+            path.lineWidth = 0.5
+            path.stroke()
+        }
+
+        let area = padBounds.isNull ? bounds.insetBy(dx: 8, dy: 8) : padBounds.insetBy(dx: -1, dy: -1)
+        let areaPath = NSBezierPath(roundedRect: area, xRadius: 12, yRadius: 12)
+        let selecting = isTrackpadSelecting
+        let tint: NSColor = selecting
+            ? NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.14 : 0.10)
+            : (isDark ? NSColor(white: 0.18, alpha: 0.22) : NSColor(white: 0.98, alpha: 0.25))
+        tint.setFill()
+        areaPath.fill()
+        let border: NSColor = selecting
+            ? NSColor.controlAccentColor.withAlphaComponent(0.75)
+            : (isDark ? NSColor.white.withAlphaComponent(0.16) : NSColor.black.withAlphaComponent(0.12))
+        border.setStroke()
+        areaPath.lineWidth = selecting ? 1.5 : 0.8
+        areaPath.stroke()
+
+        let caption = selecting ? "扩选文本中" : "光标触控板 · 双指按住扩选"
+        let fg = selecting
+            ? NSColor.controlAccentColor
+            : (isDark ? NSColor.white.withAlphaComponent(0.62) : NSColor.black.withAlphaComponent(0.52))
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: fg,
+        ]
+        let sz = (caption as NSString).size(withAttributes: attrs)
+        let pillW = sz.width + 24
+        let pillH: CGFloat = 24
+        let pillRect = CGRect(x: area.midX - pillW / 2, y: area.minY + 12, width: pillW, height: pillH)
+        let pillBg = selecting
+            ? NSColor.controlAccentColor.withAlphaComponent(0.14)
+            : (isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.05))
+        pillBg.setFill()
+        NSBezierPath(roundedRect: pillRect, xRadius: pillH / 2, yRadius: pillH / 2).fill()
+        (caption as NSString).draw(
+            at: NSPoint(x: pillRect.midX - sz.width / 2, y: pillRect.midY - sz.height / 2),
+            withAttributes: attrs
+        )
+
+        let p = CGPoint(
+            x: max(area.minX + 18, min(area.maxX - 18, trackpadEngine.filteredPoint.x)),
+            y: max(area.minY + 18, min(area.maxY - 18, trackpadEngine.filteredPoint.y))
+        )
+        let haloRect = CGRect(x: p.x - 20, y: p.y - 20, width: 40, height: 40)
+        NSColor.controlAccentColor.withAlphaComponent(selecting ? 0.24 : 0.14).setFill()
+        NSBezierPath(ovalIn: haloRect).fill()
+        NSColor.controlAccentColor.withAlphaComponent(selecting ? 0.72 : 0.42).setStroke()
+        let ring = NSBezierPath(ovalIn: haloRect.insetBy(dx: 0.75, dy: 0.75))
+        ring.lineWidth = 1.2
+        ring.stroke()
+        let coreRect = CGRect(x: p.x - 4.5, y: p.y - 4.5, width: 9, height: 9)
+        NSColor.controlAccentColor.withAlphaComponent(0.92).setFill()
+        NSBezierPath(ovalIn: coreRect).fill()
     }
 
     func cleanup() {
@@ -2456,6 +2643,7 @@ private extension FullKeyboardCanvasView {
     }
 
     func switchPage(symbolSlide direction: Int = 0) {
+        deactivateSpaceTrackpad(animated: false)
         if activeSlots.values.contains(where: { $0.holdShortcutOwner != nil }) {
             model.shortcutPress.stop()
         }
@@ -2554,6 +2742,7 @@ private extension FullKeyboardCanvasView {
                 cycleSource()
             case "声音": model.prefs.sounds.toggle()
             case "振动": model.prefs.haptics.toggle()
+            case "试震": haptics.pulse()
             case "自动弹": model.prefs.auto.toggle()
             case "原生中文": model.prefs.builtinPinyin = !model.prefs.usesBuiltinPinyin
             case "数字行": model.prefs.numberRow.toggle()
@@ -2738,6 +2927,28 @@ private extension FullKeyboardCanvasView {
             slot.key = nil  // A page gesture must never commit the key where it began.
             slot.symbolPaging = true
             callout.hideNow()
+            return true
+        }
+        if slot.origin == "space" && canUseTouchSpaceTrackpad() {
+            slot.path = [first, point]
+            if !slot.scrubbing {
+                if hypot(point.x - first.x, point.y - first.y) >= 14.0 {
+                    activateSpaceTrackpad(slot, at: point)
+                }
+                return true
+            }
+            let (dx, dy) = trackpadEngine.update(to: point, time: CACurrentMediaTime())
+            let flags = effectiveFlags().union(isTrackpadSelecting ? .maskShift : [])
+            if dx != 0 {
+                let code = CGKeyCode(dx > 0 ? kVK_RightArrow : kVK_LeftArrow)
+                for _ in 0..<abs(dx) { injector?.tapKey(code, flags: flags) }
+            }
+            if dy != 0 {
+                let code = CGKeyCode(dy > 0 ? kVK_DownArrow : kVK_UpArrow)
+                for _ in 0..<abs(dy) { injector?.tapKey(code, flags: flags) }
+            }
+            if dx != 0 || dy != 0 { haptics.tick() }
+            redraw()
             return true
         }
         if slot.origin == "space" && model.prefs.spaceCursor && model.raw.isEmpty && !model.secure {
@@ -4702,6 +4913,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         if preview { cv.switchPage() } else { cv.inputSourceChanged() }
         cv.sound.enabled = model.prefs.sounds
         cv.hapticEnabled = model.prefs.haptics
+        cv.hapticConfig = model.prefs.hapticConfig
         let names = [
             "bs": "⌫", "del": "⌦", "esc": "Esc", "space": "Space", "ret": "Return", "tab": "Tab", "up": "↑",
             "down": "↓", "left": "←", "right": "→",
@@ -4750,7 +4962,15 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             }
             if prefs.haptics != previous.haptics {
                 cv.hapticEnabled = prefs.haptics
+                cv.hapticConfig = prefs.hapticConfig
                 if prefs.haptics { cv.previewHaptics() }
+            } else if prefs.hapticConfig != previous.hapticConfig {
+                cv.hapticConfig = prefs.hapticConfig
+                if prefs.haptics && (prefs.effectiveHapticMode != previous.effectiveHapticMode
+                    || prefs.effectiveHapticMotor != previous.effectiveHapticMotor)
+                {
+                    cv.previewHaptics()
+                }
             }
             if prefs.auto != previous.auto {
                 self.resetFocus()
