@@ -312,6 +312,58 @@ LockShortcut().testLockShortcut()
 print("PASS: lock shortcut warns on rejection and closes only on success")
 TESTS
 
+# Drive the real probe completion and wake checks synchronously.
+cat >> "$tmp/main.swift" <<'TESTS'
+private final class WakeProbe {
+    var loginMode: EldenLoginMode? = .touch
+    let loginProbe = 2
+    var state = EldenLockWakeState()
+    var wakeCheckWorks = [Int]()
+    var switches = 0
+    static var answer: EldenLoginMode?
+    static func queryLoginMode() -> EldenLoginMode? { answer }
+    static func isMainDisplayAsleep() -> Bool { false }
+    static func isSessionOnConsole() -> Bool { true }
+    static func isSessionScreenLocked() -> Bool { false }
+    func switchToLockScreen() -> Bool {
+        guard resolveLoginMode() == .touch else { return false }
+        switches += 1
+        return state.beginSwitchAttempt(onConsole: true)
+    }
+    func complete(_ mode: EldenLoginMode?, probe: Int = 2) {
+TESTS
+sed -n '/guard probe == self.loginProbe/,/self.loginMode = mode$/p' EldenStatus.swift >> "$tmp/main.swift"
+echo '    }' >> "$tmp/main.swift"
+sed -n '/^    private func resolveLoginMode()/,/^    }$/p; /^    private func checkWakeLock(at /,/^    }$/p' EldenStatus.swift >> "$tmp/main.swift"
+cat >> "$tmp/main.swift" <<'TESTS'
+    func wake() {
+        state.onDisplaySleepBegan(onConsole: true)
+        complete(nil)
+        complete(.native, probe: 1)
+        assert(state.onDisplayWakeCompleted(onConsole: true, screenLocked: false))
+        checkWakeLock(at: .primary)
+        if loginMode == .touch {
+            assert(switches == 1)
+        } else {
+            assert(switches == 0 && state.pendingLockAfterSleep)
+        }
+        Self.answer = .touch
+        checkWakeLock(at: .rescue)
+    }
+}
+do {
+    let cached = WakeProbe()
+    cached.wake()
+    assert(cached.switches == 1)
+    let invalidated = WakeProbe()
+    invalidated.loginMode = nil // authentication settings changed
+    WakeProbe.answer = nil
+    invalidated.wake()
+    assert(invalidated.switches == 1)
+}
+print("PASS: wake retains a confirmed login mode and retries after a missing first probe")
+TESTS
+
 # Keep synthetic pending records out of the running desktop's gate & shared handoff file.
 sed -e "s|/org.elden.login-switch.lock|/${tmp##*/}/test.lock|" \
     -e "s|/Users/Shared/elden-fus-handoff|$tmp/test-fus-handoff|" \

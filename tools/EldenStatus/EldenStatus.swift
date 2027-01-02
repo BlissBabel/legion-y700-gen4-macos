@@ -5112,9 +5112,10 @@ final class EldenLockManager: NSObject {
         DispatchQueue.global(qos: .utility).async {
             let mode = Self.queryLoginMode()
             Task { @MainActor in
-                guard probe == self.loginProbe else { return }
+                // Only an explicit login-provider change invalidates a confirmed mode.
+                guard probe == self.loginProbe, let mode else { return }
                 self.loginMode = mode
-                if rescueIfNativeLocked && mode != nil {
+                if rescueIfNativeLocked {
                     self.rescueNativeLockIfNeeded()
                 }
             }
@@ -5604,6 +5605,8 @@ final class EldenLockManager: NSObject {
     private func checkWakeLock(at check: EldenLockWakeState.WakeCheck) {
         if check == .rescue { wakeCheckWorks.removeAll() }
         guard !Self.isMainDisplayAsleep(), Self.isSessionOnConsole(),
+              // If the daemon is still waking, leave the request for the rescue check.
+              check == .rescue || resolveLoginMode() != nil,
               state.consumeWakeLockRequest(screenLocked: Self.isSessionScreenLocked(), at: check) else { return }
         _ = switchToLockScreen()
     }

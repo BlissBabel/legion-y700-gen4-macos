@@ -2621,6 +2621,7 @@ guards = [
   "scripts/elden_powerkey_sleep.c::token:eldenCopyInternalDisplay()",
   "tools/EldenPowerKeySleep/test_powerkey_bridge.sh::token:internal panel blank and wake",
   "tools/EldenStatus/test_lock_manager.sh::token:testLockShortcut()",
+  "tools/EldenStatus/test_lock_manager.sh::token:wake retains a confirmed login mode",
   "tools/EldenUnlock/tests/test_unlock_daemon.mm::token:testLoginStatus()",
   "tools/EldenToolbox/tests/test_elden_toolbox.swift::token:pendingLogin",
   "test_verify_release.py::test_selfcheck_unlock_hygiene_and_presleep_cli_flags",
