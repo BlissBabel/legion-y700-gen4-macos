@@ -1553,6 +1553,7 @@ struct EldenPluginFeedSource: Codable, Equatable, Identifiable, Sendable {
 
 struct EldenPluginFeedStore: Codable, Equatable, Sendable {
     static let officialFeedURL = "https://raw.githubusercontent.com/chenyuhao0628/legion-y700-gen4-macos/main/registry/plugins-v2.json"
+    static let communityIndexURL = "https://raw.githubusercontent.com/chenyuhao0628/legion-y700-gen4-macos/plugin-index/community-v2.json"
     static let officialFeed = EldenPluginFeedSource(
         id: "org.elden.official",
         name: "官方精选源",
@@ -1621,6 +1622,30 @@ struct EldenPluginFeedStore: Codable, Equatable, Sendable {
     }
 }
 
+struct EldenDiscoveredFeed: Codable, Equatable, Identifiable, Sendable {
+    let id: String
+    let name: String
+    let description: String?
+    let url: String
+    let repoURL: String?
+    let author: String?
+    let stars: Int?
+    let updatedAt: String?
+    let itemCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, description, url, author, stars
+        case repoURL = "repo_url"
+        case updatedAt = "updated_at"
+        case itemCount = "item_count"
+    }
+
+    var effectiveRepoURL: URL? {
+        guard let repoURL, let u = URL(string: repoURL), u.scheme?.lowercased() == "https", u.host != nil else { return nil }
+        return u
+    }
+}
+
 struct EldenStoreCatalogItem: Codable, Equatable, Identifiable, Sendable {
     let id: String
     let name: String
@@ -1635,13 +1660,58 @@ struct EldenStoreCatalogItem: Codable, Equatable, Identifiable, Sendable {
     let previewURL: String?
     let capabilities: [String]?
     let minHostVersion: String?
+    let stars: Int?
+    let updatedAt: String?
+    let repoURL: String?
+    let sourceRepo: String?
+
+    init(
+        id: String,
+        name: String,
+        version: String,
+        author: String? = nil,
+        description: String? = nil,
+        kind: String,
+        slot: String? = nil,
+        downloadURL: String,
+        mirrorURLs: [String]? = nil,
+        sha256: String? = nil,
+        previewURL: String? = nil,
+        capabilities: [String]? = nil,
+        minHostVersion: String? = nil,
+        stars: Int? = nil,
+        updatedAt: String? = nil,
+        repoURL: String? = nil,
+        sourceRepo: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.version = version
+        self.author = author
+        self.description = description
+        self.kind = kind
+        self.slot = slot
+        self.downloadURL = downloadURL
+        self.mirrorURLs = mirrorURLs
+        self.sha256 = sha256
+        self.previewURL = previewURL
+        self.capabilities = capabilities
+        self.minHostVersion = minHostVersion
+        self.stars = stars
+        self.updatedAt = updatedAt
+        self.repoURL = repoURL
+        self.sourceRepo = sourceRepo
+    }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, version, author, description, kind, slot, sha256, capabilities
+        case id, name, version, author, description, kind, slot, sha256, capabilities, stars
         case downloadURL = "download_url"
         case mirrorURLs = "mirror_urls"
         case previewURL = "preview_url"
         case minHostVersion = "min_host_version"
+        case updatedAt = "updated_at"
+        case repoURL = "repo_url"
+        case sourceRepo = "source_repo"
     }
 
     var parsedKind: EldenPluginKind {
@@ -1652,6 +1722,48 @@ struct EldenStoreCatalogItem: Codable, Equatable, Identifiable, Sendable {
         guard let slot else { return nil }
         return EldenPluginSlot(rawValue: slot)
     }
+
+    var effectiveRepoURL: URL? {
+        if let repoURL, let u = URL(string: repoURL), u.scheme?.lowercased() == "https", u.host != nil {
+            return u
+        }
+        if let sourceRepo, !sourceRepo.isEmpty,
+           let u = URL(string: "https://github.com/\(sourceRepo)") {
+            return u
+        }
+        if let comps = URLComponents(string: downloadURL),
+           comps.host?.lowercased() == "github.com" {
+            let parts = comps.path.split(separator: "/")
+            if parts.count >= 2 {
+                return URL(string: "https://github.com/\(parts[0])/\(parts[1])")
+            }
+        }
+        return nil
+    }
+
+    func enriched(stars: Int?, updatedAt: String?, sourceRepo: String?) -> EldenStoreCatalogItem {
+        let resolvedRepo = self.sourceRepo ?? sourceRepo
+        let resolvedRepoURL = self.repoURL ?? resolvedRepo.map { "https://github.com/\($0)" }
+        return EldenStoreCatalogItem(
+            id: id,
+            name: name,
+            version: version,
+            author: author,
+            description: description,
+            kind: kind,
+            slot: slot,
+            downloadURL: downloadURL,
+            mirrorURLs: mirrorURLs,
+            sha256: sha256,
+            previewURL: previewURL,
+            capabilities: capabilities,
+            minHostVersion: minHostVersion,
+            stars: self.stars ?? stars,
+            updatedAt: self.updatedAt ?? updatedAt,
+            repoURL: resolvedRepoURL,
+            sourceRepo: resolvedRepo
+        )
+    }
 }
 
 struct EldenStoreCatalog: Codable, Equatable, Sendable {
@@ -1659,35 +1771,70 @@ struct EldenStoreCatalog: Codable, Equatable, Sendable {
     let feedName: String
     let updatedAt: String?
     let items: [EldenStoreCatalogItem]
+    let discoveredFeeds: [EldenDiscoveredFeed]?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
         case feedName = "feed_name"
         case updatedAt = "updated_at"
         case items
+        case discoveredFeeds = "discovered_feeds"
     }
 }
 
 enum EldenPluginFeedURLResolver {
-    static func feedURLs(_ feed: EldenPluginFeedSource) -> [URL] {
-        let originals = candidateURLs(for: feed.url)
-        guard feed.isOfficial, feed.url == EldenPluginFeedStore.officialFeedURL else { return originals }
-        return [URL(string: "https://elden.0v0.live/api/v1/plugins/official")!] + originals
-    }
+    static let officialCharityFallbackURL = "https://elden.0v0.live/api/v1/plugins/official"
 
     private static let githubMirrorPrefixes = [
         "https://gh-proxy.org/",
         "https://wget.la/",
     ]
 
-    static func candidateURLs(for primary: String, mirrors: [String] = []) -> [URL] {
-        var rawList = [primary] + mirrors
+    static func jsdelivrURL(for rawURL: String) -> String? {
+        guard let comps = URLComponents(string: rawURL),
+              comps.scheme?.lowercased() == "https",
+              comps.host?.lowercased() == "raw.githubusercontent.com" else {
+            return nil
+        }
+        let parts = comps.path.split(separator: "/", omittingEmptySubsequences: true)
+        guard parts.count >= 4 else { return nil }
+        let owner = parts[0]
+        let repo = parts[1]
+        let ref = parts[2]
+        let rest = parts.dropFirst(3).joined(separator: "/")
+        return "https://cdn.jsdelivr.net/gh/\(owner)/\(repo)@\(ref)/\(rest)"
+    }
+
+    static func feedURLs(_ feed: EldenPluginFeedSource) -> [URL] {
+        let mirrored = candidateURLs(for: feed.url, preferMirrors: true)
+        guard feed.isOfficial, feed.url == EldenPluginFeedStore.officialFeedURL else { return mirrored }
+        // Official feed prefers mirrors & GitHub raw first; charity relay is strictly last-resort fallback.
+        return mirrored + [URL(string: officialCharityFallbackURL)!]
+    }
+
+    static func communityIndexURLs() -> [URL] {
+        // Community index never touches the charity relay server.
+        candidateURLs(for: EldenPluginFeedStore.communityIndexURL, preferMirrors: true)
+    }
+
+    static func candidateURLs(for primary: String, mirrors: [String] = [], preferMirrors: Bool = false) -> [URL] {
+        var githubMirrors: [String] = []
+        var cdnFallbacks: [String] = []
         if let comps = URLComponents(string: primary),
            let host = comps.host?.lowercased(),
            (host == "github.com" || host == "raw.githubusercontent.com") {
             for prefix in githubMirrorPrefixes {
-                rawList.append(prefix + primary)
+                githubMirrors.append(prefix + primary)
             }
+            if let jsd = jsdelivrURL(for: primary) {
+                cdnFallbacks.append(jsd)
+            }
+        }
+        let rawList: [String]
+        if preferMirrors {
+            rawList = mirrors + githubMirrors + [primary] + cdnFallbacks
+        } else {
+            rawList = [primary] + mirrors + githubMirrors + cdnFallbacks
         }
         var seen = Set<String>()
         var out: [URL] = []

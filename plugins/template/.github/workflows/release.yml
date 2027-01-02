@@ -11,9 +11,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Validate manifest and prepare assets
         run: python3 pack_eldenpack.py plugin --github "$GITHUB_REPOSITORY" --tag "$GITHUB_REF_NAME"
-      - name: Publish both assets together
+      - name: Publish release assets together
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --latest \
-            dist/plugin.eldenpack dist/elden-plugin.json
+            dist/*.eldenpack dist/elden-plugin.json

@@ -861,8 +861,12 @@ struct TestEldenToolbox {
             fatalError("expected valid https feed")
         }
         let officialURLs = EldenPluginFeedURLResolver.feedURLs(feedStore.feeds[0])
-        precondition(officialURLs.first?.absoluteString == "https://elden.0v0.live/api/v1/plugins/official")
-        precondition(officialURLs.dropFirst().first?.absoluteString == EldenPluginFeedStore.officialFeedURL)
+        precondition(officialURLs.first?.absoluteString.hasPrefix("https://gh-proxy.org/") == true, "official feed should prefer mirrors first")
+        precondition(officialURLs.contains { $0.absoluteString == EldenPluginFeedStore.officialFeedURL })
+        precondition(officialURLs.contains { $0.host == "cdn.jsdelivr.net" })
+        precondition(officialURLs.last?.absoluteString == EldenPluginFeedURLResolver.officialCharityFallbackURL, "charity relay must be last-resort fallback")
+        let communityURLs = EldenPluginFeedURLResolver.communityIndexURLs()
+        precondition(communityURLs.count == 4 && communityURLs.allSatisfy { $0.host != "elden.0v0.live" }, "community index must never touch charity server")
         precondition(EldenPluginFeedURLResolver.feedURLs(customFeed).map(\.absoluteString) == [customFeed.url])
         precondition(feedStore.feeds.count == 2)
         feedStore.removeCustomFeed(id: feedStore.feeds[0].id)
@@ -874,7 +878,7 @@ struct TestEldenToolbox {
             for: "https://raw.githubusercontent.com/org/repo/main/registry/plugins-v2.json",
             mirrors: ["http://insecure.example/x.json"]
         )
-        precondition(ghUrls.count == 3, "expected official + 2 HTTPS mirrors, got \(ghUrls)")
+        precondition(ghUrls.count == 4, "expected raw + 2 proxy mirrors + jsDelivr, got \(ghUrls)")
         precondition(ghUrls.allSatisfy { $0.scheme == "https" })
 
         let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
@@ -906,32 +910,125 @@ struct TestEldenToolbox {
             packer.waitUntilExit()
             precondition(packer.terminationStatus == 0)
             let metadata = try Data(contentsOf: generated.appendingPathComponent("dist/elden-plugin.json"))
-            let search = Data(#"{"incomplete_results":false,"total_count":2,"items":[{"full_name":"Community/Frost"},{"full_name":"Other/Frost"}]}"#.utf8)
+
+            // Multi-plugin collection repository matching & anti-spoofing
+            let validMulti = EldenStoreCatalogItem(
+                id: "io.github.alice.themes.neon",
+                name: "霓虹主题",
+                version: "1.0.0",
+                author: "Alice",
+                description: "高对比霓虹配色",
+                kind: "theme_pack",
+                slot: "keyboard.theme",
+                downloadURL: "https://github.com/Alice/Themes/releases/download/v2.0.0/neon.eldenpack",
+                mirrorURLs: [],
+                sha256: String(repeating: "a", count: 64),
+                capabilities: [],
+                minHostVersion: "3.1.0",
+                stars: 50,
+                updatedAt: "2027-01-02T09:00:00Z",
+                repoURL: "https://github.com/Alice/Themes",
+                sourceRepo: "Alice/Themes"
+            )
+            precondition(PluginStore.matches(validMulti, repository: "Alice/Themes"))
+            precondition(!PluginStore.matches(validMulti, repository: "Bob/Themes"))
+            let badMultiURL = EldenStoreCatalogItem(
+                id: "io.github.alice.themes.neon",
+                name: "外链攻击",
+                version: "1.0.0",
+                kind: "theme_pack",
+                slot: "keyboard.theme",
+                downloadURL: "https://evil.example/neon.eldenpack",
+                mirrorURLs: [],
+                sha256: String(repeating: "a", count: 64),
+                capabilities: []
+            )
+            precondition(!PluginStore.matches(badMultiURL, repository: "Alice/Themes"))
+
+            let search = Data(#"{"incomplete_results":false,"total_count":2,"items":[{"full_name":"Community/Frost","stargazers_count":12,"pushed_at":"2027-01-01T12:00:00Z"},{"full_name":"Other/Frost","stargazers_count":1}]}"#.utf8)
+            let feedSearch = Data(#"{"incomplete_results":false,"total_count":1,"items":[{"full_name":"Curator/Feeds","stargazers_count":22,"default_branch":"main","description":"社区主题源"}]}"#.utf8)
             let cache = emptyDir.appendingPathComponent("cache")
+
+            // 6a. Fallback direct GitHub discovery (when community-v2.json is unavailable) + mirrored elden-plugin.json + topic:elden-plugin-feed
             let discovery = PluginStore(cacheDir: cache) { url in
+                if url.absoluteString.contains("plugin-index") {
+                    throw PluginStore.FetchError.invalid
+                }
                 if url.host == "api.github.com" {
+                    if url.absoluteString.contains("elden-plugin-feed") {
+                        return feedSearch
+                    }
                     precondition(url.absoluteString.contains("elden-plugin"))
                     return search
                 }
-                if url.host == "github.com" {
-                    precondition(url.path.hasSuffix("/releases/latest/download/elden-plugin.json"))
+                if url.absoluteString.contains("/releases/latest/download/elden-plugin.json") {
                     return metadata
+                }
+                if url.absoluteString.contains("Curator/Feeds") {
+                    return regData
                 }
                 return regData
             }
             var onlyOfficial = feedStore
             onlyOfficial.discoverGitHub = false
-            let fallbackStore = PluginStore(cacheDir: cache) { url in
-                if url.host == "elden.0v0.live" { return Data("invalid".utf8) }
-                precondition(url.absoluteString == EldenPluginFeedStore.officialFeedURL)
-                return regData
+            // Verify official feed falls back all the way to charity relay only when mirrors + raw fail
+            let charityFallbackStore = PluginStore(cacheDir: cache) { url in
+                if url.host == "elden.0v0.live" { return regData }
+                throw PluginStore.FetchError.invalid
             }
-            let fallbackResult = await fallbackStore.load(onlyOfficial, force: true)
-            precondition(fallbackResult.listings.count == catalog.items.count)
+            let charityFallbackResult = await charityFallbackStore.load(onlyOfficial, force: true)
+            precondition(charityFallbackResult.listings.count == catalog.items.count)
+
             let results = await discovery.load(feedStore, force: true)
             precondition(results.failures.isEmpty && results.listings.count == catalog.items.count + 1)
+            precondition(results.discoveredFeeds.count == 1 && results.discoveredFeeds[0].id == "feed.github.curator.feeds")
             let frost = results.listings.last!
-            precondition(frost.feedName == "Community/Frost" && frost.id == "io.github.community.frost")
+            precondition(frost.feedName == "Community/Frost" && frost.id == "io.github.community.frost" && frost.item.stars == 12)
+
+            // 6b. Primary 1-request mirrored community-v2.json index (zero api.github.com calls, zero elden.0v0.live calls)
+            let communityIndexJSON = try JSONEncoder().encode(EldenStoreCatalog(
+                schemaVersion: 2,
+                feedName: "GitHub 社区自动发现",
+                updatedAt: "2027-01-02T10:00:00Z",
+                items: [validMulti],
+                discoveredFeeds: [EldenDiscoveredFeed(
+                    id: "feed.github.curator.feeds",
+                    name: "社区主题源",
+                    description: "精选外观合集",
+                    url: "https://raw.githubusercontent.com/Curator/Feeds/main/plugins-v2.json",
+                    repoURL: "https://github.com/Curator/Feeds",
+                    author: "Curator",
+                    stars: 22,
+                    updatedAt: "2027-01-02T08:00:00Z",
+                    itemCount: 3
+                )]
+            ))
+            let indexCache = emptyDir.appendingPathComponent("index-cache")
+            let indexedStore = PluginStore(cacheDir: indexCache) { url in
+                precondition(url.host != "elden.0v0.live", "mirrors should succeed before charity server")
+                precondition(url.host != "api.github.com", "1-request community index must not hit GitHub Search API")
+                if url.absoluteString.contains("plugin-index") {
+                    return communityIndexJSON
+                }
+                return regData
+            }
+            let indexedRes = await indexedStore.load(feedStore, force: true)
+            precondition(indexedRes.failures.isEmpty && indexedRes.listings.count == catalog.items.count + 1)
+            precondition(indexedRes.listings.contains { $0.id == "io.github.alice.themes.neon" && $0.sourceKind == .community })
+            precondition(indexedRes.discoveredFeeds.count == 1)
+
+            // 6c. Multi-dimensional filtering & sorting (source, safety, description search, stars/updated sort)
+            let onlyCommunity = PluginStore.filterAndSort(indexedRes.listings, source: .community)
+            precondition(onlyCommunity.map(\.id) == ["io.github.alice.themes.neon"])
+            let descMatched = PluginStore.filterAndSort(indexedRes.listings, query: "高对比霓虹")
+            precondition(descMatched.map(\.id) == ["io.github.alice.themes.neon"])
+            let sortedByStars = PluginStore.filterAndSort(indexedRes.listings, sort: .stars)
+            precondition(sortedByStars.first?.id == "io.github.alice.themes.neon")
+            let declOnly = PluginStore.filterAndSort(indexedRes.listings, safety: .declarativeOnly)
+            precondition(declOnly.allSatisfy { !$0.item.parsedKind.executesCode })
+            let execOnly = PluginStore.filterAndSort(indexedRes.listings, safety: .executableOnly)
+            precondition(execOnly.allSatisfy { $0.item.parsedKind.executesCode })
+
             let pluginRoot = emptyDir.appendingPathComponent("Plugins")
             let installed = try EldenPackInstaller.install(packURL: generated.appendingPathComponent("dist/plugin.eldenpack"),
                                                             destinationDir: pluginRoot, listing: frost.item).get()
@@ -976,7 +1073,7 @@ struct TestEldenToolbox {
                                              slotURL: emptyDir.appendingPathComponent("slot_state.json"))
             precondition(EldenPluginTrustStore.load(from: trust).records.isEmpty)
             precondition(frost.installState(for: localTheme()) == .available)
-            print("PASS: generated GitHub template, topic discovery, repository binding, cache, install, disable and removal")
+            print("PASS: generated GitHub template, 1-request community index, multi-plugin collection, feed discovery, filter/sort, cache, install, disable and removal")
             var totalBuiltinPacks = 0
             for group in ["keyboard-packs", "center-packs", "overlay-packs", "trackpad-packs", "lockscreen-packs", "automation-packs"] {
                 let gDir = repoRoot.appendingPathComponent("plugins/builtin/\(group)", isDirectory: true)

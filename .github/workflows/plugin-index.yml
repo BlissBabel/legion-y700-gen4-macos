@@ -1,0 +1,69 @@
+name: Update Community Plugin Index
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: plugin-index-update
+  cancel-in-progress: false
+
+jobs:
+  aggregate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch existing plugin-index snapshot (if present)
+        run: |
+          mkdir -p /tmp/plugin-index
+          if git fetch origin plugin-index --depth=1 2>/dev/null; then
+            git show origin/plugin-index:community-v2.json > /tmp/plugin-index/prev.json 2>/dev/null || true
+          fi
+
+      - name: Aggregate topic:elden-plugin and topic:elden-plugin-feed
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/aggregate_community_plugins.py \
+            --out /tmp/plugin-index/community-v2.json \
+            --previous /tmp/plugin-index/prev.json
+
+      - name: Publish to orphan plugin-index branch if changed
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, "scripts")
+          import aggregate_community_plugins as agg
+
+          prev_path = Path("/tmp/plugin-index/prev.json")
+          cur_path = Path("/tmp/plugin-index/community-v2.json")
+          prev = json.loads(prev_path.read_text(encoding="utf-8")) if prev_path.is_file() and prev_path.stat().st_size > 0 else None
+          cur = json.loads(cur_path.read_text(encoding="utf-8"))
+          changed = agg.content_changed(prev, cur)
+          print(f"changed={str(changed).lower()}")
+          with open(Path("/tmp/plugin-index/changed.flag"), "w") as f:
+              f.write("1" if changed else "0")
+          PY
+          if [ "$(cat /tmp/plugin-index/changed.flag)" != "1" ]; then
+            echo "Community plugin index unchanged; skipping push."
+            exit 0
+          fi
+
+          WORK="$(mktemp -d)"
+          cp /tmp/plugin-index/community-v2.json "$WORK/community-v2.json"
+          cd "$WORK"
+          git init -b plugin-index
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add community-v2.json
+          git commit -m "chore(plugin-index): refresh community-v2.json"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git push --force origin plugin-index:plugin-index
