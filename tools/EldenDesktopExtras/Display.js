@@ -450,11 +450,8 @@ function layoutTick() {
 
 function createPanel() {
     var height = {display:261, color:223, tone:196}[panelRole] || 646
-    win = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0,0,430,height),7,2,false)
-    win.releasedWhenClosed = false
-    win.title = {display:"外接显示", color:"内屏色彩", tone:"智能原彩"}[panelRole] || "Y700 显示"
-    win.titlebarAppearsTransparent = true
-    glassWindow(win,18)
+    var title = {display:"外接显示", color:"内屏色彩", tone:"智能原彩"}[panelRole] || "Y700 显示"
+    win = desktopPanel.create(title,height)
     var parent = win.contentView
     if (!panelRole || panelRole === "color") colorControls(parent)
     if (!panelRole || panelRole === "tone") lightingControls(parent)
@@ -653,30 +650,25 @@ ObjC.registerSubclass({
         }),
         "settings:":method(function() {
             $.NSWorkspace.sharedWorkspace.openURL($.NSURL.URLWithString("x-apple.systempreferences:com.apple.Displays-Settings.extension"))
-        }),
-        "closeWindow:":method(function() { $.NSApplication.sharedApplication.terminate(null) })
+        })
     }
 })
 
 function run() {
-    var app = $.NSApplication.sharedApplication
     actions = $.Y700ColorActions.alloc.init
     if ((!panelRole || panelRole === "color") && innerScreen()) displayUUID()
     if (panelRole) $.NSDistributedNotificationCenter.defaultCenter.addObserverSelectorNameObject(
         actions,"reopen:",$("org.elden.desktop.reopen."+panelRole),$())
     createPanel()
     var center = $.NSNotificationCenter.defaultCenter
-    center.addObserverSelectorNameObject(actions, "closeWindow:", $.NSWindowWillCloseNotification, win)
     center.addObserverSelectorNameObject(actions, "active:", $.NSWindowDidBecomeKeyNotification, win)
     center.addObserverSelectorNameObject(actions, "screenChanged:", $.NSApplicationDidChangeScreenParametersNotification, null)
     if (!panelRole || panelRole === "display")
         layoutTimer = $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(1,actions,"tickLayout:",null,true)
-    win.center
-    win.makeKeyAndOrderFront(null)
-    app.activateIgnoringOtherApps(true)
+    desktopPanel.attach()
     refresh()
     if (!panelRole || panelRole === "tone")
         $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(20, actions, "poll:", null, true)
 }
 
-function reopen() { win.makeKeyAndOrderFront(null) }
+function reopen() { desktopPanel.show() }

@@ -17,7 +17,7 @@ for tool in osacompile osascript codesign plutil perl; do
     command -v "$tool" >/dev/null || fail "缺少 $tool"
 done
 
-for source in Display.js fullscreen.js Gestures.js layout.js guard.js stage-steam.js tablet.js tone.js tone.sh ambient.command \
+for source in Display.js DesktopPanel.js fullscreen.js Gestures.js layout.js guard.js stage-steam.js tablet.js tone.js tone.sh ambient.command \
     icons/Display.icns icons/Gestures.icns \
     profiles/Standard-P3.icc profiles/Standard-sRGB.icc profiles/Native-P3-Gamma-2.2.icc \
     profiles/Vivid-P3-Preview.icc profiles/Vivid-sRGB-Preview.icc; do
@@ -44,10 +44,12 @@ chmod 700 "$stage/tone.sh" "$stage/ambient.command"
 
 source "$here/compile.sh"
 
-cat Display.js layout.js > "$stage/Display.js"
+cat Display.js DesktopPanel.js layout.js > "$stage/Display.js"
 compile "$stage/Display" "$stage/Y700 色彩面板.app" display Display
 rm "$stage/Display.js"
-compile Gestures "$stage/Y700 手势.app" gestures Gestures
+cat Gestures.js DesktopPanel.js > "$stage/Gestures.js"
+compile "$stage/Gestures" "$stage/Y700 手势.app" gestures Gestures
+rm "$stage/Gestures.js"
 compile tablet "$stage/Y700 手势服务.app" tablet ''
 windows="$stage/Y700 窗口管理.app"
 compile fullscreen "$windows" fullscreen ''
