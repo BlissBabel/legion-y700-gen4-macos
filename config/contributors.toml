@@ -160,3 +160,10 @@ highlights = [
   { summary = "feat(keyboard): add macOS system dictation entry to top toolbar (#85)", ref = "#133" },
   { summary = "feat(keyboard): event-driven focus probing, atomic single-instance lock and AutoShowOnFocus integration (#92)", ref = "#134" },
 ]
+
+[[contributors]]
+github = "geilsjasmine"
+roles = ["code"]
+highlights = [
+  { summary = "docs(tools): DataKeep - preserve Android data via f2fs online shrink (Closes #59)", ref = "#62" },
+]
