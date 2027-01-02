@@ -41,6 +41,7 @@ highlights = [
   { summary = "按渠道和版本标签匹配官网镜像与配套工具（#105）", ref = "#105" },
   { summary = "feat(gpu): 移植 TurnipMetal 1.2.0，修复 Adreno 830 唤醒与休眠带宽处理", ref = "#127" },
   { summary = "feat(center): 为 TinyASR 离线语音模型和官方插件商店接入官网镜像源", ref = "#129" },
+  { summary = "feat(installer): 电脑向导与平板触控安装器统一支持五源自动测速选路", ref = "#140" },
 ]
 
 [[contributors]]
