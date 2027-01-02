@@ -159,6 +159,58 @@ check('corner close aborts when focus changes during AXEnabled read', () => {
     }
 })
 
+check('corner actions preserve permission and timeout errors on the final focus check', () => {
+    for (const [code, message] of [[-25211, '请检查辅助功能授权'], [-25204, '窗口暂时未响应']]) {
+        const { env, tools, presses } = corner()
+        const read = env.axRead
+        let focusReads = 0
+        env.axRead = (target, key, onError) => {
+            if (key === 'AXFocusedWindow' && ++focusReads === 2) {
+                onError(code)
+                return null
+            }
+            return read(target, key)
+        }
+        assert.equal(tools.perform('close'), false)
+        assert.equal(tools.failure(), message)
+        assert.deepEqual(presses, [])
+    }
+})
+
+check('corner full screen falls back to zoom only on the captured window', () => {
+    for (const missing of [true, false]) {
+        for (const switched of [true, false]) {
+            const { app, win, env, tools, presses } = corner()
+            const zoom = win.AXZoomButton = {}
+            const read = env.axRead
+            env.axRead = (target, key, onError) => {
+                if (missing && key === 'AXFullScreen') {
+                    onError(-25205)
+                    return null
+                }
+                if (switched && key === 'AXZoomButton') app.AXFocusedWindow = { ...win }
+                return read(target, key)
+            }
+            env.$.AXUIElementIsAttributeSettable = (target, key, writable) => {
+                writable[0] = false
+                return 0
+            }
+            assert.equal(tools.perform('full'), !switched)
+            assert.deepEqual(presses, switched ? [] : [zoom])
+            if (switched) assert.equal(tools.failure(), '窗口已切换，请重新选择')
+        }
+    }
+})
+
+check('corner full screen never retries a timed-out write with a zoom press', () => {
+    const { win, env, tools, presses } = corner()
+    win.AXZoomButton = {}
+    env.$.AXUIElementSetAttributeValue = () => -25204
+    assert.equal(tools.perform('full'), false)
+    assert.equal(tools.failure(), '窗口暂时未响应')
+    assert.deepEqual(presses, [])
+})
+
 check('QQ 7.0.6 login window minimizes without pressing close', () => {
     const { win, app, presses, notices, tools, env } = corner('com.tencent.qq')
     app.bundleURL = { path: 'QQ.app' }

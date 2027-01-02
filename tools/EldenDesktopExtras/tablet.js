@@ -820,16 +820,29 @@ var windowTools=(function(){
         return win
     }
     function stillFocused(target) {
-        var current=axRead(axApp(target.pid),"AXFocusedWindow",reportError)
+        var error
+        var current=axRead(axApp(target.pid),"AXFocusedWindow",function(code){error=code})
         if (current && $.CFEqual(current,target.win) && front(target.pid)) return true
         failure="窗口已切换，请重新选择"
+        reportError(error)
         return false
+    }
+    function fullScreenUnavailable(code){
+        return code===-25205 || code===-25208 || code===-25212
     }
     function full(win,on,target){
         var writable=Ref()
-        if($.AXUIElementIsAttributeSettable(win,$("AXFullScreen"),writable)!==0 || !writable[0]) return false
+        var code=$.AXUIElementIsAttributeSettable(win,$("AXFullScreen"),writable)
+        // Only a missing or read-only attribute permits a manual zoom fallback.
+        if(fullScreenUnavailable(code) || (code===0 && !writable[0])) return null
+        if(code!==0){
+            if(target) reportError(code)
+            return false
+        }
         if (target && !stillFocused(target)) return false
-        return $.AXUIElementSetAttributeValue(win,$("AXFullScreen"),$(on))===0
+        code=$.AXUIElementSetAttributeValue(win,$("AXFullScreen"),$(on))
+        if(target) reportError(code)
+        return code===0
     }
     function attempt(){
         pending=null
@@ -986,9 +999,19 @@ var windowTools=(function(){
             if (!win || !$.CFEqual(win,t.win)) return false
             handled[t.pid]=true
             failure="当前窗口不支持此操作"
-            var state=axRead(win,"AXFullScreen")
+            var stateError
+            var state=axRead(win,"AXFullScreen",function(code){stateError=code})
             if (afterFull && (!state || ObjC.unwrap(state)!==false)) return false
-            if (kind==="full") return !!state && full(win,!ObjC.unwrap(state),t)
+            if (kind==="full") {
+                if (stateError && !fullScreenUnavailable(stateError)) {
+                    reportError(stateError)
+                    return false
+                }
+                if (state) {
+                    var changed=full(win,!ObjC.unwrap(state),t)
+                    if (changed!==null) return changed
+                }
+            }
             var minimizeQQ=kind==="close" && isQQLogin(win,state)
             if (kind==="min" || minimizeQQ) {
                 if (!stillFocused(t)) return false
