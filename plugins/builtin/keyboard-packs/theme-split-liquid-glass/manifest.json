@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.keyboard.theme.split_liquid_glass",
+  "name": "液态玻璃 · 分体双翼",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "为双拇指分体键盘双翼启用原生液态玻璃容器与通透键帽，单面板保持液态玻璃质感。",
+  "kind": "theme_pack",
+  "slot": "keyboard.theme",
+  "payload": "theme.json",
+  "entrypoint": null,
+  "capabilities": []
+}

@@ -667,6 +667,19 @@ struct TypingTests {
         print("PASS scheduled & solar dark mode (DST, cross-midnight, polar safety, opt-in system default)")
     }
 
+    static func checkSplitOptInOptions() throws {
+        var slots = EldenSlotSelectionStore()
+        let slot = EldenPluginSlot.keyboardLayout.rawValue
+        precondition(slots.activeSlots[slot] == nil)
+        let ipad = "org.elden.builtin.keyboard.layout.split_ipad"
+        precondition(!KeyboardLayoutSpec.defaultEnabledLayoutIds.contains(ipad))
+        slots.activeSlots[slot] = ipad
+        let encoded = try JSONEncoder().encode(slots)
+        let decoded = try JSONDecoder().decode(EldenSlotSelectionStore.self, from: encoded)
+        precondition(decoded.activeSlots[slot] == ipad)
+        print("PASS opt-in iPad split layout defaults and slot persistence")
+    }
+
     @MainActor static func main() async throws {
         setbuf(stdout, nil)
         try await checkShortcuts()
@@ -678,6 +691,7 @@ struct TypingTests {
         checkGripAndRetap()
         checkHapticsAndSpaceTrackpad()
         checkAppearanceSchedule()
+        try checkSplitOptInOptions()
         try checkSplit()
         try PackTests.run()
         checkNumberPad()

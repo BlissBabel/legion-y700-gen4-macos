@@ -76,6 +76,7 @@ PLIST
 
 cp "$SCRIPT_DIR/Pinyin.txt" "$SCRIPT_DIR/Lexicon-LICENSE.txt" "$APP/Contents/Resources/"
 
+cp -R "$SCRIPT_DIR/../../plugins/builtin/keyboard-packs" "$APP/Contents/Resources/BuiltinPlugins"
 plutil -lint -s "$APP/Contents/Info.plist"
 MIC_DESC="$(/usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$APP/Contents/Info.plist" 2>/dev/null || true)"
 if [[ -z "$MIC_DESC" ]]; then

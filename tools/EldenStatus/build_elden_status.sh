@@ -91,6 +91,7 @@ if [ -f "$KB_DIR/EldenFullKeyboard.swift" ] && [ -f "$DIR/../TinyASR/native.sh" 
   source "$DIR/../TinyASR/native.sh"
   cp "$tiny_src/LICENSE" "$APP/Contents/Resources/TinyASR-LICENSE.txt"
   cp "$KB_DIR/Pinyin.txt" "$KB_DIR/Lexicon-LICENSE.txt" "$APP/Contents/Resources/"
+  cp -R "$DIR/../../plugins/builtin/keyboard-packs" "$APP/Contents/Resources/BuiltinPlugins"
   swiftc "${tiny_flags[@]}" -parse-as-library -target "$KBD_TARGET" -sdk "$KBD_SDK" -O \
     "$DIR/../EldenPluginContract.swift" "$KB_DIR/KeyboardPackEngine.swift" \
     "$KB_DIR/EldenFullKeyboard.swift" "$KB_DIR/KeyClickPlayer.swift" "$KB_DIR/FocusPolicy.swift" \

@@ -67,6 +67,7 @@ struct KeyboardThemeSpec: Codable, Equatable, Identifiable, Sendable {
     let keyGapX: Double?
     let keyGapY: Double?
     let clickSoundAsset: String?
+    var splitGlassContainer: Bool? = nil
     let light: KeyboardThemePalette
     let dark: KeyboardThemePalette
 
@@ -81,6 +82,11 @@ struct KeyboardThemeSpec: Codable, Equatable, Identifiable, Sendable {
         case keyGapX = "key_gap_x"
         case keyGapY = "key_gap_y"
         case clickSoundAsset = "click_sound_asset"
+        case splitGlassContainer = "split_glass_container"
+    }
+
+    var usesSplitGlassContainer: Bool {
+        material == .glass && splitGlassContainer == true
     }
 
     var clampedPanelOpacity: CGFloat {
@@ -385,6 +391,10 @@ struct KeyboardLayoutSpec: Codable, Equatable, Identifiable, Sendable {
         case id, name, description, presentation, rows
         case mappedBoards = "mapped_boards"
         case rowWeights = "row_weights"
+    }
+
+    var isIPadSplit: Bool {
+        presentation == "split_ipad" && mappedBoards?.first == Board.split.rawValue && !isCustomGrid
     }
 
     var isCustomGrid: Bool {
@@ -723,6 +733,11 @@ struct KeyboardPackSnapshot: Equatable, Sendable {
         return LoadedTheme(spec: KeyboardThemeSpec.builtinThemes[0], source: .builtin, directoryURL: nil, soundURL: nil)
     }
 
+    var usesIPadSplit: Bool {
+        guard !safeMode, let activeLayoutId else { return false }
+        return layouts.first { $0.id == activeLayoutId }?.spec.isIPadSplit == true
+    }
+
     var enabledLayouts: [LoadedLayout] {
         let enabledSet = Set(enabledLayoutIds)
         let list = layouts.filter { enabledSet.contains($0.id) }
@@ -882,7 +897,10 @@ enum KeyboardPackRegistry {
         if safeMode {
             enabledLayoutIds = KeyboardLayoutSpec.defaultEnabledLayoutIds
         } else {
-            var validSaved = slotStore.enabledLayouts.filter { layoutsById[$0] != nil }
+            var validSaved = slotStore.enabledLayouts.filter { id in
+                guard let layout = layoutsById[id] else { return false }
+                return !layout.spec.isIPadSplit || id == activeLayoutId
+            }
             if validSaved.isEmpty { validSaved = KeyboardLayoutSpec.defaultEnabledLayoutIds }
             if let activeLayoutId, !validSaved.contains(activeLayoutId) {
                 validSaved.append(activeLayoutId)
@@ -940,6 +958,7 @@ enum KeyboardPackRegistry {
     @discardableResult
     static func saveEnabledLayouts(
         _ layoutIds: [String],
+        selecting layoutId: String? = nil,
         slotStateURL: URL = EldenPluginPaths.slotStateFile,
         postNotification: Bool = true
     ) -> [String] {
@@ -948,6 +967,12 @@ enum KeyboardPackRegistry {
         let finalIds = unique.isEmpty ? [KeyboardLayoutSpec.defaultFullId] : unique
         var store = EldenSlotSelectionStore.load(from: slotStateURL)
         store.enabledLayouts = finalIds
+        let slot = EldenPluginSlot.keyboardLayout.rawValue
+        if let layoutId, finalIds.contains(layoutId) {
+            store.activeSlots[slot] = layoutId
+        } else if let selected = store.activeSlots[slot], !finalIds.contains(selected) {
+            store.activeSlots.removeValue(forKey: slot)
+        }
         try? store.save(to: slotStateURL)
         if postNotification {
             DistributedNotificationCenter.default().postNotificationName(
@@ -966,6 +991,7 @@ enum KeyboardPackRegistry {
     ) {
         var store = EldenSlotSelectionStore.load(from: slotStateURL)
         store.activeSlots.removeValue(forKey: EldenPluginSlot.keyboardTheme.rawValue)
+        store.activeSlots.removeValue(forKey: EldenPluginSlot.keyboardLayout.rawValue)
         store.enabledLayouts.removeAll()
         try? store.save(to: slotStateURL)
         if postNotification {

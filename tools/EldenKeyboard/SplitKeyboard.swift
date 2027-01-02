@@ -61,7 +61,9 @@ struct SplitStrip: View {
     let right: Bool
     @State private var toolbar = false
     @Environment(\.colorScheme) private var scheme
+    private var usesGlassContainer: Bool { model.activeTheme.spec.usesSplitGlassContainer }
     private var fill: Color {
+        if usesGlassContainer { return .clear }
         switch model.activeTheme.spec.material {
         case .transparent:
             return Color(white: scheme == .dark ? 0.08 : 1.0).opacity(0.22)
@@ -74,6 +76,7 @@ struct SplitStrip: View {
         }
     }
     private var barBorder: Color {
+        if usesGlassContainer { return .clear }
         let isDark = model.activeTheme.spec.material == .frosted || scheme == .dark
         return isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.10)
     }
