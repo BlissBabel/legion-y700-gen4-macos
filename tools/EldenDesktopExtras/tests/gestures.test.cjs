@@ -244,6 +244,7 @@ check('library reopen, pin, outside click, title drag and gesture toggle use one
         NSMakePoint: (x, y) => ({ x, y }),
         NSNotificationCenter: { defaultCenter: { addObserverSelectorNameObject() {} } },
         NSNormalWindowLevel: 0, NSFloatingWindowLevel: 3, NSColor: {},
+        NSWindowAnimationBehaviorNone: 2,
         NSFont: { systemFontOfSize() {} }, NSTextField: { labelWithString: () => ({ cell: {} }) },
         NSImageView: view, Y700LibraryTouch: view,
         NSRunLoop: { mainRunLoop: { addTimerForMode() {} } },
@@ -282,6 +283,7 @@ check('library reopen, pin, outside click, title drag and gesture toggle use one
     library.open()
     library.reopen({ userInfo: null })
     assert.deepEqual(actions, ['front', 'front'])
+    assert.equal(win.animationBehavior, api.NSWindowAnimationBehaviorNone)
     assert.equal(win.level, 0)
     assert.deepEqual([...timers], ['closeLibrary:'])
     const title = { locationInWindow: { x: 380, y: 520 } }

@@ -1306,6 +1306,7 @@ var library=(function(){
         var rect=$.NSMakeRect(0,0,width,height)
         win=$.Y700LibraryPanel.alloc.initWithContentRectStyleMaskBackingDefer(rect,128,2,false)
         win.collectionBehavior=64|256
+        win.animationBehavior = $.NSWindowAnimationBehaviorNone
         win.hidesOnDeactivate=false
         notifications.addObserverSelectorNameObject(strip,"dismissLibrary:",$.NSWindowDidResignKeyNotification,win)
         glassWindow(win,30)

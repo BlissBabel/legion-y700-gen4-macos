@@ -57,6 +57,7 @@ var desktopPanel = (function() {
         panel = $.EldenDesktopPanel.alloc.initWithContentRectStyleMaskBackingDefer(
             $.NSMakeRect(0,0,430,height + barHeight),128,2,false)
         panel.releasedWhenClosed = false
+        panel.animationBehavior = $.NSWindowAnimationBehaviorNone
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = 2 | 256
         panel.title = title

@@ -2511,10 +2511,12 @@ workspace_ids = []
 severity = "P1"
 subsystem = "desktop_window_controls"
 enforcement = "automated_guard"
-summary = "A disabled full-screen close button can acknowledge AXPress without closing. Recheck the focused window after leaving full screen. Minimize the QQ 7.0.6 login window to avoid its close crash."
+summary = "A disabled close button can acknowledge AXPress. Recheck focus after leaving full screen. Minimize the QQ 7.0.6 login window to avoid a crash. Disable panel animations so a pending dismissal cannot hide a reopened panel."
 guards = [
   "test_desktop_extras.py::test_desktop_display_and_gestures",
   "tools/EldenDesktopExtras/tests/gestures.test.cjs::token:corner close rechecks the original window",
   "tools/EldenDesktopExtras/tests/gestures.test.cjs::token:corner close aborts when focus changes",
   "tools/EldenDesktopExtras/tests/gestures.test.cjs::token:QQ 7.0.6 login window minimizes",
+  "tools/EldenDesktopExtras/tests/gestures.test.cjs::token:NSWindowAnimationBehaviorNone",
+  "tools/EldenDesktopExtras/tests/panels.sh::token:NSWindowAnimationBehaviorNone",
 ]

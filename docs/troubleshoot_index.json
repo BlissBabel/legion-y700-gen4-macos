@@ -5165,7 +5165,7 @@
       "section": "#179",
       "anchor": "",
       "start_line": 2509,
-      "end_line": 2520,
+      "end_line": 2522,
       "title": "Pitfall #179 [P1] desktop_window_controls",
       "display_title": "desktop_window_controls",
       "severity": "P1",
@@ -5177,7 +5177,7 @@
       "signatures": [
         "desktop_window_controls"
       ],
-      "excerpt": "A disabled full-screen close button can acknowledge AXPress without closing. Recheck the focused window after leaving full screen. Minimize the QQ 7.0.6 login window to avoid its close crash."
+      "excerpt": "A disabled close button can acknowledge AXPress. Recheck focus after leaving full screen. Minimize the QQ 7.0.6 login window to avoid a crash. Disable panel animations so a pending dismissal cannot hide a reopened panel."
     },
     {
       "id": "playbook:playbook",

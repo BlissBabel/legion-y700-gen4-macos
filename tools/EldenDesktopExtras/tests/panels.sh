@@ -33,6 +33,7 @@ function run() {
     var views=win.contentView.subviews, n=Number(views.count)
     var pin=views.objectAtIndex(n-2), close=views.objectAtIndex(n-1)
     assert(win.isVisible && win.isKeyWindow,"initial key")
+    assert(Number(win.animationBehavior) === Number($.NSWindowAnimationBehaviorNone),"instant dismissal")
     assert(Number(win.level) === Number($.NSNormalWindowLevel),"initial level")
     var parent = win.contentView, y = parent.bounds.size.height-24
     var drag = parent.hitTest($.NSMakePoint(120,y))
@@ -51,6 +52,8 @@ function run() {
     other.makeKeyAndOrderFront($())
     assert(!win.isVisible,"outside click")
     reopen()
+    // A pending orderOut animation can hide a panel again after a quick reopen.
+    $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.3))
     assert(win.isKeyWindow && win.isVisible && win.frame.origin.x === origin.x+12,"reopen hidden")
     pin.performClick($())
     close.performClick($())
