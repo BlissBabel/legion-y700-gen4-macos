@@ -422,6 +422,7 @@ final class SingleInstanceLock: @unchecked Sendable {
             if Self.readTokenFile(path: showRequestPath) == ownerToken {
                 _ = unlink(showRequestPath)
             }
+            _ = ftruncate(cur, 0)
             _ = flock(cur, LOCK_UN)
             close(cur)
         }
@@ -445,6 +446,14 @@ final class SingleInstanceLock: @unchecked Sendable {
               let nl = raw.firstIndex(of: "\n") else { return nil }
         let token = String(raw[..<nl]).trimmingCharacters(in: .whitespacesAndNewlines)
         return token.isEmpty ? nil : token
+    }
+
+    private static func liveOwnerToken(fd: Int32) -> String? {
+        // A crash releases flock without clearing the previous owner's token.
+        guard let token = readToken(fd: fd), let separator = token.firstIndex(of: ":"),
+              let pid = pid_t(token[..<separator]), pid > 0,
+              kill(pid, 0) == 0 || errno == EPERM else { return nil }
+        return token
     }
 
     private static func readTokenFile(path: String) -> String? {
@@ -512,15 +521,11 @@ final class SingleInstanceLock: @unchecked Sendable {
                 return .unavailable
             }
             if waitTimeout <= 0 || Date().timeIntervalSinceReferenceDate >= deadline {
-                var ownerToken = readToken(fd: fd)
-                if ownerToken == nil {
-                    for _ in 0..<50 {
-                        usleep(1_000)
-                        if let t = readToken(fd: fd) {
-                            ownerToken = t
-                            break
-                        }
-                    }
+                var ownerToken = liveOwnerToken(fd: fd)
+                for _ in 0..<50 {
+                    if ownerToken != nil { break }
+                    usleep(1_000)
+                    ownerToken = liveOwnerToken(fd: fd)
                 }
                 close(fd)
                 return .alreadyHeld(ownerToken: ownerToken)

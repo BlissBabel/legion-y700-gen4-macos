@@ -4101,8 +4101,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     @objc private func focusActivityChanged(_ notification: Notification) {
+        handleFocusActivity(notification.name, isSessionLocked: Self.isLoginWindowOrLockedSession)
+    }
+
+    private func handleFocusActivity(_ name: Notification.Name, isSessionLocked: () -> Bool) {
         // A session activation may arrive before the display wakes (or vice versa).
-        switch notification.name {
+        switch name {
         case NSWorkspace.screensDidSleepNotification: displayAsleep = true
         case NSWorkspace.screensDidWakeNotification: displayAsleep = false
         case NSWorkspace.sessionDidResignActiveNotification: sessionInactive = true
@@ -4116,10 +4120,11 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         } else {
             refreshKeyboards()
             applyKeyboardAppearance()
-            if !Self.isLoginWindowOrLockedSession() { onScreenUnlocked() }
+            if !isSessionLocked() { onScreenUnlocked() }
             updateFocusTimer()
             scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce)
         }
+        updateSessionUnlockTimer()
     }
 
     @objc private func activeApplicationChanged(_ notification: Notification) {

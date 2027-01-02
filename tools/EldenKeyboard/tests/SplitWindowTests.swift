@@ -70,6 +70,25 @@ private extension EldenKeyboardAppDelegate {
         print("PASS external keyboard pause, focus, retained editor, re-entry and blur, split =", model.prefs.split)
     }
 
+    func verifyLockedWake() {
+        screenLocked = true
+        updateSessionUnlockTimer()
+        precondition(sessionUnlockTimer?.isValid == true)
+        handleFocusActivity(NSWorkspace.screensDidSleepNotification) { true }
+        precondition(sessionUnlockTimer == nil)
+        handleFocusActivity(NSWorkspace.sessionDidResignActiveNotification) { true }
+        handleFocusActivity(NSWorkspace.screensDidWakeNotification) { true }
+        precondition(sessionUnlockTimer == nil)
+        handleFocusActivity(NSWorkspace.sessionDidBecomeActiveNotification) { true }
+        precondition(screenLocked && sessionUnlockTimer?.isValid == true)
+        handleFocusActivity(NSWorkspace.screensDidSleepNotification) { true }
+        handleFocusActivity(NSWorkspace.screensDidWakeNotification) { true }
+        precondition(screenLocked && sessionUnlockTimer?.isValid == true)
+        screenLocked = false
+        updateSessionUnlockTimer()
+        print("PASS unlock fallback resumes after locked display and session wake")
+    }
+
     func verifySplitAppearance() {
         let savedTheme = model.activeTheme.id
         defer {
@@ -214,6 +233,7 @@ private extension EldenKeyboardAppDelegate {
         verifySplitAppearance()
         verifyFocus()
         verifySplitPacks()
+        verifyLockedWake()
         print("PASS live presentation switching, toolbar, nonblocking gap and transparency")
     }
 }

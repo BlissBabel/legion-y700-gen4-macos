@@ -362,6 +362,7 @@ extension TypingTests {
         )
         precondition(takeover.action == .run && takeover.lock != nil)
         takeover.lock?.release()
+        precondition(FileManager.default.contents(atPath: lockPath)?.isEmpty == true)
 
         // 6. A stale show marker left behind by an earlier exited owner must be rejected by
         // a later --background launch, whereas an overlapping --show for the active owner
@@ -374,7 +375,16 @@ extension TypingTests {
         precondition(overlappingShow.action == .forwardAndExit(show: true) && overlappingShow.lock == nil)
         precondition(fresh.lock?.consumeShowRequest() == true)
         precondition(fresh.lock?.consumeShowRequest() == false)
-        fresh.lock?.release()
+        // Simulate a crash followed by a new holder between flock and token publication.
+        let owner = fresh.lock!
+        try! "\(Int32.max):dead-owner\n".write(toFile: lockPath, atomically: false, encoding: .utf8)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.005) {
+            try! "\(owner.ownerToken)\n".write(toFile: lockPath, atomically: false, encoding: .utf8)
+        }
+        let duringStartup = SingleInstancePolicy.acquireOrForward(arguments: ["--show"], lockPath: lockPath)
+        precondition(duringStartup.action == .forwardAndExit(show: true))
+        precondition(owner.consumeShowRequest() && !owner.consumeShowRequest())
+        owner.release()
 
         // ObserverRetryGate throttles repeated blocking AXObserver attachment on the same PID.
         var retryGate = ObserverRetryGate()
