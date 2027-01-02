@@ -993,7 +993,7 @@
       "section": "13",
       "anchor": "#known-investigating",
       "start_line": 599,
-      "end_line": 611,
+      "end_line": 618,
       "title": "13. 近期社区上报、尚在排查中的已知现象与临时规避",
       "display_title": "近期社区上报、尚在排查中的已知现象与临时规避",
       "pitfalls": [],
@@ -1002,7 +1002,15 @@
         "EldenKeyboard.app",
         "elden-refreshd",
         "v1.0.3-elden",
-        "v1.0.4-elden"
+        "EldenCenter.app",
+        "Contents/Info.plist",
+        "Contents/Resources/TinyASR-LICENSE.txt",
+        "silero_vad.onnx",
+        "tinylid.bin",
+        "zh.tzf",
+        "en-ru-uk.tzf",
+        "en-es-it-pt.tzf",
+        "tinypar.tpar"
       ],
       "excerpt": "以下条目来自近期 GitHub 开放 Issue，根因或修复尚未最终合入验证，仅作现象对照与临时规避参考；复现时欢迎先运行 `sudo bash scripts/collect_blackbox_logs.sh` 附上脱敏日志协助定位。 `EldenKeyboard` 后台驻留导致息屏无法进入自动休眠（Issue #83，主线 PR #84 已修复）： 在 `v1.0.6-elden` 正式包上有实机反馈：`EldenKeyboard…"
     },
