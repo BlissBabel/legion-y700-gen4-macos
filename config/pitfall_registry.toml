@@ -2622,3 +2622,16 @@ guards = [
   "test_verify_release.py::test_selfcheck_internal_panel_power",
   "test_first_install_tools.py::test_optional_initial_rotation_and_multidisplay_lockscreen_guards",
 ]
+
+[[pitfalls]]
+id = 187
+workspace_ids = []
+severity = "P1"
+subsystem = "installer_cached_assembly"
+enforcement = "automated_guard"
+summary = "Rebuild the allowlisted assembly tree and release metadata when relinking cached installer images. Otherwise an updated installer may seed an older system without the login keyboard."
+guards = [
+  "tests/installer_assembly_smoke.py::test_cached_assembly_refresh",
+  "tests/installer_assembly_smoke.py::test_native_lock_keyboard_before_center_setup",
+  "test_on_device_installer.py::test_installer_release_identity",
+]

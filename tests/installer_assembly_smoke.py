@@ -24,14 +24,27 @@ class InstallerAssemblyTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         cls.root = Path(tmp.name)
-        builder["stage_assembly_sources"](cls.root, upstream, ROOT)
         cls.src = cls.root / "opt/erhai/src"
-        (cls.src.parent / "release.json").write_text(json.dumps({"revision": "7e6ee045c7da", "macos": "27.3 (26C62)"}))
+        (cls.src / "image").mkdir(parents=True)
+        (cls.src / "image/seed_settings.py").write_text("# stale seed")
+        (cls.src / "image/obsolete.py").touch()
+        (cls.src.parent / "release.json").write_text('{"revision": "old"}')
+        with patch.dict(os.environ, PROJECT_REVISION="7e6ee045c7da"):
+            builder["stage_assembly_release"](cls.root, upstream, ROOT, "v1-test", "https://example.org/v1-test")
         cls.audit = builder["audit_initramfs_compliance"](cls.root)
         cls.ops = engine.DeviceOps(engine.EngineConfig(mode="install", upstream_repo=cls.src, work_root=cls.root))
         cls.ops.check_assembly()
         import tablet
         cls.tablet = tablet
+
+    def test_cached_assembly_refresh(self):
+        self.assertFalse((self.src / "image/obsolete.py").exists())
+        self.assertEqual((self.src / "image/seed_settings.py").read_bytes(),
+                         (upstream / "image/seed_settings.py").read_bytes())
+        release = json.loads((self.src.parent / "release.json").read_text())
+        self.assertEqual(release["revision"], "7e6ee045c7da")
+        self.assertEqual(release["version"], "v1-test")
+        self.assertEqual(release["assets"], "https://example.org/v1-test")
 
     def test_real_assembly_entry(self):
         root, ops, tablet = self.root, self.ops, self.tablet
