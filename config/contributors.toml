@@ -133,6 +133,10 @@ highlights = [
   { summary = "fix(pad): fallback external display lookup when WindowServer remaps IOMFBUUID", ref = "#77" },
   { summary = "fix(pad): fix EldenCenter host check, external mirror master direction, and mirrored trackpad sensitivity", ref = "#120" },
   { summary = "feat(keyboard): add opt-in touch/centered layouts, symbol sidebar, customizable toolbars, and visual settings", ref = "#126" },
+  { summary = "feat(keyboard): add AW86937 haptic tuning and opt-in 2D spacebar cursor trackpad", ref = "#121" },
+  { summary = "feat(keyboard): add opt-in scheduled and solar dark mode", ref = "#123" },
+  { summary = "feat(keyboard): add adjustable drag grip, cooperative Settings activation, and direct-touch retap fix", ref = "#124" },
+  { summary = "feat(keyboard): add opt-in iPad split layout and Liquid Glass split keyboard.theme pack", ref = "#125" },
 ]
 
 [[contributors]]
@@ -144,4 +148,14 @@ highlights = [
   { summary = "为内屏提供三档缩放与超时回退、P3 / sRGB 色彩配置及原彩自动调节", ref = "#128" },
   { summary = "新增九种触摸手势、窗口管理和横屏双系统触控开机菜单，编写安装与构建指南", ref = "#128" },
   { summary = "在独立手势服务中修复左上角关闭键失效，实测全屏窗口关闭、Steam 主窗关闭和 QQ 登录窗最小化", ref = "#135" },
+  { summary = "docs(contributors): 补充 BlissBabel 的实机验证与文档贡献", ref = "#136" },
+]
+
+[[contributors]]
+github = "zh188"
+roles = ["code"]
+highlights = [
+  { summary = "fix(keyboard,tinyasr): clear voice hold on early failure and improve missing-pack, mic auth, and Doubao feedback (#88)", ref = "#132" },
+  { summary = "feat(keyboard): add macOS system dictation entry to top toolbar (#85)", ref = "#133" },
+  { summary = "feat(keyboard): event-driven focus probing, atomic single-instance lock and AutoShowOnFocus integration (#92)", ref = "#134" },
 ]
