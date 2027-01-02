@@ -3833,6 +3833,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private var axObserverRetry = ObserverRetryGate()
     private var appearanceTimer: Timer?
     private var clickMonitor: Any?
+    private var directTouchMonitor: Any?
     private var caretObserver: AXObserver?
     private var caretObserverTarget: (pid: pid_t, element: AXUIElement)?
     private var editorTap = EditorTap()
@@ -4253,6 +4254,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             NSEvent.removeMonitor(monitor)
             clickMonitor = nil
         }
+        if let directTouchMonitor {
+            NSEvent.removeMonitor(directTouchMonitor)
+            self.directTouchMonitor = nil
+        }
     }
 
     private func installClickMonitor() {
@@ -4268,10 +4273,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 }
             }
         }
+        // macOS 27.3 can suppress mouse events when directTouch shares their mask.
         clickMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .scrollWheel, .directTouch],
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .scrollWheel],
             handler: dispatch
         )
+        directTouchMonitor = NSEvent.addGlobalMonitorForEvents(matching: .directTouch, handler: dispatch)
     }
 
     private func startFocusChecks() {
