@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "scripts/elden_kb.py",
   "counts": {
-    "total": 244,
+    "total": 245,
     "troubleshooting": 38,
-    "pitfalls": 183,
+    "pitfalls": 184,
     "playbook": 23
   },
   "entries": [
@@ -5254,7 +5254,7 @@
       "section": "#183",
       "anchor": "",
       "start_line": 2568,
-      "end_line": 2579,
+      "end_line": 2580,
       "title": "Pitfall #183 [P1] native_lock_keyboard",
       "display_title": "native_lock_keyboard",
       "severity": "P1",
@@ -5268,6 +5268,30 @@
         "assert(!native.needsLoginWindow(explicitLock: false, screenLocked: false))"
       ],
       "excerpt": "A native lock can leave a tablet without a password keyboard before PIN setup or after touch login is disabled. Seed both sessions, restore the LoginWindow keyboard for native login and only switch an idle native session after a confirmed…"
+    },
+    {
+      "id": "pitfall:184",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#184",
+      "anchor": "",
+      "start_line": 2582,
+      "end_line": 2592,
+      "title": "Pitfall #184 [P2] gesture_strip_dock",
+      "display_title": "gesture_strip_dock",
+      "severity": "P2",
+      "subsystem": "gesture_strip_dock",
+      "pitfalls": [
+        184
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "gesture_strip_dock",
+        "Dock restores the prior auto-hide preference",
+        "dock.setActive(false)"
+      ],
+      "excerpt": "CoreDock saves automatic hiding across processes. Restore the user's prior Dock setting when the strip stops managing the screen and cancel delayed reveals and Finder checks."
     },
     {
       "id": "playbook:playbook",

@@ -2577,3 +2577,16 @@ guards = [
   "tools/EldenUnlock/tests/test_unlock_daemon.mm::token:testLoginKeyboard()",
   "test_verify_release.py::test_elden_unlock_suite_localization_and_safety",
 ]
+
+[[pitfalls]]
+id = 184
+workspace_ids = []
+severity = "P2"
+subsystem = "gesture_strip_dock"
+enforcement = "automated_guard"
+summary = "CoreDock saves automatic hiding across processes. Restore the user's prior Dock setting when the strip stops managing the screen and cancel delayed reveals and Finder checks."
+guards = [
+  "test_desktop_extras.py::test_desktop_display_and_gestures",
+  "tools/EldenDesktopExtras/tests/gestures.test.cjs::token:Dock restores the prior auto-hide preference",
+  "tools/EldenDesktopExtras/tablet.js::token:dock.setActive(false)",
+]
