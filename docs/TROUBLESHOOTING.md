@@ -612,7 +612,7 @@ fi
 - **`EldenKeyboard 3.4` 离线语音「按住说」按下无反应（Issue #88）**：
   - **常见原因与逐项排查**：
     1. **检查语音组件**。使用控制中心时查看 `EldenCenter.app`，独立键盘查看 `EldenKeyboard.app`。确认应用包内的 `Contents/Info.plist` 含 `NSMicrophoneUsageDescription`，并且 `Contents/Resources/TinyASR-LICENSE.txt` 存在。缺失时更新对应组件。
-    2. **确认已切换至本机语音引擎**：默认语音引擎为「豆包输入法」，需进入「键盘设置 → 快捷键 → 语音输入 → 语音引擎」切换为 TinyASR；若仍停留在豆包分支，按住时顶栏会显示「豆包语音（按住 ⌃Z）」等快捷键提示。
+    2. **确认已切换至本机语音引擎**：默认语音引擎为「豆包输入法」，需进入「键盘设置 → 快捷键 → 语音输入 → 语音引擎」选择「本机识别」（TinyASR）。若仍选中「豆包」，按住时顶栏会显示「豆包语音（按住 ⌃Z）」等快捷键提示。
     3. **核对 `~/Library/Application Support/Elden/TinyASR/c2e03f26/` 下的模型文件**：
        - `auto`（中英文自动识别）模式必需 `silero_vad.onnx`、`tinylid.bin`、`zh.tzf` 与 `en-ru-uk.tzf`（四项缺一不可，且文件字节数须与目录定义一致）。
        - **`en-es-it-pt.tzf` 仅覆盖西班牙语、意大利语与葡萄牙语，不含英语**，无法替代 `en-ru-uk.tzf`；如仅需中文识别，可在设置中将「识别语言」切换为「中文（简体）」或「中文（繁體）」（仅需 `silero_vad.onnx` 与 `zh.tzf`）。

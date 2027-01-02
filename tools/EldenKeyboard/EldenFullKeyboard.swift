@@ -3497,11 +3497,11 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private func cancelSystemDictationIfSafe(frontmostPID: pid_t? = NSWorkspace.shared.frontmostApplication?.processIdentifier,
                                              modelSecure: Bool? = nil) {
         let controller = systemDictation
+        let secure = modelSecure ?? model.secure
         guard controller.isActive else {
-            controller.cancelIfActiveWithoutStopping()
+            controller.cancelPendingStart(stopIfStillFocused: secure ? nil : frontmostPID)
             return
         }
-        let secure = modelSecure ?? model.secure
         Task { @MainActor in
             await controller.cancelIfActive(stopIfSafe: true, frontmostPID: frontmostPID, modelSecure: secure)
         }

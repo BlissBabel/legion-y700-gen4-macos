@@ -24,6 +24,7 @@ private final class FakeSystemDictationBackend: SystemDictationBackend {
     var menuStartUncertain = false
     var menuStopUncertain = false
     var duringScan: (() -> Void)?
+    var afterStart: (() -> Void)?
     var hotkey: DictationHotkeyAction? = .keyCombo(
         keyCode: CGKeyCode(kVK_ANSI_D),
         flagsRawValue: CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue
@@ -86,6 +87,7 @@ private final class FakeSystemDictationBackend: SystemDictationBackend {
             if !allowStart { return .alreadyIdle }
             guard prePressCheck(true) else { return .unavailable }
             events.append("menu:start:\(pid)")
+            afterStart?()
             if menuStartUncertain {
                 menuItemState = .active
                 return .uncertain(.start)
@@ -110,6 +112,7 @@ private final class FakeSystemDictationBackend: SystemDictationBackend {
         case .doubleTapModifier(let mod):
             events.append("hotkey:double:\(mod.keyCode):\(mod.flagRawValue)")
         }
+        afterStart?()
         return postHotkeySucceeds
     }
 
@@ -1011,6 +1014,39 @@ private func checkControllerStateMachine() async {
     backend.events = []
     await expectToggle(.idle, controller: controller, pid: 77)
     precondition(backend.events == ["menu:scan:77:start=false:stop=true", "key:escape"])
+
+    // A close after the request was sent must also settle a successful late start.
+    for menu in [SystemDictationMenuState.idle, .unknown] {
+        backend.menuItemState = menu
+        backend.events = []
+        backend.afterStart = {
+            backend.menuItemState = .active
+            controller.cancelPendingStart(stopIfStillFocused: 77)
+        }
+        await expectToggle(.idle, controller: controller, pid: 77)
+        precondition(backend.events.last == "menu:stop:77")
+    }
+    backend.menuItemState = .idle
+    backend.events = []
+    backend.afterStart = {
+        controller.cancelPendingStart(stopIfStillFocused: 77)
+        backend.focus = .secureField
+    }
+    await expectToggle(.idle, controller: controller, pid: 77)
+    precondition(backend.events.last == "menu:start:77")
+    backend.afterStart = nil
+    backend.focus = .editable
+
+    await expectToggle(.active(targetPID: 77, trigger: .menuItem), controller: controller, pid: 77)
+    backend.menuItemState = .active
+    backend.focus = .nonEditable
+    notices = []
+    await expectToggle(.active(targetPID: 77, trigger: .menuItem), controller: controller, pid: 77)
+    precondition(notices == ["未能结束系统听写"])
+    controller.syncExternalState(frontmostPID: 77, modelSecure: false, focus: .nonEditable, sampledMenuState: nil)
+    precondition(controller.isActive)
+    backend.focus = .editable
+    await expectToggle(.idle, controller: controller, pid: 77)
 
     // 17. System settings URL fallback chain.
     var openedURLs: [String] = []

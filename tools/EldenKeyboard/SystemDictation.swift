@@ -845,6 +845,7 @@ final class SystemDictationController {
     private var sessionConfirmed = false
     private var sessionStartedAt: TimeInterval = 0
     private var operationInProgress = false
+    private var stopAfterStartPID: pid_t?
     private(set) var sessionToken: UInt64 = 0
 
     var onStateChanged: (@MainActor (SystemDictationState) -> Void)?
@@ -886,7 +887,10 @@ final class SystemDictationController {
     func toggle(frontmostPID: pid_t?, frontmostBundleURL: URL?, modelSecure: Bool) async -> SystemDictationState {
         guard !operationInProgress else { return state }
         operationInProgress = true
-        defer { operationInProgress = false }
+        defer {
+            operationInProgress = false
+            stopAfterStartPID = nil
+        }
 
         if case .active(let activePID, _) = state {
             let security = backend.currentSecurityContext(
@@ -951,20 +955,33 @@ final class SystemDictationController {
             allowStop: true,
             prePressCheck: prePress
         )
-        guard sessionToken == token else { return state }
+        // The user can hide the keyboard after AXPress or the hotkey was sent.
+        // Settle its result before discarding a cancelled start.
+        func completeStart(_ trigger: SystemDictationTriggerKind, confirmed: Bool) async {
+            if sessionToken == token {
+                enterActive(pid: pid, trigger: trigger, token: token, confirmed: confirmed)
+                return
+            }
+            guard stopAfterStartPID == pid else { return }
+            let current = backend.currentSecurityContext(
+                frontmostPID: pid, frontmostBundleURL: frontmostBundleURL, modelSecure: modelSecure)
+            guard SystemDictationGate.checkSecurity(current) == nil,
+                  current.focus == .editable, current.editor == security.editor else { return }
+            enterActive(pid: pid, trigger: trigger, token: sessionToken, confirmed: confirmed)
+            await stopCurrentSession(pid: pid, security: current, modelSecure: modelSecure)
+        }
         switch menuOutcome {
         case .stopped:
             resetState()
             return state
         case .started:
-            enterActive(pid: pid, trigger: .menuItem, token: token, confirmed: false)
+            await completeStart(.menuItem, confirmed: false)
             return state
         case .uncertain(let action):
             let refreshed = await backend.probeMenuState(pid: pid)
-            guard sessionToken == token else { return state }
             switch refreshed {
             case .active:
-                enterActive(pid: pid, trigger: .menuItem, token: token, confirmed: true)
+                await completeStart(.menuItem, confirmed: true)
                 return state
             case .unknown:
                 emitNotice(for: action == .stop ? .stopFailed : .triggerFailed)
@@ -976,6 +993,7 @@ final class SystemDictationController {
             break
         }
 
+        guard sessionToken == token else { return state }
         if let rejection = startRejection {
             emitNotice(for: rejection)
             return state
@@ -993,12 +1011,11 @@ final class SystemDictationController {
             self?.backend.isPostEventTrusted() == true && prePress(true)
         }
         let posted = await backend.postHotkey(hotkey, targetPID: pid, validate: validateStart)
-        guard sessionToken == token else { return state }
-        guard posted else {
+        if posted {
+            await completeStart(.hotkey(hotkey), confirmed: false)
+        } else if sessionToken == token {
             emitNotice(for: .triggerFailed)
-            return state
         }
-        enterActive(pid: pid, trigger: .hotkey(hotkey), token: token, confirmed: false)
         return state
     }
 
@@ -1042,7 +1059,7 @@ final class SystemDictationController {
                 break
             }
         }
-        if focus == .nonEditable && validMenuState != .active {
+        if focus == .nonEditable && validMenuState != .active && !(sessionConfirmed && validMenuState == nil) {
             resetState()
         }
     }
@@ -1050,13 +1067,20 @@ final class SystemDictationController {
     /// Synchronous UI-only cleanup for cases where no key may be sent (lock screen,
     /// secure input, app termination). Never posts a shortcut.
     func cancelIfActiveWithoutStopping() {
+        stopAfterStartPID = nil
         if state.isActive || operationInProgress { resetState() }
+    }
+
+    func cancelPendingStart(stopIfStillFocused pid: pid_t?) {
+        guard operationInProgress, !state.isActive else { return }
+        stopAfterStartPID = pid
+        resetState()
     }
 
     /// Stop an active session or invalidate a pending start when the keyboard is hidden.
     func cancelIfActive(stopIfSafe: Bool, frontmostPID: pid_t? = nil, modelSecure: Bool = false) async {
         guard case .active(let activePID, _) = state else {
-            cancelIfActiveWithoutStopping()
+            cancelPendingStart(stopIfStillFocused: stopIfSafe && !modelSecure ? frontmostPID : nil)
             return
         }
         guard stopIfSafe, frontmostPID == activePID else {
@@ -1107,8 +1131,15 @@ final class SystemDictationController {
             }
         }
 
-        guard security.focus != .nonEditable else {
-            resetState()
+        if security.focus == .nonEditable {
+            let menu = await backend.probeMenuState(pid: pid)
+            guard isCurrentSession(token: token, pid: pid) else { return }
+            if menu == .active {
+                sessionConfirmed = true
+                emitNotice(for: .stopFailed)
+            } else {
+                resetState()
+            }
             return
         }
 
