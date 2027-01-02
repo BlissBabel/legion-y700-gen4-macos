@@ -3929,7 +3929,9 @@ final class StatusPopoverController: NSViewController {
             SleepPreferences.shared.change { $0.darkLowPowerMode = enabled }
         case .screenLock:
             dismiss?()
-            EldenLockManager.shared.lockScreenNow()
+            guard EldenLockManager.shared.lockScreenNow() else {
+                return .failure(.init(code: "lock_unavailable"))
+            }
         case .systemSleep:
             guard SleepPreferences.shared.report != nil else {
                 return .failure(.init(code: "sleep_service_unavailable"))
@@ -4841,8 +4843,9 @@ final class EldenLockManager: NSObject {
         return unsafeBitCast(ptr, to: SACVoidFn.self)
     }()
 
-    private var cachedAuthDBEnabled: Bool?
-    var quickWakeLockAvailable: Bool { cachedAuthDBEnabled == true }
+    private var loginMode: EldenLoginMode?
+    private var loginProbe = 0
+    var quickWakeLockAvailable: Bool { loginMode == .touch }
     private var state = EldenLockWakeState() {
         didSet {
             // Both paths must agree on when a new request is safe. In particular,
@@ -5026,7 +5029,7 @@ final class EldenLockManager: NSObject {
         var tok3: Int32 = NOTIFY_TOKEN_INVALID
         if notify_register_dispatch(Self.notifyAuthDbChanged, &tok3, DispatchQueue.main, { [weak self] _ in
             Task { @MainActor in
-                self?.cachedAuthDBEnabled = nil
+                self?.loginMode = nil
                 self?.primeCacheAsync(rescueIfNativeLocked: true)
             }
         }) == NOTIFY_STATUS_OK {
@@ -5053,7 +5056,7 @@ final class EldenLockManager: NSObject {
             let flags = ev.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if ev.keyCode == 12 && flags == [.control, .command] {
                 Task { @MainActor in
-                    _ = self?.switchToLockScreen(allowNativeFallback: false)
+                    _ = self?.switchToLockScreen()
                 }
             }
         }
@@ -5088,21 +5091,23 @@ final class EldenLockManager: NSObject {
 
     func primeCacheAsync(rescueIfNativeLocked: Bool = false) {
         _ = Self.sacSwitchToLoginWindowFn
+        loginProbe += 1
+        let probe = loginProbe
         DispatchQueue.global(qos: .utility).async {
-            let enabled = Self.queryAuthDBEnabledSync()
+            let mode = Self.queryLoginMode()
             Task { @MainActor in
-                if let enabled {
-                    self.cachedAuthDBEnabled = enabled
-                }
-                if rescueIfNativeLocked && enabled == true {
+                guard probe == self.loginProbe else { return }
+                self.loginMode = mode
+                if rescueIfNativeLocked && mode != nil {
                     self.rescueNativeLockIfNeeded()
                 }
             }
         }
     }
 
-    func lockScreenNow() {
-        _ = switchToLockScreen(allowNativeFallback: true)
+    @discardableResult
+    func lockScreenNow() -> Bool {
+        switchToLockScreen(explicitLock: true)
     }
 
     private static func sessionOnConsole() -> Bool? {
@@ -5138,7 +5143,7 @@ final class EldenLockManager: NSObject {
         CGDisplayIsAsleep(CGMainDisplayID()) != 0
     }
 
-    private nonisolated static func queryAuthDBEnabledSync() -> Bool? {
+    private nonisolated static func queryLoginMode() -> EldenLoginMode? {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         if fd < 0 { return nil }
         defer { Darwin.close(fd) }
@@ -5181,11 +5186,8 @@ final class EldenLockManager: NSObject {
             if buf[0..<n].contains(UInt8(ascii: "\n")) || data.count > 8192 { break }
         }
         guard !data.isEmpty,
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let enabled = obj["authdbEnabled"] as? Bool else {
-            return nil
-        }
-        return enabled
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return EldenLoginMode(status: obj)
     }
 
     private func cancelWakeChecks() {
@@ -5205,11 +5207,10 @@ final class EldenLockManager: NSObject {
         activePrelockSeq = 0
     }
 
-    private func resolveAuthDBEnabled() -> Bool {
-        if let cached = cachedAuthDBEnabled { return cached }
-        let probed = Self.queryAuthDBEnabledSync() ?? false
-        cachedAuthDBEnabled = probed
-        return probed
+    private func resolveLoginMode() -> EldenLoginMode? {
+        if let loginMode { return loginMode }
+        loginMode = Self.queryLoginMode()
+        return loginMode
     }
 
     private func armSwitchVerifyTimeout(delay: TimeInterval = 3.0) {
@@ -5259,18 +5260,21 @@ final class EldenLockManager: NSObject {
     }
 
     @discardableResult
-    private func switchToLockScreen(allowNativeFallback: Bool) -> Bool {
+    private func switchToLockScreen(explicitLock: Bool = false) -> Bool {
         guard !state.isSleeping, !Self.isMainDisplayAsleep(), Self.isSessionOnConsole() else { return false }
         if state.waitingForUnlock && !Self.isSessionScreenLocked() && Self.isSoleDesktop() {
             state.onNativeUnlock()
         }
         guard !switchedForCurrentLock else { return false }
-        if resolveAuthDBEnabled(), let request = Self.sacSwitchToLoginWindowFn {
+        if let mode = resolveLoginMode(),
+           mode.needsLoginWindow(explicitLock: explicitLock, screenLocked: Self.isSessionScreenLocked()) {
+            guard let request = Self.sacSwitchToLoginWindowFn else { return false }
             let fd = eldenTryLockSwitch()
             if fd >= 0 {
                 let gate = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                 let recovery = eldenSwitchPending(fd) && Self.isSessionScreenLocked() && Self.isSoleDesktop()
                 guard Self.isSessionOnConsole(), !Self.isMainDisplayAsleep() else { return false }
+                if mode == .nativeKeyboard && !explicitLock && !Self.isSessionScreenLocked() { return false }
                 if eldenBeginSwitch(fd, recovery), state.beginSwitchAttempt(onConsole: true) {
                     switchGate = gate
                     cancelWakeChecks()
@@ -5286,11 +5290,12 @@ final class EldenLockManager: NSObject {
                 }
             }
             NSLog("[EldenStatus] login switch gate unavailable (errno=%d)", errno)
+            return false
         }
-        if allowNativeFallback && Self.isSessionOnConsole() {
+        if explicitLock, Self.isSessionOnConsole(), let lock = Self.sacLockScreenImmediateFn {
             DesktopController.shared.restore()
             HelperSupervisor.shared.suspendPad()
-            Self.sacLockScreenImmediateFn?()
+            lock()
             armSwitchVerifyTimeout()
             return true
         }
@@ -5515,13 +5520,13 @@ final class EldenLockManager: NSObject {
         let seq = UInt64(seqStr) ?? 0
 
         guard seq != 0, Self.isSessionOnConsole(), !state.isSleeping, !Self.isMainDisplayAsleep(),
-              resolveAuthDBEnabled(), Self.pendingPowerKeySeq() == seq else { return }
+              resolveLoginMode() == .touch, Self.pendingPowerKeySeq() == seq else { return }
 
         // PRELOCK promises that this process submitted the handoff and owns verification.
         // On contention leave the sequence unacknowledged for the bridge fallback.
         if !state.switchInFlight {
             showLockingHud()
-            guard switchToLockScreen(allowNativeFallback: false) else {
+            guard switchToLockScreen() else {
                 dismissLockingHud(animated: false)
                 return
             }
@@ -5585,7 +5590,7 @@ final class EldenLockManager: NSObject {
         if check == .rescue { wakeCheckWorks.removeAll() }
         guard !Self.isMainDisplayAsleep(), Self.isSessionOnConsole(),
               state.consumeWakeLockRequest(screenLocked: Self.isSessionScreenLocked(), at: check) else { return }
-        _ = switchToLockScreen(allowNativeFallback: false)
+        _ = switchToLockScreen()
     }
 
     private func rescueNativeLockIfNeeded() {
@@ -5593,7 +5598,7 @@ final class EldenLockManager: NSObject {
               state.shouldRescueAwakeNativeLock(onConsole: Self.isSessionOnConsole(),
                                                screenLocked: Self.isSessionScreenLocked(),
                                                wakeCheckPending: !wakeCheckWorks.isEmpty) else { return }
-        _ = switchToLockScreen(allowNativeFallback: false)
+        _ = switchToLockScreen()
     }
 
     private func handleDisplayWakeCompleted() {

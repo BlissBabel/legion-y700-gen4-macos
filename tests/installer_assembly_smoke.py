@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+import plistlib
+import tomllib
 from pathlib import Path
 import runpy
 import sys
@@ -53,6 +55,28 @@ class InstallerAssemblyTest(unittest.TestCase):
                 self.assertEqual(fetch.call_args.args[1]["file"], "kernelcache.release.mac17j")
                 self.assertTrue((root / mode / "recipe-work/display-override.plist").is_file())
 
+
+    def test_native_lock_keyboard_before_center_setup(self):
+        seed = runpy.run_path(str(self.src / "image/seed_settings.py"))
+        settings = tomllib.loads(engine.render_user_recipe_toml("zh_CN", None))["settings"]
+        original = {seed["LOGIN"]: plistlib.dumps({"accessibilitySettings": {"VoiceOver": True}})}
+        for auto_login in (True, False):
+            with self.subTest(auto_login=auto_login):
+                settings["auto_login"] = auto_login
+                files = {path: data for path, data, *_ in seed["files"](settings, original)}
+                login = plistlib.loads(files[seed["LOGIN"]])
+                self.assertEqual("autoLoginUser" in login, auto_login)
+                self.assertEqual("private/etc/kcpassword" in files, auto_login)
+                self.assertTrue(login["accessibilitySettings"]["VoiceOver"])
+                desktop = plistlib.loads(files[f"Users/{settings['user']}/Library/Preferences/com.apple.universalaccess.plist"])
+                for domain in (login["accessibilitySettings"], desktop):
+                    self.assertTrue(domain["virtualKeyboardOnOff"])
+                    self.assertEqual(domain["AssistiveControlType"], 2)
+
+        settings["accessibility_keyboard"] = False
+        paths = {path for path, *_ in seed["files"](settings, {})}
+        self.assertNotIn(seed["LOGIN"], paths)
+        self.assertFalse(any(path.endswith("com.apple.universalaccess.plist") for path in paths))
 
     def test_preflight_requires_verified_helpers(self):
         with patch.object(self.tablet.system_disk, "write_metadata", None):

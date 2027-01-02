@@ -2284,6 +2284,18 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         ufs_sec = vr._extract_patch_section(patch_text, "drivers/soc/ufs/NativeUfs.cpp") or ""
         self.assertIn("native_ufs_esp_rw_active", ufs_sec, "v0.15.0 NativeUfs.cpp missing OTA lease export")
 
+    def test_mirror_flip_geometry(self) -> None:
+        self._assert_host_suites_wired("gop_host", "dpu_flip_host")
+        patch = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.1.0-elden")
+        base = "drivers/soc/display/NativeGopDisplay/"
+        display = vr._extract_patch_section(patch, base + "NativeGopDisplay.cpp")
+        scale = vr._extract_patch_section(patch, base + "GopScale.h")
+        tests = vr._extract_patch_section(patch, base + "tests/gop_host.cpp")
+        self.assertIn("const auto mode = modeSize();", display)
+        self.assertIn("gopscale::setFlipGeometry(*request, *geometry, mode.width, mode.height);", display)
+        self.assertIn("destInside(dest, gopcompose::panelRect(width, height))", scale)
+        self.assertIn("testMirrorFlipGeometry();", tests)
+
     def test_display_input_routing(self) -> None:
         self._assert_host_suites_wired("usb_host_mux", "touch_display_sync")
         patch = vr.load_elden_patch_text(REPO_ROOT / "patches/v1.0.0-elden")
@@ -2294,7 +2306,13 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         self.assertIn("snap1.usbEnumerated = usbDevices(&vidPid) != 0", usb)
         self.assertIn("muxDec.deadline(session, session2)", usb)
         self.assertIn("testDisplayPortAndMouse();", patch)
-        self.assertIn("testExternalDisplayPublishesFirst();", patch)
+        for baseline in ("v1.0.0-elden", "v1.1.0-elden"):
+            touch = vr.load_elden_patch_text(REPO_ROOT / "patches" / baseline)
+            driver = vr._extract_patch_section(touch, "drivers/board/erhai/touch/Nt36536.cpp")
+            self.assertIn("testExternalDisplayPublishesFirst();", touch)
+            self.assertIn("testPenFollowsInternalPanel();", touch)
+            self.assertIn("publishPen(uuid)", driver)
+            self.assertIn("sm8750touch::updateScreenDisplayUuid(pen, penEventService, uuid);", driver)
         pwr = vr._extract_patch_section(patch, "drivers/soc/power/ErhaiPower.cpp") or ""
         self.assertIn("UsbcPresence::mapPhysical", pwr)
         check = (REPO_ROOT / "scripts/tablet_selfcheck.py").read_text()

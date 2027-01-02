@@ -9,6 +9,21 @@ trap 'rm -rf "$tmp"' EXIT
 cat > "$tmp/main.swift" <<'TESTS'
 import Foundation
 
+// A native lock can move to a keyboard-equipped LoginWindow only after
+// an explicit lock or an actual screen lock that survived the wake transition.
+do {
+    let native = EldenLoginMode(status: ["ok": true, "authdbEnabled": false, "nativeLoginKeyboardEnabled": true])!
+    assert(native.needsLoginWindow(explicitLock: true, screenLocked: false))
+    assert(native.needsLoginWindow(explicitLock: false, screenLocked: true))
+    assert(!native.needsLoginWindow(explicitLock: false, screenLocked: false))
+    let legacy = EldenLoginMode(status: ["ok": true, "authdbEnabled": false])!
+    assert(!legacy.needsLoginWindow(explicitLock: false, screenLocked: true))
+    let touch = EldenLoginMode(status: ["ok": true, "authdbEnabled": true])!
+    assert(touch.needsLoginWindow(explicitLock: false, screenLocked: false))
+    assert(EldenLoginMode(status: ["ok": false, "authdbEnabled": false]) == nil)
+    assert(EldenLoginMode(status: ["ok": true, "authdbEnabled": NSNull()]) == nil)
+}
+
 // 1. Idle display sleep -> normal wake triggers lockscreen takeover.
 do {
     var st = EldenLockWakeState()

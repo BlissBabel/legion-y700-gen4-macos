@@ -771,7 +771,9 @@ std::string buildStatusJson() {
 
     std::string resp = "{";
     resp += "\"ok\":true";
-    resp += ",\"authdbEnabled\":" + jsonBool(isAuthDbEnabled());
+    const auto login = consoleLogin();
+    resp += ",\"authdbEnabled\":" + jsonBool(login == ConsoleLogin::touch);
+    resp += ",\"nativeLoginKeyboardEnabled\":" + jsonBool(nativeLoginKeyboardEnabled(login));
     resp += ",\"autoLoginEnabled\":" + jsonBool(isAutoLoginEnabled());
     resp += ",\"devAutoLoginBootArg\":" + jsonBool(isDevAutoLoginBootArgEnabled());
     resp += ",\"bootAutoLoginDone\":" + jsonBool(hasBootAutoLoginMarker());
@@ -1212,17 +1214,17 @@ static std::string configureLogin(const std::string &req, const PeerInfo &peer,
         auto state = loadLockout();
         recordSuccessfulAuth(state,static_cast<int64_t>(std::time(nullptr)));
         saveLockout(state);
-        bool authdbNow = isAuthDbEnabled();
+        auto login = consoleLogin();
         bool autoEnabled = false;
-        if (!hadLoginMethod && !authdbNow && access(kPluginBundle, R_OK) == 0 &&
+        if (!hadLoginMethod && login == ConsoleLogin::native && access(kPluginBundle, R_OK) == 0 &&
             elden_admin::account(peer.uid, user)) {
             std::string authErr;
             if (enableAuthDb(authErr)) {
-                authdbNow = true;
+                login = ConsoleLogin::touch;
                 autoEnabled = true;
             }
         }
-        return std::string("{\"ok\":true,\"authdbEnabled\":") + jsonBool(authdbNow) +
+        return std::string("{\"ok\":true,\"authdbEnabled\":") + jsonBool(login == ConsoleLogin::touch) +
                ",\"authdbAutoEnabled\":" + jsonBool(autoEnabled) + "}";
     }
 }
@@ -1905,6 +1907,9 @@ int main() {
     ensureBaseDir();
     std::string bakErr;
     (void)ensureAuthDbBackup(bakErr);
+    if (!prepareNativeLoginKeyboard()) {
+        os_log_error(OS_LOG_DEFAULT, "[elden-unlockd] failed to prepare native login keyboard");
+    }
     {
         DisplayAlignState bootDst;
         if (loadDisplayState(bootDst)) {
