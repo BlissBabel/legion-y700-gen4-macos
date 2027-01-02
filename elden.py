@@ -46,7 +46,7 @@ from elden_wizard.firehose import check_firehose_selection, stage_firehose_for_q
 from elden_wizard.host import FIREHOSE_CANDIDATES, auto_discover_firehose, detect_host_environment
 from elden_wizard.keys import AOSP_TESTKEY_PUB_SHA1, BUNDLED_AOSP_TESTKEY, ensure_aosp_testkey, verify_aosp_testkey_pem
 from elden_wizard.network import (
-    DEFAULT_RELEASE_TAG, GITHUB_API_LATEST, GITHUB_REPO, MIRROR_FALLBACK_ORDER, MIRROR_PRESETS,
+    DEFAULT_RELEASE_TAG, GITHUB_API_LATEST, GITHUB_REPO, MIRROR_FALLBACK_ORDER, WIZARD_MIRROR_PRESETS as MIRROR_PRESETS,
     _build_url_opener, _release_download_url, build_network_env, candidate_mirror_modes, get_mirror_prefix,
     mirror_status_label, normalize_mirror_prefix, probe_mirrors, rewrite_github_url,
 )
@@ -1062,7 +1062,9 @@ def flow_mirror_settings(state: WizardState, *, dry_run: bool = False) -> int:
     action = ask_choice(
         "请选择配置方式",
         [
-            ("probe", "一键测速所有可用源，并自动切换最快镜像（推荐）"),
+            ("auto", "下载前自动测速五条线路并择优（推荐）"),
+            ("probe", "一键测速并选择固定优先线路"),
+            ("official", "切换至官网镜像（elden.0v0.live）"),
             ("ghproxy_org", "切换至国内加速源 1（gh-proxy.org）"),
             ("wget_la", "切换至国内加速源 2（wget.la）"),
             ("hk_ghproxy", "切换至国内加速源 3（hk.gh-proxy.org）"),
@@ -1078,9 +1080,9 @@ def flow_mirror_settings(state: WizardState, *, dry_run: bool = False) -> int:
         return 0
     if action == "probe":
         if dry_run:
-            print(c_cyan("  [DRY-RUN] 将并发测速 direct / ghproxy_org / wget_la / hk_ghproxy"))
+            print(c_cyan("  [DRY-RUN] 将并发测速 official / direct / ghproxy_org / wget_la / hk_ghproxy"))
             return 0
-        print("\n  正在并发测速并校验 PREBUILT-SHA256SUMS 完整性（单源超时 6 秒）...")
+        print("\n  正在并发测速并校验 PREBUILT-SHA256SUMS 完整性（最长等待 5 秒）...")
         res = probe_mirrors(custom_prefix=state.custom_mirror_prefix, proxy_url=state.proxy_url)
         fastest: str | None = None
         for r in res:
@@ -1091,7 +1093,7 @@ def flow_mirror_settings(state: WizardState, *, dry_run: bool = False) -> int:
             else:
                 print(c_yellow(f"  [失败] {r['mode']:<12}  {r['latency_ms']:>4d} ms  ({r['error']})"))
         if fastest is None:
-            print(c_red("\n  当前测速均未连通，建议改用 [6] 配置本地代理或纯离线模式。"))
+            print(c_red("\n  当前测速均未连通，建议改用本地代理或纯离线模式。"))
             return 1
         if ask_yes_no(f"\n是否立即切换为当前最快的「{fastest}」？", default=True):
             state.mirror_mode = fastest
@@ -1099,7 +1101,7 @@ def flow_mirror_settings(state: WizardState, *, dry_run: bool = False) -> int:
             print(c_green(f"  PASS 已切换镜像源：{mirror_status_label(state)}"))
         return 0
 
-    if action in ("direct", "ghproxy_org", "wget_la", "hk_ghproxy"):
+    if action in ("auto", "official", "direct", "ghproxy_org", "wget_la", "hk_ghproxy"):
         state.mirror_mode = action
         state.save()
         print(c_green(f"  PASS 已切换镜像源：{mirror_status_label(state)}"))
@@ -1153,7 +1155,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--release-tag", default=None, help="配合 upgrade-stage0 显式指定发行版本 Tag（默认严格只用最新正式版）")
     ap.add_argument("--force", action="store_true", help="配合 upgrade-stage0 强制重刷双系统引导")
     ap.add_argument("--check-env", action="store_true", help="输出本机环境体检 JSON 并退出")
-    ap.add_argument("--probe-mirrors", action="store_true", help="并发测速所有 GitHub 镜像源并输出 JSON")
+    ap.add_argument("--probe-mirrors", action="store_true", help="并发测速官网与 GitHub 线路并输出 JSON")
     ap.add_argument("--mirror", choices=tuple(MIRROR_PRESETS), default=None, help="直接切换并保存镜像源模式")
     ap.add_argument("--custom-mirror", default=None, help="自定义 GitHub 加速前缀（配合 --mirror custom）")
     ap.add_argument("--proxy", default=None, help="本地 HTTP/SOCKS5 代理地址（配合 --mirror proxy）")
@@ -1174,7 +1176,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(env_info, indent=2, ensure_ascii=False))
         return 0
 
-    state = WizardState.load(args.work_dir.expanduser().resolve())
+    state = WizardState.load(args.work_dir.expanduser().resolve(), default_mirror="auto")
     if args.mirror is not None:
         state.mirror_mode = args.mirror
         if args.custom_mirror is not None:

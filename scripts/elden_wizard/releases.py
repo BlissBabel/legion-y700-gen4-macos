@@ -15,7 +15,7 @@ from .console import c_cyan, c_green, c_yellow, run_cmd
 from .network import (
     DEFAULT_RELEASE_TAG, GITHUB_API_LATEST, GITHUB_REPO, OFFICIAL_INDEX, _build_url_opener,
     _download_github_with_fallback, _release_download_url, _sha256_file,
-    mirror_status_label, rewrite_github_url,
+    mirror_status_label, prepare_auto_mirror, rewrite_github_url,
 )
 from .state import SCRIPTS_DIR, WizardState
 
@@ -121,6 +121,7 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
         return mock_dir
 
     # When direct or proxy without explicit tag, try GitHub API latest first (network errors fall back to /releases/latest/download/)
+    prepare_auto_mirror(state, rel_tag, PREBUILT_REQUIRED_FILES)
     raw_urls: dict[str, str] | None = None
     if tag is None and state.mirror_mode in ("direct", "proxy"):
         rel: dict[str, Any] | None = None
@@ -253,6 +254,7 @@ def ensure_prebuilt_boot_archive(
         print(c_cyan(f"  [DRY-RUN] 将拉取并校验 {sample_url} -> {mock_path}"))
         return mock_path
 
+    prepare_auto_mirror(state, rel_tag, PREBUILT_REQUIRED_FILES)
     raw_urls: dict[str, str] | None = None
     if tag is None and state.mirror_mode in ("direct", "proxy"):
         rel: dict[str, Any] | None = None
@@ -332,6 +334,7 @@ def ensure_linux_prebuilt_archive(state: WizardState, *, dry_run: bool = False) 
             else:
                 print(f"\r    Linux 预构建包 {done / (1<<20):.0f} MiB", end="", flush=True)
 
+    prepare_auto_mirror(state, tag, LINUX_PREBUILT_REQUIRED_FILES)
     got = download_and_verify_linux_prebuilt(
         base_url,
         dest_dir,
@@ -383,6 +386,7 @@ def ensure_on_device_installer_image(state: WizardState, *, dry_run: bool = Fals
         return saved_path
 
     dest_dir.mkdir(parents=True, exist_ok=True)
+    prepare_auto_mirror(state, tag, (INSTALLER_SHA_NAME, INSTALLER_IMG_NAME))
     raw_sha_url = _release_download_url(tag, INSTALLER_SHA_NAME)
     raw_img_url = _release_download_url(tag, INSTALLER_IMG_NAME)
     with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".installer-") as tmp:

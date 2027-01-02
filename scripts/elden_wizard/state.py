@@ -50,9 +50,9 @@ class WizardState:
     completed_steps: list[str] = field(default_factory=list)
 
     @classmethod
-    def load(cls, work_dir: Path) -> "WizardState":
+    def load(cls, work_dir: Path, *, default_mirror: str = "direct") -> "WizardState":
         state_file = work_dir / "wizard_state.json"
-        st = cls(work_dir=str(work_dir))
+        st = cls(work_dir=str(work_dir), mirror_mode=default_mirror)
         if state_file.is_file():
             try:
                 raw = json.loads(state_file.read_text(encoding="utf-8"))
@@ -88,7 +88,7 @@ class WizardState:
                     f"[WARN] 读取 {state_file} 失败（{exc}），已重置为默认状态（slot=a, unlocked_bl=False），请核对槽位与设置。",
                     file=sys.stderr,
                 )
-                return cls(work_dir=str(work_dir))
+                return cls(work_dir=str(work_dir), mirror_mode=default_mirror)
         return st
 
     def record_assembly(self, work: Path, *, dry_run: bool = False) -> None:

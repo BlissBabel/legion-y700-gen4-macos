@@ -12,6 +12,7 @@ import subprocess
 import re
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -408,6 +409,76 @@ class TestEldenWizardCore(unittest.TestCase):
             with mock.patch.object(wiz_releases, "_build_url_opener", return_value=fake_opener):
                 with self.assertRaisesRegex(RuntimeError, "缺少预编译包文件"):
                     wiz.ensure_prebuilt_archives(st, dry_run=False)
+
+    def test_auto_probe_checks_actual_installer_assets_concurrently(self):
+        tag = "v1.1.3-elden"
+        required = (releases.INSTALLER_SHA_NAME, releases.INSTALLER_IMG_NAME)
+        digest = "a" * 64
+        def asset(name):
+            return {"name": name, "size": 1, "sha256": digest, "path": f"/downloads/{tag}/{digest}/{name}"}
+
+        index = {"releases": [{"tag": tag, "assets": [asset(required[0])]}]}
+        barrier = threading.Barrier(5, timeout=2)
+
+        def fetch(req, timeout):
+            barrier.wait()
+            if req.full_url == network.OFFICIAL_INDEX:
+                return io.BytesIO(json.dumps(index).encode())
+            if req.full_url.startswith("https://wget.la/") and req.full_url.endswith("/" + required[0]):
+                return io.BytesIO(f"{digest}  {required[1]}".encode())
+            return io.BytesIO(b"<html>not available</html>")
+
+        with mock.patch.object(network.urllib.request, "build_opener") as opener:
+            opener.return_value.open.side_effect = fetch
+            result = network.probe_mirrors(tag=tag, required=required)
+            self.assertEqual([r["mode"] for r in result if r["ok"]], ["wget_la"])
+            index["releases"][0]["assets"].append(asset(required[1]))
+            result = network.probe_mirrors(tag=tag, required=required)
+            self.assertEqual({r["mode"] for r in result if r["ok"]}, {"official", "wget_la"})
+
+    def test_auto_installer_route_reuses_fallback_without_changing_saved_mode(self):
+        data = b"verified installer"
+        digest = hashlib.sha256(data).hexdigest()
+        urls = []
+
+        def fetch(url, dst, **kwargs):
+            urls.append(url)
+            if url.endswith(releases.INSTALLER_SHA_NAME):
+                dst.write_text(digest)
+            else:
+                self.assertEqual(kwargs["expected_sha256"], digest)
+                dst.write_bytes(data)
+
+        with (tempfile.TemporaryDirectory() as td,
+              mock.patch.object(network, "probe_mirrors", return_value=[
+                  {"mode": "official", "latency_ms": 1, "ok": True}]) as probe,
+              mock.patch.object(network, "_resolve_official_release_asset", side_effect=TimeoutError),
+              mock.patch.object(network, "download_verified", side_effect=fetch)):
+            state = wiz.WizardState.load(Path(td), default_mirror="auto")
+            wiz.ensure_on_device_installer_image(state, dry_run=True)
+            probe.assert_not_called()
+            path = wiz.ensure_on_device_installer_image(state)
+            probe.assert_called_once_with(tag="latest", required=(releases.INSTALLER_SHA_NAME, releases.INSTALLER_IMG_NAME))
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(len(urls), 2)
+            self.assertTrue(all(url.startswith("https://gh-proxy.org/") for url in urls))
+            self.assertEqual(wiz.WizardState.load(Path(td)).mirror_mode, "auto")
+            self.assertNotIn("_auto_mirror", json.loads(state.save().read_text()))
+            self.assertNotIn("official", network.candidate_mirror_modes(state, "https://github.com/foo/bar"))
+
+    def test_auto_mirror_fallback_and_explicit_wizard_preferences(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(network, "probe_mirrors", return_value=[]) as probe:
+            for mode in ("direct", "official", "ghproxy_org", "offline", "proxy", "custom"):
+                wiz.WizardState(work_dir=td, mirror_mode=mode).save()
+                state = wiz.WizardState.load(Path(td), default_mirror="auto")
+                self.assertEqual(state.mirror_mode, mode)
+                network.prepare_auto_mirror(state, "latest", releases.PREBUILT_REQUIRED_FILES)
+            probe.assert_not_called()
+            state.mirror_mode = "auto"
+            network.prepare_auto_mirror(state, "latest", releases.PREBUILT_REQUIRED_FILES)
+            url = network._release_download_url("latest", "PREBUILT-SHA256SUMS")
+            self.assertEqual(network.candidate_mirror_modes(state, url),
+                             ["direct", "official", "ghproxy_org", "wget_la", "hk_ghproxy"])
 
     def test_mirror_url_rewriting_proxy_env_and_sku_helper(self):
         raw_url = "https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/download/v1.0.0-elden/PREBUILT-SHA256SUMS"

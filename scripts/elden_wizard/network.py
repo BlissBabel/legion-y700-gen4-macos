@@ -41,6 +41,12 @@ MIRROR_PRESETS: dict[str, dict[str, str]] = {
     "proxy": {"label": "本地 HTTP / SOCKS5 代理（如 http://127.0.0.1:7890）", "prefix": ""},
     "offline": {"label": "纯离线模式（仅使用本地已下载的预编译包与上游目录）", "prefix": ""},
 }
+WIZARD_MIRROR_PRESETS = {
+    "auto": {"label": "自动择优（五源测速，推荐）", "prefix": ""},
+    "official": {"label": "官网镜像（elden.0v0.live）", "prefix": ""},
+    **MIRROR_PRESETS,
+}
+MIRROR_LOG: ContextVar[Callable[[str], None]] = ContextVar("mirror_log", default=print)
 MIRROR_FALLBACK_ORDER: tuple[str, ...] = ("ghproxy_org", "wget_la", "hk_ghproxy", "direct")
 DOWNLOAD_READ_CHUNK_BYTES = 64 * 1024
 FAILOVER_SOCKET_TIMEOUT_S = 15.0
@@ -145,11 +151,16 @@ def probe_mirrors(
     custom_prefix: str = "",
     proxy_url: str = "",
     tag: str = "latest",
-    timeout_s: float = 6.0,
+    timeout_s: float = 5.0,
+    required: tuple[str, ...] = (),
 ) -> list[dict[str, Any]]:
-    """Concurrently measure latency & authenticity of GitHub direct + mirrors against PREBUILT-SHA256SUMS."""
-    base_url = _release_download_url(tag, "PREBUILT-SHA256SUMS")
+    """Probe the checksum file for this download and require matching official assets."""
+    from . import releases
+
+    required = required or releases.PREBUILT_REQUIRED_FILES
+    base_url = _release_download_url(tag, required[0])
     candidates: list[tuple[str, str, str]] = [
+        ("official", OFFICIAL_INDEX, ""),
         ("direct", base_url, ""),
         ("ghproxy_org", rewrite_github_url(base_url, "ghproxy_org"), ""),
         ("wget_la", rewrite_github_url(base_url, "wget_la"), ""),
@@ -170,23 +181,60 @@ def probe_mirrors(
             )
             req = urllib.request.Request(url, headers={"User-Agent": "elden-wizard/1.0"})
             with opener.open(req, timeout=timeout_s) as resp:
-                body = resp.read(16384).decode("utf-8", errors="ignore")
+                if mode == "official":
+                    chosen, assets = official_release(json.loads(resp.read(4 << 20)), tag)
+                    for name in required:
+                        official_asset(chosen, assets, name)
+                else:
+                    body = resp.read(16384).decode("utf-8")
+                    if required[0] == releases.INSTALLER_SHA_NAME:
+                        parts = body.split()
+                        if (not parts or not re.fullmatch(r"[0-9a-fA-F]{64}", parts[0])
+                                or (len(parts) > 1 and parts[1].lstrip("*") != required[1])):
+                            raise ValueError("安装器校验文件无效")
+                    elif required[0] == releases.LINUX_PREBUILT_REQUIRED_FILES[0]:
+                        names = re.findall(r"(?m)^[0-9a-fA-F]{64}\s+\*?(\S+)", body)
+                        if not set(required[1:]).issubset(names):
+                            raise ValueError("Linux 校验清单不完整")
+                    else:
+                        releases.parse_prebuilt_sums(body)
             ms = int((time.monotonic() - t0) * 1000)
-            valid = bool(re.search(r"[0-9a-fA-F]{64}\s+\*?elden-prebuilt-boot\.tar\.zst", body))
-            if not valid:
-                return {"mode": mode, "url": url, "ok": False, "latency_ms": ms, "error": "返回内容非有效 SHA256SUMS（可能被劫持或 404）"}
             return {"mode": mode, "url": url, "ok": True, "latency_ms": ms, "error": ""}
         except Exception as exc:
             ms = int((time.monotonic() - t0) * 1000)
             return {"mode": mode, "url": url, "ok": False, "latency_ms": ms, "error": str(exc)[:90]}
 
     results: list[dict[str, Any]] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(candidates)) as ex:
-        futs = [ex.submit(_one, m, u, px) for m, u, px in candidates]
-        for fut in concurrent.futures.as_completed(futs):
-            results.append(fut.result())
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(candidates))
+    try:
+        jobs = {ex.submit(_one, *item): item for item in candidates}
+        done, pending = concurrent.futures.wait(jobs, timeout=timeout_s)
+        results.extend(f.result() for f in done)
+        for f in pending:
+            mode, url, _ = jobs[f]
+            results.append({"mode": mode, "url": url, "ok": False,
+                            "latency_ms": int(timeout_s * 1000), "error": "测速超时"})
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
     results.sort(key=lambda r: (0 if r["ok"] else 1, r["latency_ms"]))
     return results
+
+
+def prepare_auto_mirror(state: WizardState, tag: str, required: tuple[str, ...]) -> None:
+    """Scope the route to this batch. Never persist a measured route over the user's preference."""
+    if state.mirror_mode != "auto":
+        return
+    global _OFFICIAL_MANIFEST_CACHE
+    _OFFICIAL_MANIFEST_CACHE = None
+    log = MIRROR_LOG.get()
+    log(f"正在并发测速五条线路（{tag} / {required[0]}）…")
+    results = probe_mirrors(tag=tag, required=required)
+    best = next((r for r in results if r["ok"]), None)
+    state._auto_mirror = best["mode"] if best else "direct"
+    if best:
+        log(f"自动选用 {WIZARD_MIRROR_PRESETS[best['mode']]['label']}（{best['latency_ms']} ms）")
+    else:
+        log("测速未找到可用线路，将从 GitHub 直连开始逐一尝试。")
 
 
 def mirror_status_label(state: WizardState) -> str:
@@ -199,7 +247,7 @@ def mirror_status_label(state: WizardState) -> str:
         return "官网镜像（elden.0v0.live）"
     if m == "offline":
         return "纯离线模式"
-    return MIRROR_PRESETS.get(m, {}).get("label", m)
+    return WIZARD_MIRROR_PRESETS.get(m, {}).get("label", m)
 
 
 def _sha256_file(path: Path) -> str:
@@ -297,6 +345,10 @@ def candidate_mirror_modes(state: WizardState, raw_url: str = "") -> list[str]:
     if cur in ("proxy", "custom", "offline"):
         return [cur]
     official_eligible = bool(raw_url and _parse_official_release_asset(raw_url) is not None)
+    if cur == "auto":
+        preferred = getattr(state, "_auto_mirror", "direct")
+        pool = ("official", *MIRROR_FALLBACK_ORDER) if official_eligible else MIRROR_FALLBACK_ORDER
+        return ([preferred] if preferred in pool else []) + [m for m in pool if m != preferred]
     out: list[str] = []
     if cur != "official" or official_eligible:
         out.append(cur)
@@ -442,7 +494,11 @@ def _download_github_with_fallback(
                     validator=validator,
                     progress_cb=progress_cb,
                 )
-            if mode != state.mirror_mode and state.mirror_mode in modes:
+            if state.mirror_mode == "auto" and _parse_official_release_asset(raw_url):
+                state._auto_mirror = mode
+                if idx:
+                    MIRROR_LOG.get()(f"自动换源成功，后续文件将使用 {mirror_status_label(eff_state)}")
+            elif mode != state.mirror_mode and state.mirror_mode in modes:
                 state.mirror_mode = mode
                 state.save()
                 print(c_yellow(f"  [自动切换镜像] 已自动切换并保存至 {mirror_status_label(state)}"))
@@ -451,7 +507,7 @@ def _download_github_with_fallback(
             last_err = exc
             if has_fallback:
                 label = mirror_status_label(eff_state)
-                print(c_yellow(f"  [镜像回退] {label} 下载 {dst.name} 失败（{exc}），自动尝试下一个源..."))
+                MIRROR_LOG.get()(c_yellow(f"  [镜像回退] {label} 下载 {dst.name} 失败（{exc}），自动尝试下一个源..."))
                 continue
         finally:
             _TRANSFER_OPTIONS.reset(tok)
