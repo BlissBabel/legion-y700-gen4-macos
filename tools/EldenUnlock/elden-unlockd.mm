@@ -32,6 +32,7 @@
 #include "EldenAudioSpinGuard.h"
 #include "EldenLoginWindowReaper.h"
 #include "EldenDisplayState.h"
+#include "../EldenInternalDisplay.h"
 #include "EldenFaceStartup.h"
 #include "EldenUnlockCore.h"
 #include "EldenUnlockSettings.h"
@@ -541,7 +542,7 @@ struct LoginAttempt {
 static bool faceVisible(uid_t owner=0) {
     struct stat st{};
     if(stat("/dev/console",&st)!=0 || st.st_uid!=owner)return false;
-    auto display=IOServiceGetMatchingService(kIOMainPortDefault,IOServiceMatching("NativeGopDisplay"));
+    auto display=eldenCopyInternalDisplay();
     if(!display)return false;
     id power=CFBridgingRelease(IORegistryEntryCreateCFProperty(display,CFSTR("sm8750-display-power"),nullptr,0));
     IOObjectRelease(display);

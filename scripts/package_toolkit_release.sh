@@ -175,6 +175,7 @@ echo "==> [2/4] Copying companion LaunchDaemon/Agent plists, read-only diagnosti
 cp "$REPO_ROOT/tools/install_elden_toolkit.sh" "$STAGE/tools/"
 cp "$REPO_ROOT/tools/elden_codesign.sh" "$STAGE/tools/"
 cp "$REPO_ROOT/tools/EldenLockSwitch.h" "$STAGE/tools/"
+cp "$REPO_ROOT/tools/EldenInternalDisplay.h" "$STAGE/tools/"
 cp "$REPO_ROOT/tools/EldenCenter/org.elden.EldenCenter.plist" "$STAGE/tools/EldenCenter/"
 cp "$REPO_ROOT/tools/EldenOta/org.elden.boot-healthy.plist" "$STAGE/tools/EldenOta/"
 cp "$REPO_ROOT/tools/EldenOta/elden-self-update.py" "$STAGE/tools/EldenOta/"

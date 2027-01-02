@@ -27,8 +27,13 @@ enum IOKitReader {
         if let existing = serviceCache[className], existing != IO_OBJECT_NULL {
             return existing
         }
-        guard let matching = IOServiceMatching(className) else { return IO_OBJECT_NULL }
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        let service: io_service_t
+        if className == "NativeGopDisplay" {
+            service = eldenCopyInternalDisplay()
+        } else {
+            guard let matching = IOServiceMatching(className) else { return IO_OBJECT_NULL }
+            service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        }
         if service != IO_OBJECT_NULL {
             serviceCache[className] = service
         }
@@ -496,10 +501,10 @@ struct EldenSnapshot {
                 s.brightnessNits = Double(val) / 1000.0
             }
         }
-        if let gop = IOKitReader.properties(ofClass: "NativeGopDisplay"), s.brightnessNits == 0 {
-            if let nitsFix = IOKitReader.int64(gop, "erhai-swap-brightness-nits-16.16") {
-                s.brightnessNits = Double(nitsFix) / 65536.0
-            }
+        if s.brightnessNits == 0,
+           let gop = IOKitReader.properties(ofClass: "NativeGopDisplay"),
+           let nitsFix = IOKitReader.int64(gop, "erhai-swap-brightness-nits-16.16") {
+            s.brightnessNits = Double(nitsFix) / 65536.0
         }
 
         if let dpu = IOKitReader.properties(ofClass: "Sm8750Dpu") {

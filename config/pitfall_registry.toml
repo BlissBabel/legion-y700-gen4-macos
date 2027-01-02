@@ -2606,3 +2606,19 @@ guards = [
   "test_on_device_installer.py::test_only_slow_official_route_completes_for_wizard_and_tablet",
   "scripts/builder/elden-installer-build.py::token:QEMU mirror taps",
 ]
+
+[[pitfalls]]
+id = 186
+workspace_ids = []
+severity = "P1"
+subsystem = "internal_display_consumers"
+enforcement = "automated_guard"
+summary = "A persistent DP service may enumerate first even without a monitor. Select the internal panel by its power message marker and role, use its actual power state for authentication, and observe property changes for blank and wake."
+guards = [
+  "tools/EldenUnlock/tests/test_display_state.mm::token:testPanelSelection()",
+  "tools/EldenUnlock/elden-unlockd.mm::token:eldenCopyInternalDisplay()",
+  "scripts/elden_powerkey_sleep.c::token:eldenCopyInternalDisplay()",
+  "tools/EldenPowerKeySleep/test_powerkey_bridge.sh::token:internal panel blank and wake",
+  "test_verify_release.py::test_selfcheck_internal_panel_power",
+  "test_first_install_tools.py::test_optional_initial_rotation_and_multidisplay_lockscreen_guards",
+]

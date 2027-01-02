@@ -2316,8 +2316,66 @@ class TestEldenPatchRegressionInvariants(unittest.TestCase):
         pwr = vr._extract_patch_section(patch, "drivers/soc/power/ErhaiPower.cpp") or ""
         self.assertIn("UsbcPresence::mapPhysical", pwr)
         check = (REPO_ROOT / "scripts/tablet_selfcheck.py").read_text()
-        self.assertIn("ioreg -rk sm8750-display-power-messages", check)
+        self.assertIn("ioreg -rc NativeGopDisplay -d 1", check)
         self.assertNotIn("grep IOMFBUUID | head", check)
+
+    def test_selfcheck_internal_panel_power(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        spec = importlib.util.spec_from_file_location("panel_check", REPO_ROOT / "scripts/tablet_selfcheck.py")
+        sc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sc)
+        external = (
+            '+-o NativeGopDisplay  <class NativeGopDisplay, id 1>\n'
+            '  "IOMFBUUID" = "DP"\n  "sm8750-display-power" = Yes\n'
+            '  "NativeGopDisplayRole" = "external"\n'
+        )
+        legacy = (
+            '+-o NativeGopDisplay  <class NativeGopDisplay, id 2>\n'
+            '  "IOMFBUUID" = "PANEL"\n  "sm8750-display-power" = No\n  "external" = Yes\n'
+        )
+        marker = '  "sm8750-display-power-messages" = Yes\n'
+        panel = legacy + marker
+        select = sc.internal_display_properties
+        self.assertEqual(select(external + legacy)["IOMFBUUID"], "PANEL")
+        self.assertEqual(select(legacy.replace("PANEL", "OLD") + panel)["IOMFBUUID"], "PANEL")
+        for invalid in (external, external + marker, legacy + legacy, legacy + marker.replace("Yes", "No")):
+            self.assertEqual(select(invalid), {})
+
+        # Exercise the actual grep filter, including the boundary between two services.
+        sample = subprocess.check_output(
+            ["sh", "-c", "ioreg() { cat; }\n" + sc.DISPLAY_POWER_CMD],
+            input=external + marker + panel, text=True,
+        )
+        sections = {
+            "DISP_PWR": sample,
+            "TOUCH_BB": '"ErhaiTouchNativeDisplayIntegrated" = Yes\n"ErhaiTouchNativeDisplayUUID" = "PANEL"',
+            "REFRESHD": "REFRESHD_UP",
+            "REFRESHD_WS": '"CurrentInfo" => {\n"Hz" => 120\n"UUID" => "PANEL"',
+        }
+
+        def usb(_dev, cmd, timeout):
+            self.assertLess(len(f"{cmd}; printf 'SC_%s_END\\n' 99999\r"), 220)
+            if cmd == sc.DISPLAY_POWER_CMD:
+                return sample
+            key = re.search(r"@@(\w+)@@", cmd)
+            if not key:
+                return ""
+            if key[1] == "DISP_PWR":
+                self.assertIn(sc.DISPLAY_POWER_CMD, cmd)
+            return f"@@{key[1]}@@\r\n{sections.get(key[1], '')}\r\nSC_123_END"
+
+        report = mock.Mock()
+        with (mock.patch.object(sc, "usb_shell_exec", side_effect=usb),
+              mock.patch.object(sc.sys, "argv", ["tablet_selfcheck.py", "--keep-awake"]),
+              mock.patch("builtins.print") as output):
+            sc.run_live_checks(report, __file__, "example.org")
+            report.fail.assert_any_call("Display power", "sm8750-display-power = No")
+            report.ok.assert_any_call("BackBoard direct-touch UUID binding", mock.ANY)
+            report.ok.assert_any_call("Refresh daemon & lockscreen sync", mock.ANY)
+            self.assertEqual(sc.main(), 0)
+            output.assert_called_with('"sm8750-display-power" =', "No")
 
     def test_dpu_ext_vig_and_nv12_invariants(self) -> None:
         self._assert_host_suites_wired("dpu_external_host", "dpu_yuv_host")
