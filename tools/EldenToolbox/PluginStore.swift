@@ -7,6 +7,17 @@ struct PluginStore {
         let feedName: String
         let item: EldenStoreCatalogItem
         var id: String { item.id.lowercased() }
+
+        enum InstallState { case available, installed, update }
+
+        func installState(for plugin: EldenDiscoveredPlugin?) -> InstallState {
+            guard let plugin, plugin.id.lowercased() == id else { return .available }
+            if plugin.source == .user,
+               plugin.manifest.version.compare(item.version, options: .numeric) == .orderedAscending {
+                return .update
+            }
+            return .installed
+        }
     }
 
     struct Snapshot: Codable, Sendable {

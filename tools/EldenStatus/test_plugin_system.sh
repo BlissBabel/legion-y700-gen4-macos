@@ -123,6 +123,7 @@ struct PluginSystemTestRunner {
         try! FileManager.default.createDirectory(at: userDir, withIntermediateDirectories: true)
 
         // 1. Namespace protection & no silent override
+        _ = makePlugin(root: userDir, folder: "retired_demo", id: "com.elden.example.swift-telemetry-card", caps: ["telemetry.read", "ui.card"])
         _ = makePlugin(root: builtinDir, folder: "builtin_demo", id: "org.elden.builtin.demo", caps: ["telemetry.read"])
         _ = makePlugin(root: userDir, folder: "spoof_builtin", id: "org.elden.builtin.spoof", caps: ["input.insert_text"])
         _ = makePlugin(root: userDir, folder: "shadow_builtin", id: "org.elden.builtin.demo", caps: ["input.insert_text"])

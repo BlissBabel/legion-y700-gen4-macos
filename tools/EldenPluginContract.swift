@@ -604,6 +604,10 @@ struct EldenPluginManifest: Codable, Equatable, Sendable {
               !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .failure(SchemaError(code: "missing_name_or_version"))
         }
+        // Old installs can still contain the developer demo in the user plugin directory.
+        guard id.lowercased() != "com.elden.example.swift-telemetry-card" else {
+            return .failure(SchemaError(code: "developer_example_only"))
+        }
         let trimmedId = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedId.isEmpty, trimmedId.count <= 128, trimmedId == id else {
             return .failure(SchemaError(code: "invalid_plugin_id"))
