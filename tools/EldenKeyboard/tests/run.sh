@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 source ../TinyASR/native.sh
-sources=("${tiny_flags[@]}" ../EldenPluginContract.swift KeyboardPackEngine.swift FocusPolicy.swift KeyClickPlayer.swift FocusProbe.swift Lexicon.swift Preferences.swift DoubaoVoice.swift SystemDictation.swift ShortcutPad.swift NumberPad.swift WingGeometry.swift SplitKeyboard.swift SymbolPager.swift)
+sources=("${tiny_flags[@]}" ../EldenPluginContract.swift KeyboardPackEngine.swift FocusPolicy.swift KeyClickPlayer.swift FocusProbe.swift AppearanceSchedule.swift Lexicon.swift Preferences.swift DoubaoVoice.swift SystemDictation.swift ShortcutPad.swift NumberPad.swift WingGeometry.swift SplitKeyboard.swift SymbolPager.swift)
 swiftc -parse-as-library -O "${sources[@]}" tests/TypingTests.swift tests/PackTests.swift tests/FocusTests.swift tests/ShortcutTests.swift tests/SystemDictationTests.swift tests/NumberPadTests.swift -o "$out/typing"
 "$out/typing"
 if [[ "${1:-}" == --ui ]]; then
