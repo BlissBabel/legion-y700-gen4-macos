@@ -69,6 +69,28 @@ private extension EldenKeyboardAppDelegate {
         print("PASS external keyboard pause, focus, retained editor, re-entry and blur, split =", model.prefs.split)
     }
 
+    func verifySplitAppearance() {
+        let savedTheme = model.activeTheme.id
+        defer {
+            model.prefs.effectiveAppearanceMode = .system
+            model.selectTheme(savedTheme)
+        }
+        model.selectTheme("org.elden.builtin.keyboard.theme.frosted_dark")
+        precondition(panel.appearance?.name == .darkAqua)
+        model.prefs.effectiveAppearanceMode = .light
+        for wing in [panel!, rightPanel!] {
+            precondition(wing.appearance?.name == .aqua)
+            let content = wing.contentView as! KeyboardContentView
+            precondition(content.split && content.themeSpec.material == .frosted)
+            precondition(!content.subviews.contains { $0.identifier?.rawValue == "elden-theme-tint" })
+        }
+        model.prefs.effectiveAppearanceMode = .solar
+        precondition(appearanceTimer?.isValid == true && panel.appearance?.name == rightPanel?.appearance?.name)
+        model.prefs.effectiveAppearanceMode = .system
+        precondition(appearanceTimer == nil && rightPanel?.appearance?.name == .darkAqua)
+        print("PASS split keyboard appearance, independent wing backgrounds and opt-in timer")
+    }
+
     func verifyPresentation() {
         model.previewText = ""
         model.prefs = Preferences()
@@ -155,6 +177,7 @@ private extension EldenKeyboardAppDelegate {
         hidePanel()
         verifyFocus()
         model.prefs.board = .split
+        verifySplitAppearance()
         verifyFocus()
         print("PASS live presentation switching, toolbar, nonblocking gap and transparency")
     }

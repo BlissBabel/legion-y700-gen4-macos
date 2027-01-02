@@ -915,6 +915,11 @@ private final class KeyCalloutPopup {
         panel.orderFrontRegardless()
     }
 
+    func setAppearance(_ appearance: NSAppearance?) {
+        panel.appearance = appearance
+        bubble.needsDisplay = true
+    }
+
     func hideNow() {
         panel.orderOut(nil)
     }
@@ -1083,6 +1088,10 @@ private final class FullKeyboardCanvasView: NSView {
     private let injector: KeyInjector?
     let sound = KeyClickPlayer(output: KeyClickAudio())
     private let haptics = KeyHaptics()
+
+    func setCalloutAppearance(_ appearance: NSAppearance?) {
+        callout.setAppearance(appearance)
+    }
 
     func previewHaptics() { haptics.pulse() }
     var hapticEnabled: Bool {
@@ -3486,6 +3495,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private var axObserverPid: pid_t = 0
     private var axObserverNotifications = [String]()
     private var axObserverRetry = ObserverRetryGate()
+    private var appearanceTimer: Timer?
     private var clickMonitor: Any?
     private var caretObserver: AXObserver?
     private var caretObserverTarget: (pid: pid_t, element: AXUIElement)?
@@ -3767,6 +3777,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             resetFocus()
         } else {
             refreshKeyboards()
+            applyKeyboardAppearance()
             if !Self.isLoginWindowOrLockedSession() { onScreenUnlocked() }
             updateFocusTimer()
             scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce)
@@ -3942,7 +3953,14 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         }
         center.addObserver(self, selector: #selector(activeApplicationChanged(_:)),
                            name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        let localCenter = NotificationCenter.default
+        for name in [Notification.Name.NSSystemClockDidChange,
+                     Notification.Name.NSSystemTimeZoneDidChange,
+                     NSLocale.currentLocaleDidChangeNotification] {
+            localCenter.addObserver(self, selector: #selector(applyKeyboardAppearance), name: name, object: nil)
+        }
         installClickMonitor()
+        applyKeyboardAppearance()
         trusted = AXIsProcessTrusted()
         headerBar.refreshTrustState()
         updateIcon()
@@ -4378,6 +4396,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         sessionUnlockTimer = nil
         IOHIDManagerRegisterDeviceMatchingCallback(keyboards, nil, nil)
         IOHIDManagerRegisterDeviceRemovalCallback(keyboards, nil, nil)
+        appearanceTimer?.invalidate()
+        appearanceTimer = nil
         IOHIDManagerUnscheduleFromRunLoop(keyboards, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
         focusTimer?.invalidate()
         focusTimer = nil
@@ -4408,10 +4428,64 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         if visible { showPanel() }
     }
 
+    private func resolvedKeyboardAppearance(for theme: KeyboardThemeSpec) -> NSAppearance? {
+        let prefs = model.prefs
+        let isDark = AppearanceSchedule.resolveDark(
+            mode: prefs.effectiveAppearanceMode,
+            darkStartMinutes: prefs.effectiveDarkStartMinutes,
+            darkEndMinutes: prefs.effectiveDarkEndMinutes
+        )
+        let themeForced = theme.forcedAppearanceName.flatMap(NSAppearance.init(named:))
+        return isDark.map { NSAppearance(named: $0 ? .darkAqua : .aqua) } ?? themeForced
+    }
+
+    private func refreshThemeContainerAppearance(_ container: NSView?, theme: KeyboardThemeSpec,
+                                                 target: NSAppearance?) {
+        guard let container else { return }
+        container.appearance = target
+        let effectiveApp = target ?? panel?.effectiveAppearance ?? NSApp.effectiveAppearance
+        let isDark = effectiveApp.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let palette = theme.palette(isDark: isDark)
+        switch theme.material {
+        case .frosted:
+            container.layer?.borderColor = palette.panelBorder?.nsColor.cgColor
+            container.layer?.borderWidth = palette.panelBorder != nil ? 0.8 : 0
+            if let bg = palette.panelBackground {
+                let tintView: NSView
+                if let existing = container.subviews.first(where: { $0.identifier?.rawValue == "elden-theme-tint" }) {
+                    tintView = existing
+                } else {
+                    let created = NSView(frame: container.bounds)
+                    created.identifier = NSUserInterfaceItemIdentifier("elden-theme-tint")
+                    created.wantsLayer = true
+                    created.autoresizingMask = [.width, .height]
+                    if let first = container.subviews.first {
+                        container.addSubview(created, positioned: .below, relativeTo: first)
+                    } else {
+                        container.addSubview(created)
+                    }
+                    tintView = created
+                }
+                tintView.layer?.backgroundColor = bg.nsColor.cgColor
+                tintView.isHidden = false
+            } else if let existing = container.subviews.first(where: { $0.identifier?.rawValue == "elden-theme-tint" }) {
+                existing.layer?.backgroundColor = nil
+                existing.isHidden = true
+            }
+        case .transparent, .solid:
+            container.layer?.backgroundColor = (palette.panelBackground ?? .gray(0.0, theme.material == .transparent ? 0.08 : 0.94)).nsColor.cgColor
+            container.layer?.borderColor = palette.panelBorder?.nsColor.cgColor
+            container.layer?.borderWidth = palette.panelBorder != nil ? (theme.material == .transparent ? 0.9 : 0.65) : 0
+        case .glass:
+            break
+        }
+        container.needsDisplay = true
+    }
+
     private func makeThemeContainer(for theme: KeyboardThemeSpec, size sz: NSSize, split: Bool) -> NSView {
         if split { return NSView(frame: NSRect(origin: .zero, size: sz)) }
-        let forcedApp = theme.forcedAppearanceName.flatMap(NSAppearance.init(named:))
-        let effectiveApp = forcedApp ?? panel?.effectiveAppearance ?? NSApp.effectiveAppearance
+        let resolvedApp = resolvedKeyboardAppearance(for: theme)
+        let effectiveApp = resolvedApp ?? panel?.effectiveAppearance ?? NSApp.effectiveAppearance
         let isDark = effectiveApp.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let palette = theme.palette(isDark: isDark)
         let corner = theme.clampedPanelCornerRadius
@@ -4439,7 +4513,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             vfx.material = .hudWindow
             vfx.blendingMode = .behindWindow
             vfx.state = .active
-            vfx.appearance = forcedApp
+            vfx.appearance = resolvedApp
             vfx.wantsLayer = true
             vfx.layer?.cornerRadius = corner
             vfx.layer?.masksToBounds = true
@@ -4459,7 +4533,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             return vfx
         case .transparent, .solid:
             let view = NSView(frame: NSRect(origin: .zero, size: sz))
-            view.appearance = forcedApp
+            view.appearance = resolvedApp
             view.wantsLayer = true
             view.layer?.cornerRadius = corner
             view.layer?.masksToBounds = true
@@ -4477,9 +4551,9 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         activeThemeMaterial = loaded.spec.material
         canvas?.activeTheme = loaded.spec
         canvas?.sound.setCustomSoundURL(loaded.soundURL)
-        let forcedApp = loaded.spec.forcedAppearanceName.flatMap(NSAppearance.init(named:))
-        panel?.appearance = forcedApp
-        rightPanel?.appearance = forcedApp
+        let resolvedApp = resolvedKeyboardAppearance(for: loaded.spec)
+        panel?.appearance = resolvedApp
+        rightPanel?.appearance = resolvedApp
         (canvas?.superview as? KeyboardContentView)?.themeSpec = loaded.spec
         (rightPanel?.contentView as? KeyboardContentView)?.themeSpec = loaded.spec
         model.refreshOpacity?(model.transparency)
@@ -4505,14 +4579,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             newContainer.addSubview(content)
             #endif
             p.contentView = newContainer
-            p.appearance = forcedApp
+            p.appearance = resolvedApp
             newContainer.layoutSubtreeIfNeeded()
             p.invalidateShadow()
         }
         canvas?.recomputeRects()
-        canvas?.redraw()
-        headerBar?.needsDisplay = true
-        rightPanel?.contentView?.needsDisplay = true
+        applyKeyboardAppearance()
     }
 
     private func buildPanel(on display: NSScreen? = nil) {
@@ -4545,9 +4617,9 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         rightPanel = other
         let loadedTheme = model.activeTheme
         activeThemeMaterial = loadedTheme.spec.material
-        let forcedApp = loadedTheme.spec.forcedAppearanceName.flatMap(NSAppearance.init(named:))
-        p.appearance = forcedApp
-        other?.appearance = forcedApp
+        let resolvedApp = resolvedKeyboardAppearance(for: loadedTheme.spec)
+        p.appearance = resolvedApp
+        other?.appearance = resolvedApp
         let container = makeThemeContainer(for: loadedTheme.spec, size: sz, split: split)
 
         let preview = model.previewText != nil
@@ -4696,6 +4768,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 self.positionGrip()
                 self.grip.needsDisplay = true
             }
+            if prefs.effectiveAppearanceMode != previous.effectiveAppearanceMode
+                || prefs.effectiveDarkStartMinutes != previous.effectiveDarkStartMinutes
+                || prefs.effectiveDarkEndMinutes != previous.effectiveDarkEndMinutes
+            {
+                self.applyKeyboardAppearance()
+            }
             if !self.model.secure && (
                 prefs.geometryLayout != previous.geometryLayout
                 || prefs.effectiveTouchStyle != previous.effectiveTouchStyle
@@ -4767,6 +4845,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 installCorners(in: wing.contentView!, right: right)
             }
             fitPanel(animate: false)
+            applyKeyboardAppearance()
             return
         }
         for corner in KeyboardGeometry.Corner.allCases {
@@ -4812,6 +4891,48 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         }
         for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(positionGrip), name: name, object: p)
+        }
+        applyKeyboardAppearance()
+    }
+
+    @objc private func applyKeyboardAppearance() {
+        let mode = model.prefs.effectiveAppearanceMode
+        let theme = model.activeTheme.spec
+        let target = resolvedKeyboardAppearance(for: theme)
+        panel?.appearance = target
+        rightPanel?.appearance = target
+        gripPanel?.appearance = target
+        lockPillPanel?.appearance = target
+        if let rightPanel {
+            // Both wings draw their own rounded backgrounds in KeyboardContentView.
+            panel.contentView?.needsDisplay = true
+            rightPanel.contentView?.needsDisplay = true
+        } else {
+            refreshThemeContainerAppearance(panel?.contentView, theme: theme, target: target)
+        }
+        for (_, bar) in handles {
+            bar.appearance = target
+            bar.contentView?.needsDisplay = true
+        }
+        canvas?.setCalloutAppearance(target)
+        canvas?.redraw()
+        headerBar?.needsDisplay = true
+        lockPillPanel?.contentView?.needsDisplay = true
+        grip.needsDisplay = true
+
+        appearanceTimer?.invalidate()
+        appearanceTimer = nil
+        if mode == .custom || mode == .solar {
+            // Align refresh to the next minute boundary so transitions occur promptly and
+            // automatically realign after clock, timezone, or wake notifications.
+            let now = Date()
+            let comps = Calendar.current.dateComponents([.second, .nanosecond], from: now)
+            let elapsed = Double(comps.second ?? 0) + Double(comps.nanosecond ?? 0) / 1_000_000_000.0
+            let delay = max(0.5, 60.0 - elapsed + 0.05)
+            let timer = Timer(timeInterval: delay, target: self, selector: #selector(applyKeyboardAppearance), userInfo: nil, repeats: false)
+            timer.tolerance = 1.0
+            RunLoop.main.add(timer, forMode: .common)
+            appearanceTimer = timer
         }
     }
 
@@ -4954,6 +5075,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         model.manuallyShown = !focus.automatic
         cancelClickFollowUp(clearRetap: true)
         removeCaretObserver()
+        applyKeyboardAppearance()
         refit()
         if model.previewText == nil {
             canvas.inputSourceChanged()
