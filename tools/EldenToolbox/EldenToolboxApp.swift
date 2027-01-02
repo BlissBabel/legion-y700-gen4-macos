@@ -143,6 +143,7 @@ final class ToolboxViewModel: ObservableObject {
     @Published var slotStore: EldenSlotSelectionStore = EldenSlotSelectionStore.load()
     @Published var feedStore: EldenPluginFeedStore = EldenPluginFeedStore.load()
     @Published var storeCatalogItems: [PluginStore.Listing] = []
+    @Published var discoveredFeeds: [EldenDiscoveredFeed] = []
     private var storeRefreshTask: Task<Void, Never>?
     private var pluginRefreshTask: Task<Void, Never>?
     private var pluginRefreshQueued = false
@@ -798,6 +799,18 @@ final class ToolboxViewModel: ObservableObject {
         saveSources(store)
     }
 
+    func isFeedSubscribed(_ url: String) -> Bool {
+        feedStore.feeds.contains { $0.url.caseInsensitiveCompare(url) == .orderedSame }
+    }
+
+    func toggleDiscoveredFeed(_ feed: EldenDiscoveredFeed) {
+        if let existing = feedStore.feeds.first(where: { !$0.isOfficial && $0.url.caseInsensitiveCompare(feed.url) == .orderedSame }) {
+            removeCustomFeed(id: existing.id)
+        } else {
+            addCustomFeed(name: feed.name, url: feed.url)
+        }
+    }
+
     func setGitHubDiscovery(_ enabled: Bool) {
         var store = feedStore
         store.discoverGitHub = enabled
@@ -809,6 +822,7 @@ final class ToolboxViewModel: ObservableObject {
             try store.save()
             feedStore = store
             storeCatalogItems = []
+            discoveredFeeds = []
             refreshStoreFeeds(force: false)
         } catch {
             showBanner("保存插件源失败：" + error.localizedDescription, isError: true)
@@ -827,11 +841,16 @@ final class ToolboxViewModel: ObservableObject {
             await local.value
             guard !Task.isCancelled else { return }
             storeCatalogItems = result.listings
+            discoveredFeeds = result.discoveredFeeds
             storeLoading = false
-            storeStatusMessage = "已加载 \(result.listings.count) 项"
-            if !result.failures.isEmpty {
-                storeStatusMessage += "，部分来源未更新（\(result.failures.prefix(3).joined(separator: "、"))），保留可用缓存。"
+            var msg = "已加载 \(result.listings.count) 项"
+            if !result.discoveredFeeds.isEmpty {
+                msg += " · 发现 \(result.discoveredFeeds.count) 个社区订阅源"
             }
+            if !result.failures.isEmpty {
+                msg += "，部分来源未更新（\(result.failures.prefix(3).joined(separator: "、"))），保留可用缓存。"
+            }
+            storeStatusMessage = msg
         }
     }
 
@@ -844,7 +863,7 @@ final class ToolboxViewModel: ObservableObject {
         Task {
             let (installed, errMsg) = await Task.detached(priority: .userInitiated) { () -> (EldenPackInstaller.InstallResult?, String?) in
                 let candidates = EldenPluginFeedURLResolver.candidateURLs(
-                    for: item.downloadURL, mirrors: item.mirrorURLs ?? []
+                    for: item.downloadURL, mirrors: item.mirrorURLs ?? [], preferMirrors: true
                 )
                 guard !candidates.isEmpty else {
                     return (nil, "下载地址必须为有效的 HTTPS 链接")
@@ -2296,6 +2315,10 @@ private struct PluginsPage: View {
     @State private var newFeedName = ""
     @State private var newFeedURL = ""
     @State private var storeQuery = ""
+    @State private var storeSourceFilter: PluginStoreSourceFilter = .all
+    @State private var storeSafetyFilter: PluginStoreSafetyFilter = .all
+    @State private var storeSortOrder: PluginStoreSortOrder = .recommended
+    @State private var showDiscoveredFeeds = false
 
     private let filterOptions: [(String, String)] = [
         ("all", "全部"),
@@ -2603,11 +2626,11 @@ private struct PluginsPage: View {
                 if vm.storeLoading { ProgressView().controlSize(.small) }
                 Button("同步广场") { vm.refreshStoreFeeds() }.controlSize(.small)
             }
-            Toggle("自动发现 GitHub 社区插件", isOn: Binding(
+            Toggle("自动发现 GitHub 社区插件与源", isOn: Binding(
                 get: { vm.feedStore.githubEnabled }, set: vm.setGitHubDiscovery
             ))
             .toggleStyle(.switch)
-            .help("打开广场时查找带 elden-plugin 标签的公开仓库，缓存 30 分钟。")
+            .help("优先通过多路镜像拉取定时聚合的社区索引（支持单插件、合集仓库与第三方订阅源），30 分钟缓存，零公益站流量。")
             ForEach(vm.feedStore.feeds) { feed in
                 HStack {
                     Image(systemName: feed.isOfficial ? "checkmark.seal.fill" : "globe")
@@ -2622,6 +2645,55 @@ private struct PluginsPage: View {
                             .controlSize(.small)
                     }
                 }
+            }
+            if !vm.discoveredFeeds.isEmpty {
+                DisclosureGroup("发现的社区第三方订阅源（\(vm.discoveredFeeds.count)）", isExpanded: $showDiscoveredFeeds) {
+                    VStack(spacing: 6) {
+                        ForEach(vm.discoveredFeeds) { df in
+                            let subscribed = vm.isFeedSubscribed(df.url)
+                            HStack(alignment: .center, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(df.name).font(.callout.weight(.medium)).lineLimit(1)
+                                        if let count = df.itemCount {
+                                            Text("\(count) 项").font(.caption2)
+                                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                                .background(.quaternary, in: Capsule())
+                                        }
+                                        if let stars = df.stars, stars > 0 {
+                                            Label("\(stars)", systemImage: "star.fill")
+                                                .font(.caption2).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    if let desc = df.description, !desc.isEmpty {
+                                        Text(desc).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                    Text(df.url).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+                                }
+                                Spacer()
+                                if let repoURL = df.effectiveRepoURL {
+                                    Button {
+                                        NSWorkspace.shared.open(repoURL)
+                                    } label: {
+                                        Image(systemName: "arrow.up.right.square")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .help("打开仓库主页")
+                                }
+                                Button(subscribed ? "取消订阅" : "一键订阅") {
+                                    vm.toggleDiscoveredFeed(df)
+                                }
+                                .controlSize(.small)
+                                .buttonStyle(.bordered)
+                                .tint(subscribed ? .secondary : .accentColor)
+                            }
+                            .padding(8)
+                            .background(.quaternary.opacity(0.24), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.callout.weight(.medium))
             }
             HStack(spacing: 8) {
                 TextField("源名称（可选）", text: $newFeedName).frame(maxWidth: 160)
@@ -2640,32 +2712,100 @@ private struct PluginsPage: View {
         .padding(14)
         .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
-        TextField("搜索插件名、作者或 GitHub 仓库", text: $storeQuery)
-            .textFieldStyle(.roundedBorder)
-        let visibleItems = vm.storeCatalogItems.filter { listing in
+        let installedVersions: [String: (version: String, isUser: Bool)] = Dictionary(
+            uniqueKeysWithValues: vm.plugins.map { ($0.id.lowercased(), ($0.plugin.manifest.version, $0.plugin.source == .user)) }
+        )
+        let visibleItems = PluginStore.filterAndSort(
+            vm.storeCatalogItems,
+            query: storeQuery,
+            source: storeSourceFilter,
+            safety: storeSafetyFilter,
+            sort: storeSortOrder,
+            installedVersions: installedVersions
+        ) { listing in
             let item = listing.item
-            let fields = [item.id, item.name, item.author ?? "", listing.feedName]
-            let categoryMatches = slotFilter == "desktop" ? item.id.hasPrefix(EldenPluginPaths.desktopPrefix) : matchesFilter(item.parsedSlot, kind: item.parsedKind)
-            return categoryMatches
-                && (storeQuery.isEmpty || fields.contains { $0.localizedCaseInsensitiveContains(storeQuery) })
+            return slotFilter == "desktop"
+                ? item.id.hasPrefix(EldenPluginPaths.desktopPrefix)
+                : matchesFilter(item.parsedSlot, kind: item.parsedKind)
         }
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                TextField("搜索插件名、简介、作者、插槽或仓库", text: $storeQuery)
+                    .textFieldStyle(.roundedBorder)
+                if !storeQuery.isEmpty || storeSourceFilter != .all || storeSafetyFilter != .all || slotFilter != "all" {
+                    Button("重置筛选") {
+                        storeQuery = ""
+                        storeSourceFilter = .all
+                        storeSafetyFilter = .all
+                        slotFilter = "all"
+                    }
+                    .controlSize(.small)
+                }
+            }
+            HStack(spacing: 10) {
+                Picker("来源", selection: $storeSourceFilter) {
+                    ForEach(PluginStoreSourceFilter.allCases) { opt in
+                        Text(opt.displayName).tag(opt)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 130)
+                Picker("形态", selection: $storeSafetyFilter) {
+                    ForEach(PluginStoreSafetyFilter.allCases) { opt in
+                        Text(opt.displayName).tag(opt)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 145)
+                Picker("排序", selection: $storeSortOrder) {
+                    ForEach(PluginStoreSortOrder.allCases) { opt in
+                        Text(opt.displayName).tag(opt)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 130)
+                Spacer()
+                Text("显示 \(visibleItems.count) / \(vm.storeCatalogItems.count) 项")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+
         if visibleItems.isEmpty && !vm.storeLoading {
-            Text("当前筛选下暂无远端条目。你也可以直接拖入本地 .eldenpack 包离线安装。")
+            Text("当前筛选下暂无远端条目。你也可以重置筛选，或直接拖入本地 .eldenpack 包离线安装。")
                 .font(.caption).foregroundStyle(.secondary)
                 .padding(.vertical, 24)
         } else {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 260), spacing: 10)], spacing: 10) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 270), spacing: 10)], spacing: 10) {
                 ForEach(visibleItems) { entry in
                     let it = entry.item
                     let installed = vm.plugins.first { $0.id.lowercased() == entry.id }
                     let state = entry.installState(for: installed?.plugin)
                     VStack(alignment: .leading, spacing: 8) {
-                        HStack {
+                        HStack(spacing: 6) {
                             Text(it.name).font(.headline).lineLimit(1)
                             Spacer()
                             Text("v\(it.version)").font(.caption2).foregroundStyle(.secondary)
+                            if let repoURL = it.effectiveRepoURL {
+                                Button {
+                                    NSWorkspace.shared.open(repoURL)
+                                } label: {
+                                    Image(systemName: "arrow.up.right.square")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("打开项目仓库查看说明")
+                            }
                         }
                         HStack(spacing: 6) {
+                            Text(entry.sourceKind.displayName).font(.caption2)
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(
+                                    (entry.sourceKind == .official ? Color.blue : (entry.sourceKind == .community ? Color.teal : Color.secondary)).opacity(0.14),
+                                    in: Capsule()
+                                )
                             Text(it.parsedKind.displayName).font(.caption2)
                                 .padding(.horizontal, 6).padding(.vertical, 2)
                                 .background(Color.accentColor.opacity(0.14), in: Capsule())
@@ -2675,14 +2815,33 @@ private struct PluginsPage: View {
                                     .background(.quaternary, in: Capsule())
                             }
                             Spacer()
-                            Text(entry.feedName).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                         }
                         if let desc = it.description, !desc.isEmpty {
                             Text(desc).font(.caption).foregroundStyle(.secondary).lineLimit(3)
                         }
+                        HStack(spacing: 8) {
+                            if let author = it.author, !author.isEmpty {
+                                Text(author).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            } else {
+                                Text(entry.feedName).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                            if let stars = it.stars {
+                                Label("\(stars)", systemImage: "star.fill")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                            if let updated = it.updatedAt, updated.count >= 10 {
+                                Text(String(updated.prefix(10)))
+                                    .font(.caption2).foregroundStyle(.tertiary)
+                            }
+                            Spacer()
+                            if !it.parsedKind.executesCode {
+                                Text("免授权")
+                                    .font(.caption2).foregroundStyle(.green)
+                            }
+                        }
                         if let caps = it.capabilities, !caps.isEmpty {
                             Text(caps.compactMap { EldenPluginCapability(rawValue: $0)?.displayName }.joined(separator: "、"))
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(.caption2).foregroundStyle(.secondary)
                         }
                         HStack {
                             if let sha = it.sha256, !sha.isEmpty {

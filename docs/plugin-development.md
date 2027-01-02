@@ -1,5 +1,7 @@
 # Elden 插件与开放生态开发指南（Protocol v2）
 
+> **新手先看这里**：如果你只想快速把皮肤、键盘布局、小组件或社区订阅源上架到「插件广场」，直接按 **[10 分钟发布你的第一个 Elden 插件（新手实战与避坑指南）](PLUGIN_PUBLISH_GUIDE.md)** 操作即可；本文档作为完整协议与 Broker RPC 参考手册使用。
+
 本文档面向希望为 Lenovo Legion Y700 Gen 4 (TB322FC / macOS) 的 `EldenCenter` 生态编写皮肤包、布局/手势包、控制中心小组件或整套替换型插槽插件的开发者。
 
 ---
@@ -107,19 +109,23 @@
 
 ### 从模板发布到平板插件广场
 
-在开发机上生成独立仓库。把示例中的 `Community/Frost` 换成实际的 GitHub 所有者和仓库名。
+完整图文级操作步骤、单仓库多插件合集发法、第三方订阅源（`topic:elden-plugin-feed`）以及 10 大上架排查清单，见 **[新手发布实战与避坑指南](PLUGIN_PUBLISH_GUIDE.md)**。核心命令速查：
 
 ```bash
+# 单插件仓库
 python3 scripts/create_plugin_repo.py Community/Frost ./Frost
 cd Frost
+python3 pack_eldenpack.py plugin --github Community/Frost --tag v1.0.0 --check-only
 python3 pack_eldenpack.py plugin --github Community/Frost --tag v1.0.0
+
+# 单仓库多插件合集（子包 ID 以 io.github.<owner>.<repo>.<slug> 开头）
+python3 pack_eldenpack.py packs/neon packs/ink --github Community/Themes --tag v1.0.0
 ```
 
-1. 修改 `plugin/`，保持清单和主题中的 ID 一致。ID 为小写 `io.github.community.frost`。每个仓库发布一个插件。宿主接口版本为 `3.1.0`，清单使用 `api_version: 2`。
-2. 把生成目录的内容推到公开、未归档的 GitHub 仓库，添加 Topic `elden-plugin`。标签 `v1.0.0` 必须匹配清单 `version`。生成器已附带打包器和 Linux 发布工作流。
-3. 推送版本标签后，工作流会把 `dist/elden-plugin.json` 和 `dist/plugin.eldenpack` 一起发布为正式版。手动发布时也使用这两个附件名。目录文件为单个条目，包地址固定到同一仓库的 `releases/download/v1.0.0/plugin.eldenpack`。每次更新递增版本。
-4. GitHub 搜索收录后，打开「插件广场」，按仓库名、作者或插件名搜索并点「安装」。默认开启 GitHub 自动发现，每次进入检查 30 分钟缓存。「同步广场」可立即刷新。每轮最多读取 10 页共 1,000 个仓库，分批读取最新正式版附件。限流或网络失败时保留可用缓存。
-5. 同一 ID 优先使用官方源，其次为自定义 HTTPS 源和 GitHub。官方源只收录有正式下载包和校验值的插件。商店在安装前核对 SHA-256、ID、版本、类型、插槽、能力和最低宿主版本。单包最多 256 项，解压后不超过 32 MiB。
+1. **ID 与命名空间绑定**：单插件仓库 ID 必须为小写 `io.github.<owner>.<repo>`；多插件合集仓库每个子包 ID 必须以 `io.github.<owner>.<repo>.` 开头（防冒充他人命名空间）。宿主接口版本为 `3.1.0`，清单使用 `api_version: 2`。
+2. **公开库 + Topic + 正式版 Release**：推到公开未归档仓库，在 About → Topics 添加 `elden-plugin`（若发布第三方精选订阅源则添加 `elden-plugin-feed` 并在默认分支放 `plugins-v2.json`）。推送 `vX.Y.Z` 标签触发 Release，附件需包含 `dist/elden-plugin.json` 与 `dist/*.eldenpack`（单插件固定 `plugin.eldenpack`）。
+3. **无公益站定时聚合 + 镜像分发**：主仓库定时工作流（`.github/workflows/plugin-index.yml`）每 30 分钟扫描 `topic:elden-plugin` 与 `topic:elden-plugin-feed`，校验后输出静态 `community-v2.json` 到独立孤儿分支 `plugin-index`。平板客户端优先通过多路镜像（`gh-proxy.org` / `wget.la` / `raw.githubusercontent.com` / `cdn.jsdelivr.net`）单次请求拉取全量社区目录，仅当全部镜像失败时才回退到客户端直连 GitHub 扫描；官方源亦优先走多路镜像，仅在全部镜像不可用时才降级到公益站兜底。
+4. **优先级与安全校验**：同一 ID 优先使用官方源，其次为自定义 HTTPS 源和社区自动发现。安装前核对 SHA-256、ID、版本、类型、插槽、能力和最低宿主版本；单包最多 256 项，解压后不超过 32 MiB。发现的第三方订阅源展示在广场「发现的社区第三方订阅源」列表中，由用户按需一键订阅。
 
 ### 授权与卸载
 

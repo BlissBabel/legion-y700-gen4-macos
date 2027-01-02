@@ -1,6 +1,6 @@
 # Developer & Agent Guide (`TB322FC` / `elden`)
 
-[中文版](DEVELOPERS.zh.md) · [README](../README.en.md) · [SECURITY](../SECURITY.md) · [Troubleshooting](TROUBLESHOOTING.md)
+[中文版](DEVELOPERS.zh.md) · [README](../README.en.md) · [SECURITY](../SECURITY.md) · [Troubleshooting](TROUBLESHOOTING.md) · [Plugins](PLUGIN_PUBLISH_GUIDE.md)
 
 This repository enforces hardware invariants via **executable configs, pre-flash gates, and unit tests** rather than prose documentation. Read the structured truth files below directly instead of searching for narrative docs.
 

@@ -1,8 +1,8 @@
 # 开发者与 AI Agent 协作指南（`TB322FC` / `elden`）
 
-[English](DEVELOPERS.md) · [中文 README](../README.md) · [安全红线](../SECURITY.md) · [排错指南](TROUBLESHOOTING.md)
+[English](DEVELOPERS.md) · [中文 README](../README.md) · [安全红线](../SECURITY.md) · [排错指南](TROUBLESHOOTING.md) · [插件发布](PLUGIN_PUBLISH_GUIDE.md)
 
-本仓库采用 **可执行配置 + 刷前门禁 + 自动化单测** 管理全部硬件约束，避免散文文档过时漂移。二次开发或让 AI Agent 协助时，请直接读取下方单一真源文件。
+本仓库以 **可执行配置 + 刷前门禁 + 自动化单测** 管理硬件约束，二次开发或 AI 协作请直接读取下方单一真源文件。
 
 有关 v1 默认关闭的 NPU 开关、配套出包、实机回归和隔离实验的适用范围，见 [Metal 与 Hexagon 实验](../tools/EldenMetalNPU/README.md)。
 
