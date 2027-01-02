@@ -1208,37 +1208,42 @@ private struct OtaUpdateSheetView: View {
     let closeWindow: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             headerSection
 
             Divider()
 
-            Group {
-                switch vm.phase {
-                case .idle, .checking:
-                    checkingBody
-                case .upToDate:
-                    upToDateBody
-                case .pendingRestart:
-                    pendingRestartBody
-                case .ready:
-                    readyBody
-                case .running, .awaitingAuth:
-                    runningBody
-                case let .succeeded(title, detail):
-                    succeededBody(title: title, detail: detail)
-                case let .failed(diag):
-                    failedBody(diag)
-                }
-            }
-            .transition(.opacity.combined(with: .move(edge: .bottom)))
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 14) {
+                    Group {
+                        switch vm.phase {
+                        case .idle, .checking:
+                            checkingBody
+                        case .upToDate:
+                            upToDateBody
+                        case .pendingRestart:
+                            pendingRestartBody
+                        case .ready:
+                            readyBody
+                        case .running, .awaitingAuth:
+                            runningBody
+                        case let .succeeded(title, detail):
+                            succeededBody(title: title, detail: detail)
+                        case let .failed(diag):
+                            failedBody(diag)
+                        }
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
 
-            if !vm.logs.isEmpty {
-                logDrawer
+                    if !vm.logs.isEmpty {
+                        logDrawer
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(22)
-        .frame(width: 560)
+        .frame(minWidth: 520, idealWidth: 560, maxWidth: .infinity, minHeight: 340, maxHeight: .infinity, alignment: .topLeading)
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: vm.phase)
         .animation(.easeInOut(duration: 0.22), value: vm.showLogs)
     }
@@ -1807,23 +1812,68 @@ private final class OtaUpdateWindowController: NSObject, NSWindowDelegate {
         let rootView = OtaUpdateSheetView(vm: viewModel) { [weak self] in
             self?.window?.performClose(nil)
         }
-        let hosting = NSHostingController(rootView: rootView)
-        hosting.sizingOptions = [.preferredContentSize]
+        // Issue #119 (Pitfall #178): avoid NSHostingController.sizingOptions = [.preferredContentSize]
+        // because animated SwiftUI phase transitions can trigger an AppKit NSWindow constraint-update loop
+        // (_postWindowNeedsUpdateConstraints / NSGenericException) on macOS 27.3.
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.sizingOptions = []
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 320),
-            styleMask: [.titled, .closable, .miniaturizable],
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 460),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
+        win.contentMinSize = NSSize(width: 560, height: 380)
+        win.contentMaxSize = NSSize(width: 680, height: 760)
         win.title = "系统更新"
         win.titlebarAppearsTransparent = false
         win.isReleasedWhenClosed = false
-        win.contentViewController = hosting
+        win.contentView = hosting
         win.delegate = self
         win.center()
         self.window = win
         return win
+    }
+
+    func testVerifyWindowPhaseLayout() {
+        let win = ensureWindow()
+        precondition(win.contentViewController == nil, "SystemUpdate window must not bind NSHostingController sizing")
+        guard let host = win.contentView as? NSHostingView<OtaUpdateSheetView> else {
+            preconditionFailure("SystemUpdate contentView must be NSHostingView<OtaUpdateSheetView>")
+        }
+        precondition(host.sizingOptions.isEmpty, "SystemUpdate NSHostingView must set sizingOptions = []")
+
+        let sampleDiag = OtaErrorDiagnosis(
+            title: "测试诊断",
+            explanation: "布局回归验证",
+            suggestion: "无操作",
+            rawDetail: "line1\nline2\nline3",
+            primaryAction: .retryFull
+        )
+        let phases: [OtaUpdateViewModel.Phase] = [
+            .checking,
+            .upToDate,
+            .pendingRestart,
+            .ready,
+            .running,
+            .awaitingAuth,
+            .succeeded(title: "完成", detail: "测试完成"),
+            .failed(sampleDiag),
+        ]
+        viewModel.logs = ["[INFO] line 1", "[WARN] line 2", "[PASS] line 3"]
+        for phase in phases {
+            viewModel.phase = phase
+            for expanded in [false, true] {
+                viewModel.showLogs = expanded
+                win.contentView?.layoutSubtreeIfNeeded()
+                win.updateConstraintsIfNeeded()
+            }
+        }
+        viewModel.showLogs = false
+        viewModel.logs = []
+        viewModel.phase = .idle
+        win.orderOut(nil)
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -1888,5 +1938,9 @@ enum SystemUpdate {
     static func check(expectedUpdater: String? = nil, finished: @escaping (SystemRelease?) -> Void = { _ in }) {
         guard !checking else { finished(nil); return }
         OtaUpdateWindowController.shared.presentAndCheck(expectedUpdater: expectedUpdater, finished: finished)
+    }
+
+    static func _testVerifyHostingWindowNoConstraintLoop() {
+        OtaUpdateWindowController.shared.testVerifyWindowPhaseLayout()
     }
 }
