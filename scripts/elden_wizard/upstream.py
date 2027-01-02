@@ -11,7 +11,10 @@ import tempfile
 from typing import Callable
 
 from .console import c_cyan, c_green, run_cmd
-from .network import _download_github_with_fallback, build_network_env, mirror_status_label, rewrite_github_url
+from .network import (
+    _download_github_with_fallback, build_network_env, candidate_mirror_modes,
+    mirror_status_label, rewrite_github_url,
+)
 from .state import REPO_ROOT, WizardState
 
 UPSTREAM_GIT_URL = "https://github.com/yzddmr6/onepluspad-2pro-macos.git"
@@ -84,8 +87,14 @@ def _prepare_upstream_via_tarball(state: WizardState, target: Path, series: list
         raise RuntimeError(f"patch 应用产生未合并冲突文件: {[str(r) for r in rejs[:5]]}")
 
 
+def _upstream_url(state: WizardState, url: str) -> str:
+    # Git and the source archive are third-party resources, never official Release assets.
+    mode = candidate_mirror_modes(state, url)[0] if state.mirror_mode == "auto" else state.mirror_mode
+    return rewrite_github_url(url, mode, state.custom_mirror_prefix)
+
+
 def _prepare_upstream_via_git(state: WizardState, target: Path, series: list[str], source: Path | None) -> None:
-    url = rewrite_github_url(UPSTREAM_GIT_URL, state.mirror_mode, state.custom_mirror_prefix)
+    url = _upstream_url(state, UPSTREAM_GIT_URL)
     env = build_network_env(state)
     run_cmd(["git", "clone", "--no-checkout", "--no-hardlinks", "--", str(source or url), str(target)], env=env)
     git = ["git", "-C", str(target)]
@@ -132,7 +141,7 @@ def ensure_patched_upstream(state: WizardState, *, dry_run: bool = False, prefer
         if dry_run:
             mode = "git" if use_git else "免 git tarball+patch"
             url = UPSTREAM_GIT_URL if use_git else UPSTREAM_TARBALL_URL
-            origin = local_git if use_git and local_git else rewrite_github_url(url, state.mirror_mode, state.custom_mirror_prefix)
+            origin = local_git if use_git and local_git else _upstream_url(state, url)
             print(c_cyan(f"  [DRY-RUN] 将以 [{mode}] 准备上游 {origin} @ {UPSTREAM_PINNED_COMMIT[:10]} 并应用 {len(series)} 个补丁 -> {target}"))
             return target
 

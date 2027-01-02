@@ -347,7 +347,7 @@ def candidate_mirror_modes(state: WizardState, raw_url: str = "") -> list[str]:
     official_eligible = bool(raw_url and _parse_official_release_asset(raw_url) is not None)
     if cur == "auto":
         preferred = getattr(state, "_auto_mirror", "direct")
-        pool = ("official", *MIRROR_FALLBACK_ORDER) if official_eligible else MIRROR_FALLBACK_ORDER
+        pool = (*MIRROR_FALLBACK_ORDER, "official") if official_eligible else MIRROR_FALLBACK_ORDER
         return ([preferred] if preferred in pool else []) + [m for m in pool if m != preferred]
     out: list[str] = []
     if cur != "official" or official_eligible:
@@ -464,10 +464,12 @@ def _download_github_with_fallback(
         raise RuntimeError("离线模式下无法下载，请检查本地文件。")
     modes = candidate_mirror_modes(state, raw_url)
     last_err: Exception | None = None
-    for idx, mode in enumerate(modes):
-        has_fallback = idx + 1 < len(modes)
+    # A slow route may be the only working one. Retry it once after normal attempts.
+    attempts = deque((mode, i + 1 < len(modes)) for i, mode in enumerate(modes))
+    while attempts:
+        mode, guarded = attempts.popleft()
         eff_state = replace(state, mirror_mode=mode)
-        tok = _TRANSFER_OPTIONS.set((FAILOVER_SOCKET_TIMEOUT_S if has_fallback else 30.0, has_fallback))
+        tok = _TRANSFER_OPTIONS.set((FAILOVER_SOCKET_TIMEOUT_S if guarded else 30.0, guarded))
         try:
             if mode == "official":
                 url, resolved_sha, mirrored_size = _resolve_official_release_asset(
@@ -496,7 +498,7 @@ def _download_github_with_fallback(
                 )
             if state.mirror_mode == "auto" and _parse_official_release_asset(raw_url):
                 state._auto_mirror = mode
-                if idx:
+                if mode != modes[0]:
                     MIRROR_LOG.get()(f"自动换源成功，后续文件将使用 {mirror_status_label(eff_state)}")
             elif mode != state.mirror_mode and state.mirror_mode in modes:
                 state.mirror_mode = mode
@@ -505,7 +507,9 @@ def _download_github_with_fallback(
             return dst
         except Exception as exc:
             last_err = exc
-            if has_fallback:
+            if guarded and isinstance(exc, DownloadStalledError):
+                attempts.append((mode, False))
+            if attempts:
                 label = mirror_status_label(eff_state)
                 MIRROR_LOG.get()(c_yellow(f"  [镜像回退] {label} 下载 {dst.name} 失败（{exc}），自动尝试下一个源..."))
                 continue

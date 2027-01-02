@@ -294,11 +294,11 @@ def _read_chunk(resp, size: int = DOWNLOAD_READ_CHUNK_BYTES) -> bytes:
 
 # Keep the standalone ramdisk in sync with elden_wizard.tablet_downloads.
 MIRRORS = {
-    "official": OFFICIAL_MIRROR_SENTINEL,
     "ghproxy_org": GITHUB_MIRROR_PREFIXES[0],
     "wget_la": GITHUB_MIRROR_PREFIXES[1],
     "hk_ghproxy": GITHUB_MIRROR_PREFIXES[2],
     "direct": "",
+    "official": OFFICIAL_MIRROR_SENTINEL,
 }
 PREBUILT_FILES = (
     "prebuilt-manifest.json",
@@ -373,7 +373,7 @@ class MirrorSession:
             if progress:
                 progress(done, total)
             if self.manual is not None and self.manual != self.active and (not total or done < total):
-                raise DownloadStalledError("手动切换下载源")
+                raise InterruptedError("手动切换下载源")
 
         return update
 
@@ -641,14 +641,16 @@ def download_file_verified(
             if src_str.startswith("https://") and time.time() < MIN_VALID_CLOCK_EPOCH:
                 sync_system_clock()
             urls = mirrors.ordered(src_str) if mirrors else candidate_download_urls(src_str)
+            slow_routes: list[str] = []
             original_progress = progress_cb
             idx = -1
             last_err: Exception | None = None
             clock_retried = False
             resumable_part = False
-            while urls:
+            while urls or slow_routes:
                 idx += 1
-                cand_url = urls.pop(0)
+                # Drain slow routes only after normal attempts, without a second low-speed abort.
+                cand_url = (urls or slow_routes).pop(0)
                 if mirrors:
                     progress_cb = mirrors.monitor(src_str, cand_url, original_progress)
                     if status_cb:
@@ -787,8 +789,11 @@ def download_file_verified(
                                 # Keep the interrupted route available if the selected one fails.
                                 selected = manual + src_str
                                 urls = [selected, cand_url] + [url for url in urls if url != selected]
-                                has_fallback = True
+                                if selected in slow_routes:
+                                    slow_routes.remove(selected)
                         if isinstance(exc, DownloadStalledError):
+                            if has_fallback and cand_url not in slow_routes:
+                                slow_routes.append(cand_url)
                             _clear_preferred_if_matches(src_str, cand_url)
                         if _is_resumable_network_error(exc) and expected and part.is_file() and part.stat().st_size > 0:
                             resumable_part = True
@@ -796,10 +801,10 @@ def download_file_verified(
                             part.unlink(missing_ok=True)
                             resumable_part = False
                         break
-                if has_fallback:
+                if urls or slow_routes:
                     if status_cb:
                         status_cb(
-                            f"正在从 {_mirror_label(cand_url, src_str)} 切换到 {_mirror_label(urls[0], src_str)}…"
+                            f"正在从 {_mirror_label(cand_url, src_str)} 切换到 {_mirror_label((urls or slow_routes)[0], src_str)}…"
                         )
                     continue
             assert last_err is not None

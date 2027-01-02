@@ -2,18 +2,18 @@
 """Resolve release assets and maintain the local prebuilt and installer caches."""
 from __future__ import annotations
 
+import http.client
 import json
 from pathlib import Path
 import re
 import sys
 import tempfile
 from typing import Any, Callable
-import urllib.error
 import urllib.request
 
 from .console import c_cyan, c_green, c_yellow, run_cmd
 from .network import (
-    DEFAULT_RELEASE_TAG, GITHUB_API_LATEST, GITHUB_REPO, OFFICIAL_INDEX, _build_url_opener,
+    DEFAULT_RELEASE_TAG, GITHUB_API_LATEST, GITHUB_REPO, MIRROR_LOG, OFFICIAL_INDEX, _build_url_opener,
     _download_github_with_fallback, _release_download_url, _sha256_file,
     mirror_status_label, prepare_auto_mirror, rewrite_github_url,
 )
@@ -76,6 +76,54 @@ def select_prebuilt_release_assets(release_json: dict[str, Any]) -> dict[str, st
     return {name: assets[name] for name in PREBUILT_REQUIRED_FILES}
 
 
+def _github_latest(state: WizardState) -> dict[str, Any]:
+    """Resolve once before probing. A network outage must not prevent mirror-only installs."""
+    req = urllib.request.Request(
+        GITHUB_API_LATEST, headers={"User-Agent": "elden-wizard/1.0", "Accept": "application/vnd.github+json"},
+    )
+    try:
+        with _build_url_opener(state).open(req, timeout=5 if state.mirror_mode == "auto" else 12) as resp:
+            release = json.loads(resp.read())
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        MIRROR_LOG.get()(f"[WARN] 查询 GitHub 最新版本失败（{exc}），将使用各线路的 latest，无法确认镜像是否同步。")
+        return {}
+    if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+        raise ValueError("GitHub 最新正式版元数据异常")
+    return release
+
+
+def _latest_tag(release: dict[str, Any]) -> str:
+    if not release:
+        return "latest"
+    tag = release.get("tag_name")
+    if not isinstance(tag, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", tag):
+        raise ValueError("GitHub 最新正式版标签异常")
+    return tag
+
+
+def _prebuilt_sources(state: WizardState, tag: str | None) -> tuple[str, dict[str, str]]:
+    resolved = tag or "latest"
+    if resolved == "latest" and state.mirror_mode == "auto":
+        resolved = _latest_tag(_github_latest(state))
+    elif tag is None and state.mirror_mode in ("direct", "proxy"):
+        release = _github_latest(state)
+        if release:
+            urls = select_prebuilt_release_assets(release)
+            return _latest_tag(release), urls
+    prepare_auto_mirror(state, resolved, PREBUILT_REQUIRED_FILES)
+    return resolved, {name: _release_download_url(resolved, name) for name in PREBUILT_REQUIRED_FILES}
+
+
+def _asset_digest(release: dict[str, Any], name: str) -> str | None:
+    for asset in release.get("assets", []):
+        if asset.get("name") == name and asset.get("digest"):
+            match = re.fullmatch(r"sha256:([a-fA-F0-9]{64})", asset["digest"])
+            if not match:
+                raise ValueError(f"GitHub 发布文件 {name} 摘要格式异常")
+            return match[1].lower()
+    return None
+
+
 def _verify_install_cache(state: WizardState, directory: Path, requested: str | None,
                           expected_sums_sha256: str | None, *, dry_run: bool = False) -> None:
     """Validate online and local packages identically before updating the saved cache."""
@@ -120,29 +168,7 @@ def ensure_prebuilt_archives(state: WizardState, *, tag: str | None = None, loca
         print(c_cyan(f"  [DRY-RUN] 将拉取并校验 {sample_url} -> {mock_dir}"))
         return mock_dir
 
-    # When direct or proxy without explicit tag, try GitHub API latest first (network errors fall back to /releases/latest/download/)
-    prepare_auto_mirror(state, rel_tag, PREBUILT_REQUIRED_FILES)
-    raw_urls: dict[str, str] | None = None
-    if tag is None and state.mirror_mode in ("direct", "proxy"):
-        rel: dict[str, Any] | None = None
-        try:
-            opener = _build_url_opener(state)
-            req = urllib.request.Request(
-                GITHUB_API_LATEST,
-                headers={"User-Agent": "elden-wizard/1.0", "Accept": "application/vnd.github+json"},
-            )
-            with opener.open(req, timeout=12) as resp:
-                rel = json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError) as exc:
-            print(f"[WARN] 查询 GitHub Latest Release API 失败（{exc}），将回退到 /releases/latest/download/。", file=sys.stderr)
-            rel_tag = "latest"
-        if rel is not None:
-            rel_tag = rel.get("tag_name") or "latest"
-            raw_urls = select_prebuilt_release_assets(rel)
-
-    if raw_urls is None:
-        raw_urls = {name: _release_download_url(rel_tag, name) for name in PREBUILT_REQUIRED_FILES}
-
+    rel_tag, raw_urls = _prebuilt_sources(state, tag)
     dest_dir = Path(state.work_dir) / "prebuilt" / rel_tag
     dest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -254,28 +280,7 @@ def ensure_prebuilt_boot_archive(
         print(c_cyan(f"  [DRY-RUN] 将拉取并校验 {sample_url} -> {mock_path}"))
         return mock_path
 
-    prepare_auto_mirror(state, rel_tag, PREBUILT_REQUIRED_FILES)
-    raw_urls: dict[str, str] | None = None
-    if tag is None and state.mirror_mode in ("direct", "proxy"):
-        rel: dict[str, Any] | None = None
-        try:
-            opener = _build_url_opener(state)
-            req = urllib.request.Request(
-                GITHUB_API_LATEST,
-                headers={"User-Agent": "elden-wizard/1.0", "Accept": "application/vnd.github+json"},
-            )
-            with opener.open(req, timeout=12) as resp:
-                rel = json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError) as exc:
-            print(f"[WARN] 查询 GitHub Latest Release API 失败（{exc}），将回退到 /releases/latest/download/。", file=sys.stderr)
-            rel_tag = "latest"
-        if rel is not None:
-            rel_tag = rel.get("tag_name") or "latest"
-            raw_urls = select_prebuilt_release_assets(rel)
-
-    if raw_urls is None:
-        raw_urls = {name: _release_download_url(rel_tag, name) for name in ("PREBUILT-SHA256SUMS", boot_name)}
-
+    rel_tag, raw_urls = _prebuilt_sources(state, tag)
     dest_dir = Path(state.work_dir) / "prebuilt" / rel_tag
     dest_dir.mkdir(parents=True, exist_ok=True)
     sums_path = download(
@@ -303,6 +308,8 @@ def ensure_prebuilt_boot_archive(
 def ensure_linux_prebuilt_archive(state: WizardState, *, dry_run: bool = False) -> Path:
     """Download & SHA-256 verify zero-proprietary-firmware elden-linux-rootfs-fwfree.tar.zst."""
     tag = state.prebuilt_tag or "latest"
+    if not dry_run and tag == "latest" and state.mirror_mode == "auto":
+        tag = _latest_tag(_github_latest(state))
     dest_dir = Path(state.linux_prebuilt_dir) if state.linux_prebuilt_dir else (Path(state.work_dir) / "linux-prebuilt" / (tag if tag != "latest" else DEFAULT_RELEASE_TAG))
     arc_dst = dest_dir / "elden-linux-rootfs-fwfree.tar.zst"
     if dry_run:
@@ -357,7 +364,6 @@ def ensure_on_device_installer_image(state: WizardState, *, dry_run: bool = Fals
     """
     # A previous PC assembly may be pinned to an older release. The touch
     # installer has its own update stream, including replacements under one tag.
-    tag = "latest"
     cache_root = (Path(state.work_dir) / "installer-img").resolve()
     dest_dir = cache_root / DEFAULT_RELEASE_TAG
     img_dst = dest_dir / INSTALLER_IMG_NAME
@@ -386,6 +392,17 @@ def ensure_on_device_installer_image(state: WizardState, *, dry_run: bool = Fals
         return saved_path
 
     dest_dir.mkdir(parents=True, exist_ok=True)
+    release = _github_latest(state) if state.mirror_mode == "auto" else {}
+    tag = _latest_tag(release)
+    # Same-tag hotfixes can leave a mirror serving a consistent but obsolete image + checksum.
+    image_digest = _asset_digest(release, INSTALLER_IMG_NAME)
+    sums_digest = _asset_digest(release, INSTALLER_SHA_NAME)
+
+    def valid_checksum(path: Path) -> bool:
+        fields = path.read_text(encoding="utf-8").split()
+        return bool(fields and re.fullmatch(r"[a-fA-F0-9]{64}", fields[0])
+                    and (image_digest is None or fields[0].lower() == image_digest))
+
     prepare_auto_mirror(state, tag, (INSTALLER_SHA_NAME, INSTALLER_IMG_NAME))
     raw_sha_url = _release_download_url(tag, INSTALLER_SHA_NAME)
     raw_img_url = _release_download_url(tag, INSTALLER_IMG_NAME)
@@ -394,7 +411,8 @@ def ensure_on_device_installer_image(state: WizardState, *, dry_run: bool = Fals
             raw_sha_url,
             Path(tmp) / INSTALLER_SHA_NAME,
             state=state,
-            validator=lambda p: bool(re.match(r"^[0-9a-fA-F]{64}(\s|$)", p.read_text(encoding="utf-8").strip())),
+            expected_sha256=sums_digest,
+            validator=valid_checksum,
         )
         want_sha = staged_sha.read_text(encoding="utf-8").split()[0].lower()
         if img_dst.is_file() and _sha256_file(img_dst) == want_sha:
