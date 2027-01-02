@@ -1119,7 +1119,7 @@ def sync_release_toolkit(
             return False
         proc = subprocess.run(cmd, check=False)
         if proc.returncode == 3:
-            message = "系统已写入，组件文件已安装，部分后台服务尚未启动。请在「登录项与扩展」允许后台运行后到 EldenCenter 组件页重试。"
+            message = "系统已写入，组件文件已安装，部分后台服务尚未启动。重启后，请打开 EldenCenter 的「组件与自启」，修复仍有异常的组件。"
             print(console.c_yellow(f"  [WARN] [5b/5] {message}"), file=sys.stderr)
             emit_gui_event("warn", message=message)
             return False

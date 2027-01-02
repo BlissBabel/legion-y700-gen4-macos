@@ -171,6 +171,7 @@ struct ComponentCatalog: Decodable, Equatable, Sendable {
 struct AlignmentPlan {
     let changes: [ToolRecord]
     let newer: [ToolRecord]
+    var repairs: [ToolRecord] { changes.filter { $0.installed && $0.requiresRepair } }
 
     init(_ snapshot: ToolboxSnapshot, target: ComponentCatalog) {
         self.init(snapshot.tools, target: target, initializeCenter: snapshot.system.initializeCenter,
@@ -194,7 +195,7 @@ struct AlignmentPlan {
     var summary: String {
         var parts = [String]()
         for (verb, tools) in [("安装", changes.filter { !$0.installed }),
-                              ("修复", changes.filter { $0.installed && $0.requiresRepair }),
+                              ("修复", repairs),
                               ("更新", changes.filter { $0.installed && !$0.requiresRepair })] where !tools.isEmpty {
             parts.append(verb + " " + tools.map(\.code.displayName).joined(separator: "、"))
         }

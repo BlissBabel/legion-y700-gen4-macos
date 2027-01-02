@@ -417,6 +417,10 @@ launchctl() {
             self.assertIn("launchctl bootstrap system", log)
             log = run("restart_failed", "--update", "powerkey", status=3)
             self.assertIn("launchctl kickstart -k system/org.elden.powerkey-sleep", log)
+            (fixture / "org.elden.powerkey-sleep").unlink()
+            log = run("healthy", "--update", "powerkey")
+            self.assertIn("launchctl bootstrap system", log)
+            self.assertNotIn("launchctl enable", log)
 
             (receipts / "center.json").touch()
             refresh = daemons / "org.elden.refreshd.plist"
@@ -436,8 +440,16 @@ launchctl() {
             self.assertTrue((agents / "org.elden.boot-healthy.plist").is_file())
             self.assertNotIn("launchctl enable", log)
 
+            log = run("healthy", "--update", "ota")
+            self.assertIn("com.apple.quarantine " + str(agents / "org.elden.boot-healthy.plist"), log)
+            self.assertNotIn("launchctl enable", log)
             for plist in (*daemons.glob("*.plist"), *agents.glob("*.plist")):
                 plist.unlink()
+            log = run("healthy", "--update", "powerkey,ota,center")
+            self.assertNotIn("launchctl bootstrap", log)
+            self.assertNotIn("launchctl enable", log)
+            self.assertFalse(any(daemons.iterdir()))
+            self.assertFalse(any(agents.iterdir()))
             run("healthy", "--install", "powerkey,ota,center", "--no-autostart")
             for label in ("powerkey-sleep", "npud", "refreshd", "boot-healthy"):
                 self.assertTrue((receipts / f"org.elden.{label}.no-autostart").is_file())
@@ -457,6 +469,126 @@ launchctl() {
             self.assertIn("launchctl enable gui/", log)
             self.assertIn("/org.erhai.boot-healthy", log)
             self.assertFalse(any(agents.iterdir()))
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS quarantine attributes")
+    def test_pitfall180_quarantined_toolkit_install_update_and_dragged_center(self) -> None:
+        # Keep macOS install, cp, plutil and xattr real. Redirect destinations and simulate launchd.
+        stubs = r"""
+sleep() { :; }
+refresh_tcc_csreqs_after_install() { :; }
+run_as_user() {
+  case "$1" in
+    pgrep) return 1 ;;
+    launchctl) "$@" ;;
+    *) return 99 ;;
+  esac
+}
+run_root() {
+  local dst="${!#}"
+  case "$1" in
+    launchctl) "$@" ;;
+    chown) : ;;
+    install|cp|chmod|mkdir|/usr/bin/xattr|rm)
+      [[ "$dst" = "$fixture/"* ]] || exit 98
+      "$@" ;;
+    *) echo "Unexpected command: $*" >&2; exit 97 ;;
+  esac
+}
+launchctl() {
+  case "$1" in
+    print-disabled) echo "$TEST_OVERRIDES" ;;
+    print) cat "$fixture/$2" ;;
+    enable) echo "$*" >> "$fixture/log" ;;
+    bootstrap|kickstart)
+      echo "$*" >> "$fixture/log"
+      local plist="$3"
+      if [ "$1" = kickstart ]; then plist="$SYSTEM_DAEMONS_DIR/${3#system/}.plist"; fi
+      local program="$(plutil -extract ProgramArguments.0 raw "$plist")"
+      [ -x "$program" ] || return 5
+      if /usr/bin/xattr -rs "$program" "$plist" | grep -q com.apple.quarantine; then return 5; fi
+      printf 'program = %s\nstate = running\n' "$program" > "$fixture/system/$(basename "$plist" .plist)" ;;
+    *) exit 96 ;;
+  esac
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            apps = root / "Applications"
+            center = apps / "EldenCenter.app"
+            tools = center / "Contents/Resources/Toolkit/tools"
+            daemons = root / "LaunchDaemons"
+            receipts = root / "Receipts"
+            jobs = root / "system"
+            helper = center / "Contents/Helpers/elden-kbd-worker"
+            builtin = center / "Contents/Resources/BuiltinPlugins/sample/helper"
+            for directory in (daemons, receipts, jobs, helper.parent, builtin.parent, tools / "EldenStatus",
+                              tools / "EldenPowerKeySleep"):
+                directory.mkdir(parents=True)
+            helper.touch()
+            builtin.touch()
+            (receipts / "center.json").touch()
+            outside = root / "unrelated"
+            outside.touch()
+            (center / "link").symlink_to(outside)
+            installer = tools / "install_elden_toolkit.sh"
+            source = (TOOLS_DIR / installer.name).read_text().replace("/usr/local/", f"{root}/usr/local/")
+            source = source.replace("-o root -g wheel ", "")
+            marker = 'if [ -z "$ACTION" ]; then\n  interactive_menu'
+            self.assertIn(marker, source)
+            installer.write_text(source.replace(marker, stubs + "\n" + marker))
+            log = root / "log"
+            attr = "com.apple.quarantine"
+
+            def mark(*paths):
+                subprocess.run(["/usr/bin/xattr", "-ws", attr, "00c3;65ab7a12;Safari;D8470B19-C2DF-4A9A-BB4F-88BECE813048",
+                                *paths], check=True)
+
+            def attrs(path):
+                return subprocess.check_output(["/usr/bin/xattr", "-s", path], text=True).splitlines()
+
+            for group, name in (("EldenStatus", "refreshd"), ("EldenStatus", "npud"),
+                                ("EldenPowerKeySleep", "powerkey-sleep")):
+                plist = tools / group / f"org.elden.{name}.plist"
+                plist.write_text((TOOLS_DIR / group / plist.name).read_text().replace("/usr/local/", f"{root}/usr/local/"))
+                binary = tools / group / f"elden-{name}"
+                binary.write_bytes(b"fixture")
+                mark(plist, binary)
+
+            def run(action, item, overrides=""):
+                log.write_text("")
+                env = dict(os.environ, fixture=td, ELDEN_APPS_DIR=str(apps), ELDEN_RECEIPTS_DIR=str(receipts),
+                           ELDEN_LAUNCHD_DAEMONS_DIR=str(daemons), TEST_OVERRIDES=overrides)
+                env.pop("SUDO_USER", None)
+                result = subprocess.run(["/bin/bash", installer, "--yes", "--keep-legacy-apps", action, item],
+                                        env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                return log.read_text()
+
+            label = "org.elden.powerkey-sleep"
+            plist = daemons / f"{label}.plist"
+            binary = root / "usr/local/libexec/elden-powerkey-sleep"
+            self.assertIn("bootstrap system", run("--install", "powerkey"))
+            self.assertIn(attr, attrs(tools / "EldenPowerKeySleep" / plist.name))
+            self.assertNotIn(attr, attrs(plist))
+            self.assertNotIn(attr, attrs(binary))
+            inode = plist.stat().st_ino
+            (jobs / label).unlink()
+            mark(plist, binary)
+            subprocess.run(["/usr/bin/xattr", "-w", "org.elden.test", "ok", plist], check=True)
+            self.assertEqual(run("--update", "powerkey").splitlines(), [f"bootstrap system {plist}"])
+            self.assertNotIn(attr, attrs(plist))
+            self.assertIn("org.elden.test", attrs(plist))
+            self.assertEqual(plist.stat().st_ino, inode)
+            self.assertIn("kickstart -k", run("--repair", "powerkey"))
+            (jobs / label).unlink()
+            self.assertEqual(run("--update", "powerkey", f'"{label}" => disabled'), "")
+            self.assertFalse((jobs / label).exists())
+
+            mark(center, helper, builtin, outside)
+            self.assertEqual(run("--repair", "center").count("bootstrap system"), 2)
+            for path in (center, helper, builtin):
+                self.assertNotIn(attr, attrs(path))
+            self.assertIn(attr, attrs(outside))
 
     def test_pitfall172_unlock_page_routes_through_host(self) -> None:
         settings = (TOOLS_DIR / "EldenUnlock/Settings/EldenUnlock.swift").read_text()

@@ -81,9 +81,17 @@ class UpdatePaths(unittest.TestCase):
         opener.open.side_effect = self.remote
         output = io.StringIO()
         with (mock.patch.object(su.network, "_build_url_opener", return_value=opener),
+              mock.patch.object(su, "probe_live_tablet_root_disk", return_value=None),
+              mock.patch.object(su, "sync_release_toolkit") as sync,
               mock.patch.object(su.console, "run_cmd") as run, contextlib.redirect_stdout(output)):
-            self.assertEqual(su.main(["--work-dir", str(self.work), "--check-only", "--mirror", "ghproxy_org"]), 0)
+            args = ["--work-dir", str(self.work), "--check-only", "--mirror", "ghproxy_org"]
+            self.assertEqual(su.main(args), 0)
             self.assertTrue(json.loads(output.getvalue())["update_available"])
+            su.RUNNING_SUMS.write_text(self.sums)
+            with contextlib.redirect_stdout(io.StringIO()) as current:
+                self.assertEqual(su.main(args), 0)
+            self.assertFalse(json.loads(current.getvalue())["update_available"])
+            sync.assert_not_called()
             run.assert_not_called()
             self.assertFalse(self.work.exists())
             self.manifest = b'{"board":"wrong"}'
@@ -1363,8 +1371,24 @@ echo fixture > "$2/apple.trustcache"
 
             # Background service failure after the system write must reach the success screen.
             package = self.root / "toolkit"
-            (package / "tools").mkdir(parents=True)
+            center = package / "tools/EldenCenter/EldenCenter.app/Contents/MacOS/EldenCenter"
+            center.parent.mkdir(parents=True)
+            center.touch()
             shutil.copy2(ROOT / "tools/install_elden_toolkit.sh", package / "tools")
+            # With matching registrations, --update handles unloaded services in place.
+            # A removed component's leftover plist alone must not enroll it again.
+            installed = self.root / "installed"
+            receipts = installed / "Library/Application Support/org.elden.Toolbox/Receipts"
+            daemons = installed / "Library/LaunchDaemons"
+            receipts.mkdir(parents=True)
+            daemons.mkdir()
+            for item in ("center", "powerkey", "ota"):
+                (receipts / f"{item}.json").touch()
+            (receipts / "org.elden.boot-healthy.no-autostart").touch()
+            for label in ("refreshd", "npud", "powerkey-sleep", "unlockd"):
+                (daemons / f"org.elden.{label}.plist").touch()
+            plan = partial(su.build_toolkit_sync_command, apps_dir=installed / "Applications",
+                           unlock_plugin_dir=installed / "UnlockPlugin.bundle")
             args.toolkit_archive = self.root / "toolkit.tar.gz"
             with tarfile.open(args.toolkit_archive, "w:gz") as archive:
                 archive.add(package, arcname="toolkit")
@@ -1378,10 +1402,13 @@ echo fixture > "$2/apple.trustcache"
             with (mock.patch.object(su, "ota_supports_ensure_identity", return_value=True),
                   mock.patch.object(su, "boot_session", return_value="test-session-2"),
                   mock.patch.object(su.console, "run_cmd") as write_boot,
+                  mock.patch.object(su, "build_toolkit_sync_command", plan),
                   mock.patch.object(su.subprocess, "run", return_value=mock.Mock(returncode=3)) as installer,
                   contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
                 self.assertEqual(su.run_apply_staged(state, args), 0)
             installer.assert_called_once()
+            command = installer.call_args.args[0]
+            self.assertEqual(command[command.index("--yes") + 1:], ["--update", "powerkey,ota,center"])
             commands = [call.args[0] for call in write_boot.call_args_list]
             self.assertEqual(len(commands), 2)
             self.assertEqual(commands[0][-2:], ["ensure-identity", "--for-update"])
@@ -1389,6 +1416,9 @@ echo fixture > "$2/apple.trustcache"
             events = [json.loads(line.split(" ", 1)[1]) for line in status_file.read_text().splitlines()]
             self.assertEqual([event["kind"] for event in events[-2:]], ["warn", "done"])
             self.assertIn("系统已写入，组件文件已安装", events[-2]["message"])
+            self.assertIn("组件与自启", events[-2]["message"])
+            self.assertIn("修复", events[-2]["message"])
+            self.assertNotIn("允许后台运行后", events[-2]["message"])
             self.assertEqual((self.work / "pending-restart").read_text(), "test-session-2")
 
             # Verify Pre-release discovery via GitHub API and mirrored HTML fallback

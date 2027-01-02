@@ -196,26 +196,33 @@ enum ToolboxScanner {
 
     static let receipts = "/Library/Application Support/org.elden.Toolbox/Receipts"
 
-    enum BootAgentState { case enabled, disabled, missing }
+    enum BootAgentState { case enabled, disabled, missing, quarantined }
 
-    static func bootAgentState(overrides: String, exists: (String) -> Bool = fileExists) -> BootAgentState {
+    static func bootAgentState(overrides: String, exists: (String) -> Bool = fileExists,
+                               quarantined: (String) -> Bool = hasQuarantine) -> BootAgentState {
         let builtIn = exists("/Library/LaunchAgents/org.erhai.boot-healthy.plist")
             || exists("/System/Library/LaunchAgents/org.erhai.boot-healthy.plist")
-        let installed = exists("/Library/LaunchAgents/org.elden.boot-healthy.plist")
+        let plist = "/Library/LaunchAgents/org.elden.boot-healthy.plist"
         let optedOut = agentDisabled("org.elden.boot-healthy", overrides: overrides)
         if builtIn && !agentDisabled("org.erhai.boot-healthy", overrides: overrides) { return .enabled }
-        if installed && !optedOut { return .enabled }
+        if !optedOut && exists(plist) { return quarantined(plist) ? .quarantined : .enabled }
         if builtIn || optedOut || exists("\(receipts)/org.elden.boot-healthy.no-autostart") { return .disabled }
         return .missing
     }
 
+    static func hasQuarantine(_ path: String) -> Bool {
+        getxattr(path, "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) >= 0
+    }
+
     static func daemonHealth(_ service: SystemDaemon, overrides: String) -> SystemDaemon.Health {
         let label = service.rawValue
+        let plist = "/Library/LaunchDaemons/\(label).plist"
         let (rc, output) = runCapture("/bin/launchctl", ["print", "system/" + label])
         return service.health(
             overrides: overrides, status: rc, output: output,
-            plistExists: fileExists("/Library/LaunchDaemons/\(label).plist"),
-            optedOut: fileExists("\(receipts)/\(label).no-autostart")
+            plistExists: fileExists(plist),
+            optedOut: fileExists("\(receipts)/\(label).no-autostart"),
+            quarantined: hasQuarantine(plist) || hasQuarantine(service.program)
         )
     }
 
@@ -276,24 +283,29 @@ enum ToolboxScanner {
         if unlock == .running && unlockSnap?.ok != true { unlock = .noReply }
 
         let bootAgent = bootAgentState(overrides: userOverrides)
+        let otaQuarantined = bootAgent == .quarantined || [
+            "/usr/local/bin/elden-ota", "/usr/local/bin/elden-self-update", "/usr/local/libexec/elden-macho-inventory",
+            "/opt/elden/repo/tools/EldenOta/elden-self-update.py", "/opt/elden/python",
+            URL(fileURLWithPath: "/opt/elden/python/bin/python3").resolvingSymlinksInPath().path
+        ].contains(where: hasQuarantine)
+        let hapticQuarantined = hasQuarantine("/usr/local/bin/elden-haptic")
 
         var stalledBtm: [String] = []
         if statusInstalled && statusAgentOn && !statusRunning { stalledBtm.append(centerInstalled ? "EldenCenter" : "EldenStatus") }
         if keyboardInstalled && keyboardAgentOn && !keyboardRunning { stalledBtm.append("EldenKeyboard") }
-        var missingDaemonPlists: [String] = []
+        var daemonRepairDetails: [String] = []
         var disabledDaemons: [String] = []
-        let health: [(String, SystemDaemon.Health, Bool)] = [
-            ("elden-refreshd", refresh, statusInstalled && refreshdInstalled),
-            ("elden-npud", npu, statusInstalled && npudInstalled),
-            ("elden-unlockd", unlock, unlockInstalled),
-            ("elden-powerkey-sleep", powerKey, powerkeyInstalled),
+        let health: [(SystemDaemon, SystemDaemon.Health, Bool)] = [
+            (.refresh, refresh, statusInstalled && refreshdInstalled),
+            (.npu, npu, statusInstalled && npudInstalled),
+            (.unlock, unlock, unlockInstalled),
+            (.powerKey, powerKey, powerkeyInstalled),
         ]
-        for (name, state, installed) in health where installed {
-            switch state {
-            case .running: break
-            case .disabled: disabledDaemons.append(name)
-            case .unregistered: missingDaemonPlists.append(name)
-            default: stalledBtm.append(name)
+        for (service, state, installed) in health where installed {
+            if state == .disabled {
+                disabledDaemons.append(service.displayName)
+            } else if state.needsRepair {
+                daemonRepairDetails.append("\(service.displayName)服务\(state.rawValue)")
             }
         }
 
@@ -342,7 +354,7 @@ enum ToolboxScanner {
             adminAnyActive: adminActive,
             faceComponentInstalled: faceInstalled,
             btmStalledLabels: stalledBtm,
-            missingDaemonPlistLabels: missingDaemonPlists,
+            daemonRepairDetails: daemonRepairDetails,
             disabledDaemonLabels: disabledDaemons
         )
         let permissions = PermissionEvaluator.evaluate(evalInput)
@@ -423,10 +435,11 @@ enum ToolboxScanner {
                 installed: otaInstalled,
                 running: false,
                 autostartEnabled: bootAgent == .enabled,
-                detail: otaReady ? "已安装机内更新工具" : (otaInstalled ? "需补齐更新脚本或运行环境" : "未安装"),
+                detail: otaQuarantined ? "更新组件带有下载隔离标记" :
+                    (otaReady ? "已安装机内更新工具" : (otaInstalled ? "需补齐更新脚本或运行环境" : "未安装")),
                 primaryPath: "/usr/local/bin/elden-ota",
                 extras: [bootAgent == .enabled ? "自动回滚保护：开" : "自动回滚保护：未开启"],
-                needsRepair: otaInstalled && !otaReady,
+                needsRepair: otaInstalled && (!otaReady || otaQuarantined),
                 bootAgentMissing: bootAgent == .missing,
                 bootAgentDisabled: bootAgent == .disabled
             ),
@@ -435,9 +448,11 @@ enum ToolboxScanner {
                 installed: hapticsInstalled,
                 running: false,
                 autostartEnabled: false,
-                detail: hapticsInstalled ? "免 sudo 命令行已就绪（按需调用，无常驻）" : "未安装",
+                detail: hapticQuarantined ? "震动工具带有下载隔离标记" :
+                    (hapticsInstalled ? "免 sudo 命令行已就绪（按需调用，无常驻）" : "未安装"),
                 primaryPath: "/usr/local/bin/elden-haptic",
-                extras: ["无后台进程"]
+                extras: ["无后台进程"],
+                needsRepair: hapticsInstalled && hapticQuarantined
             ),
         ]
 
@@ -871,7 +886,8 @@ enum ToolboxScanner {
         var state = daemonHealth(service, overrides: overrides)
         if service == .unlock && state == .running && queryUnlockDaemonStatus()?.ok != true { state = .noReply }
         guard state == .running else {
-            return (false, "\(service.displayName)服务\(state.rawValue)，请在「登录项与扩展」允许后台运行后重试。")
+            let hint = state == .disabled ? "请在「登录项与扩展」允许后台运行。" : "请在「组件与自启」中修复对应组件。"
+            return (false, "\(service.displayName)服务\(state.rawValue)。" + hint)
         }
         return (true, "已开启\(service.displayName)后台服务。")
     }

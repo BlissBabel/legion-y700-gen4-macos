@@ -441,11 +441,18 @@ final class ToolboxViewModel: ObservableObject {
         }
     }
 
-    func align() {
-        guard !busy, let source = package, let plan, !plan.changes.isEmpty else { return }
+    func align(repairOnly: Bool = false) {
+        guard !busy, let source = package, let plan else { return }
+        let changes = repairOnly ? plan.repairs : plan.changes
+        guard !changes.isEmpty else { return }
         let alert = NSAlert()
-        alert.messageText = "对齐 \(plan.changes.count) 个组件？"
-        alert.informativeText = plan.summary + "。保留现有自启和锁屏设置。完成后会检查系统版本，安装系统更新需要单独确认。"
+        if repairOnly {
+            alert.messageText = "修复这些组件？"
+            alert.informativeText = "将修复" + changes.map(\.code.displayName).joined(separator: "、") + "，保留现有自启和锁屏设置。"
+        } else {
+            alert.messageText = "对齐 \(changes.count) 个组件？"
+            alert.informativeText = plan.summary + "。保留现有自启和锁屏设置。完成后会检查系统版本，安装系统更新需要单独确认。"
+        }
         alert.addButton(withTitle: "继续")
         alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -456,28 +463,34 @@ final class ToolboxViewModel: ObservableObject {
             && EldenAppBundle.url.standardizedFileURL.path != "/Applications/EldenCenter.app"
         Task {
             do {
-                try await source.apply(plan.changes, aligning: true, initializeCenter: initializeCenter)
+                try await source.apply(changes, aligning: !repairOnly, initializeCenter: initializeCenter)
                 let updated = await Task.detached { ToolboxScanner.scan() }.value
                 snapshot = updated
-                if let error = updated.verificationError(for: plan.changes) { throw UpdateError(error) }
-                let remaining = AlignmentPlan(updated, target: source.catalog)
-                guard remaining.changes.isEmpty else {
-                    throw UpdateError("仍需处理 " + remaining.summary)
+                if let error = updated.verificationError(for: changes, target: repairOnly ? source.catalog : nil) {
+                    throw UpdateError(error)
                 }
-                if runningExternal && FileManager.default.fileExists(atPath: "/Applications/EldenCenter.app") {
-                    aligning = false
-                    await switchToInstalledCenter()
-                    return
+                if !repairOnly {
+                    let remaining = AlignmentPlan(updated, target: source.catalog)
+                    guard remaining.changes.isEmpty else {
+                        throw UpdateError("仍需处理 " + remaining.summary)
+                    }
                 }
                 aligning = false
-                showBanner("组件已更新。请重新打开正在运行的应用。")
-                checkSystem()
+                if runningExternal && FileManager.default.fileExists(atPath: "/Applications/EldenCenter.app") {
+                    await switchToInstalledCenter()
+                } else if repairOnly {
+                    showBanner("组件已修复。")
+                } else {
+                    showBanner("组件已更新。请重新打开正在运行的应用。")
+                    checkSystem()
+                }
             } catch is CancellationError {
                 aligning = false
-                showBanner("已取消下载，未执行对齐。")
+                showBanner(repairOnly ? "已取消修复。" : "已取消下载，未执行对齐。")
             } catch {
                 aligning = false
-                showBanner("对齐未完成，刷新后可继续。\(error.localizedDescription)", isError: true)
+                let action = repairOnly ? "修复" : "对齐"
+                showBanner("\(action)未完成，刷新后可继续。\(error.localizedDescription)", isError: true)
                 refresh()
             }
         }
@@ -1853,7 +1866,7 @@ private struct PermissionRow: View {
                     Text("\(item.toolName) · \(item.title)")
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
-                    Text(item.status.badgeText)
+                    Text(item.target == .toolsPage && item.status.needsAttention ? "待修复" : item.status.badgeText)
                         .font(.caption2.bold())
                         .foregroundStyle(statusColor)
                         .padding(.horizontal, 6)
@@ -1863,7 +1876,7 @@ private struct PermissionRow: View {
                 Text(item.impact)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(item.target == .toolsPage ? 2 : 1)
             }
 
             Spacer(minLength: 12)
@@ -1975,7 +1988,12 @@ private struct ToolsPage: View {
                         HStack(spacing: 16) {
                             Text(plan.summary).font(.callout).fixedSize(horizontal: false, vertical: true)
                             Spacer()
-                            Button(vm.aligning ? "正在对齐…" : "一键对齐…") { vm.align() }
+                            if !snap.system.initializeCenter && !plan.repairs.isEmpty {
+                                Button("一键修复组件…") { vm.align(repairOnly: true) }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(vm.busy)
+                            }
+                            Button(vm.aligning ? "正在处理…" : "一键对齐…") { vm.align() }
                                 .buttonStyle(.borderedProminent)
                                 .disabled(vm.busy)
                         }

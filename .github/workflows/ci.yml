@@ -154,5 +154,15 @@ jobs:
       - name: Run macOS swiftc CLI regression tests (TestEldenOtaVerifyCli)
         run: python3 -m unittest tests.test_elden_ota -v
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test macOS component installation from quarantined downloads
+        run: |
+          python3 -m unittest -v \
+            tests.test_component_installers \
+            tests.test_toolkit_setup_and_blackbox.TestToolkitInstallerAndBlackboxScripts.test_pitfall180_quarantined_toolkit_install_update_and_dragged_center
+
       - name: Dry-run zero-proprietary-firmware toolkit release packager
         run: bash scripts/package_toolkit_release.sh --version ci-smoke --out "$RUNNER_TEMP/elden-release" --skip-build

@@ -181,6 +181,21 @@ run_as_user() {
   fi
 }
 
+# Only the selected, installed Elden payloads. -s keeps traversal inside a bundle
+# and -r also accepts files on which the attribute is already absent.
+clear_installed_quarantine() {
+  run_root /usr/bin/xattr -drs com.apple.quarantine "$@" || {
+    echo "ERROR: 无法清除已安装组件的下载隔离标记：$*" >&2
+    return 1
+  }
+}
+
+install_tool_file() {
+  local mode="$1" src="$2" dst="$3"
+  run_root install -o root -g wheel -m "$mode" "$src" "$dst"
+  clear_installed_quarantine "$dst"
+}
+
 install_user_app_bundle() {
   local src="$1"
   local dst="$2"
@@ -189,6 +204,7 @@ install_user_app_bundle() {
   run_root rsync -ac --no-owner --no-group --delete "$src/" "$dst/"
   run_root chown -R "${TARGET_USER}:${TARGET_GROUP}" "$dst"
   run_root chmod -R u+rwX,go+rX,go-w "$dst"
+  clear_installed_quarantine "$dst"
 }
 
 install_root_app_bundle() {
@@ -291,7 +307,7 @@ PLIST
 
 service_failed() {
   SERVICE_FAILURES+=("$1")
-  echo "    [服务未就绪] $1。请在「系统设置 → 通用 → 登录项与扩展」允许后台运行，再到组件页重试。" >&2
+  echo "    [服务未就绪] $1 启动失败，请在「组件与自启」查看状态并修复。" >&2
 }
 
 disable_user_app_agent() {
@@ -365,11 +381,8 @@ install_system_daemon_btm_safe() {
       return 0
     fi
   fi
-  if [ "$ACTION" = update ] && [ "$DRY_RUN" -eq 1 ]; then return 0; fi
-  if [ "$ACTION" = update ] && ! launchctl print "$target" >/dev/null 2>&1; then
-    if [ -f "$plist_dst" ]; then service_failed "$label"; fi
-    return 0
-  fi
+  # An update may reload an existing job but must not create an absent registration.
+  if [ "$ACTION" = update ] && { [ "$DRY_RUN" -eq 1 ] || [ ! -f "$plist_dst" ]; }; then return 0; fi
   if [ "$DRY_RUN" -eq 0 ]; then
     program="$(plutil -extract ProgramArguments.0 raw "$plist_src")"
     if [ -L "$plist_dst" ] || [ "$(plutil -extract Label raw "$plist_src")" != "$label" ]; then
@@ -377,15 +390,23 @@ install_system_daemon_btm_safe() {
       return 1
     fi
   fi
-  # Pitfall #59: repair in place, preserving the existing plist inode and BTM identity.
-  if [ "$ACTION" != update ]; then
-    if [ ! -f "$plist_dst" ]; then
-      run_root install -o root -g wheel -m 644 "$plist_src" "$plist_dst"
-    elif ! cmp -s "$plist_src" "$plist_dst"; then
-      run_root cp "$plist_src" "$plist_dst"
-      changed=1
+  # An update reuses the on-disk configuration. Only bootstrap the expected service.
+  if [ "$ACTION" = update ] && ! cmp -s "$plist_src" "$plist_dst"; then
+    if [ "$(plutil -extract Label raw "$plist_dst")" != "$label" ] ||
+       [ "$(plutil -extract ProgramArguments.0 raw "$plist_dst")" != "$program" ] ||
+       plutil -extract Program raw "$plist_dst" >/dev/null 2>&1; then
+      service_failed "$label"
+      return 0
     fi
   fi
+  # Pitfall #59: repair in place, preserving the existing plist inode and BTM identity.
+  if [ ! -f "$plist_dst" ]; then
+    run_root install -o root -g wheel -m 644 "$plist_src" "$plist_dst"
+  elif [ "$ACTION" != update ] && ! cmp -s "$plist_src" "$plist_dst"; then
+    run_root cp "$plist_src" "$plist_dst"
+    changed=1
+  fi
+  clear_installed_quarantine "$plist_dst"
   if [ "$ACTION" = install ] || [ "$ACTION" = autostart-on ]; then
     if ! run_root launchctl enable "$target"; then
       service_failed "$label"
@@ -394,7 +415,7 @@ install_system_daemon_btm_safe() {
     if [ -f "$RECEIPTS/$label.no-autostart" ]; then run_root rm -f "$RECEIPTS/$label.no-autostart"; fi
   fi
   if job="$(launchctl print "$target" 2>/dev/null)"; then
-    if [ "$ACTION" = repair ] && [ "$DRY_RUN" -eq 0 ] && ! daemon_has_program "$job" "$program"; then
+    if [ "$DRY_RUN" -eq 0 ] && ! daemon_has_program "$job" "$program"; then
       changed=1
     fi
     if [ "$changed" -eq 0 ]; then
@@ -426,6 +447,7 @@ register_boot_healthy() {
     return 0
   fi
   if skip_registration "$label" "$dst"; then return 0; fi
+  if [ "$ACTION" = update ] && [ ! -f "$dst" ]; then return 0; fi
   if [ "$ACTION" != autostart-on ] && [ "$DRY_RUN" -eq 0 ]; then
     local overrides
     if ! overrides="$(launchctl print-disabled "gui/$TARGET_UID")"; then
@@ -434,10 +456,16 @@ register_boot_healthy() {
     fi
     if launchd_label_is_disabled "$overrides" "$label"; then return 0; fi
   fi
-  if [ ! -f "$dst" ]; then
-    run_root install -o root -g wheel -m 644 "$SCRIPT_DIR/EldenOta/$label.plist" "$dst"
+  if [ -L "$dst" ]; then
+    echo "ERROR: 启动配置异常 $dst" >&2
+    return 1
   fi
-  if [ "$ACTION" != repair ]; then
+  local src="$SCRIPT_DIR/EldenOta/$label.plist"
+  if [ ! -f "$dst" ]; then
+    run_root install -o root -g wheel -m 644 "$src" "$dst"
+  fi
+  clear_installed_quarantine "$dst"
+  if [ "$ACTION" = install ] || [ "$ACTION" = autostart-on ]; then
     if run_as_user launchctl enable "gui/${TARGET_UID}/$label"; then
       run_root rm -f "$RECEIPTS/$label.no-autostart"
     else
@@ -678,6 +706,7 @@ install_tool() {
         run_root chown -R root:wheel "$APPS_DIR/EldenCenter.app"
         run_root chmod -R u+rwX,go+rX,go-w "$APPS_DIR/EldenCenter.app"
       fi
+      clear_installed_quarantine "$APPS_DIR/EldenCenter.app"
       if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s)" = Darwin ] && [ -f "$SCRIPT_DIR/elden_codesign.sh" ]; then
         # shellcheck source=/dev/null
         source "$SCRIPT_DIR/elden_codesign.sh"
@@ -692,14 +721,14 @@ install_tool() {
       run_root rm -f "$RECEIPTS/status.json" "$RECEIPTS/keyboard.json" 2>/dev/null || true
 
       run_root install -d -m 755 /usr/local/bin
-      run_root install -o root -g wheel -m 755 "$daemon_src" /usr/local/bin/elden-refreshd
+      install_tool_file 755 "$daemon_src" /usr/local/bin/elden-refreshd
       install_system_daemon_btm_safe "org.elden.refreshd" "$SCRIPT_DIR/EldenStatus/org.elden.refreshd.plist"
       local warmup_src
       warmup_src="$(find_artifact "EldenStatus/elden-shader-warmup" "EldenStatus/build/elden-shader-warmup" || true)"
       if [ -n "${warmup_src:-}" ] && [ -e "$warmup_src" ]; then
-        run_root install -o root -g wheel -m 755 "$warmup_src" /usr/local/bin/elden-shader-warmup
+        install_tool_file 755 "$warmup_src" /usr/local/bin/elden-shader-warmup
       fi
-      run_root install -o root -g wheel -m 755 "$npu_src" /usr/local/bin/elden-npud
+      install_tool_file 755 "$npu_src" /usr/local/bin/elden-npud
       install_system_daemon_btm_safe "org.elden.npud" "$SCRIPT_DIR/EldenStatus/org.elden.npud.plist"
       CENTER_ACTION="$ACTION"
       echo "    [已安装] $APPS_DIR/EldenCenter.app"
@@ -717,10 +746,10 @@ install_tool() {
         }
       fi
       if [ "$tb_src" = "$APPS_DIR/EldenToolbox.app" ]; then
-        queue_tcc_refresh_app "$APPS_DIR/EldenToolbox.app"
-        return 0
+        clear_installed_quarantine "$APPS_DIR/EldenToolbox.app"
+      else
+        install_user_app_bundle "$tb_src" "$APPS_DIR/EldenToolbox.app"
       fi
-      install_user_app_bundle "$tb_src" "$APPS_DIR/EldenToolbox.app"
       queue_tcc_refresh_app "$APPS_DIR/EldenToolbox.app"
       echo "    [提示] EldenToolbox.app 已装到 $APPS_DIR/EldenToolbox.app（可随时从启动台打开检查权限与组件）"
       ;;
@@ -825,14 +854,14 @@ install_tool() {
         echo "    [单权限宿主] 触控板与悬浮键盘已内置托管于 EldenStatus.app，仅需为 EldenStatus 开启一次「系统与App保护覆盖」权限"
       fi
       run_root install -d -m 755 /usr/local/bin
-      run_root install -o root -g wheel -m 755 "$daemon_src" /usr/local/bin/elden-refreshd
+      install_tool_file 755 "$daemon_src" /usr/local/bin/elden-refreshd
       local warmup_src
       warmup_src="$(find_artifact "EldenStatus/elden-shader-warmup" "EldenStatus/build/elden-shader-warmup")" || true
       if [ -n "${warmup_src:-}" ] && [ -e "$warmup_src" ]; then
-        run_root install -o root -g wheel -m 755 "$warmup_src" /usr/local/bin/elden-shader-warmup
+        install_tool_file 755 "$warmup_src" /usr/local/bin/elden-shader-warmup
       fi
       install_system_daemon_btm_safe "org.elden.refreshd" "$plist_src"
-      run_root install -o root -g wheel -m 755 "$npu_src" /usr/local/bin/elden-npud
+      install_tool_file 755 "$npu_src" /usr/local/bin/elden-npud
       install_system_daemon_btm_safe "org.elden.npud" "$SCRIPT_DIR/EldenStatus/org.elden.npud.plist"
       if [ "$ACTION" = install ] && { [ "$AUTOSTART_MODE" = on ] || [ ! -f "$RECEIPTS/status.json" ]; }; then
         STATUS_NEW_INSTALL=1
@@ -872,7 +901,7 @@ install_tool() {
       }
       plist_src="$SCRIPT_DIR/EldenPowerKeySleep/org.elden.powerkey-sleep.plist"
       run_root install -d -m 755 /usr/local/libexec
-      run_root install -o root -g wheel -m 755 "$pks_src" /usr/local/libexec/elden-powerkey-sleep
+      install_tool_file 755 "$pks_src" /usr/local/libexec/elden-powerkey-sleep
       install_system_daemon_btm_safe "org.elden.powerkey-sleep" "$plist_src"
       ;;
 
@@ -888,11 +917,11 @@ install_tool() {
         run_root /bin/bash "$REPO_ROOT/scripts/elden-install-runtime.sh" "$SCRIPT_DIR/EldenOta" /opt/elden
       fi
       run_root install -d -m 755 /usr/local/bin /usr/local/libexec
-      run_root install -o root -g wheel -m 755 "$ota_src" /usr/local/bin/elden-ota
+      install_tool_file 755 "$ota_src" /usr/local/bin/elden-ota
       local mi_src
       mi_src="$(find_artifact "EldenOta/elden-macho-inventory" "EldenOta/build/elden-macho-inventory")" || true
       if [ -n "${mi_src:-}" ] && [ -e "$mi_src" ]; then
-        run_root install -o root -g wheel -m 755 "$mi_src" /usr/local/libexec/elden-macho-inventory
+        install_tool_file 755 "$mi_src" /usr/local/libexec/elden-macho-inventory
       fi
       local files="$REPO_ROOT/scripts/elden-ota-files.txt"
       if [ ! -f "$files" ]; then
@@ -914,14 +943,15 @@ install_tool() {
       fi
       run_root install -d -m 755 /opt/elden/repo
       run_root rsync -rltc --exclude=__pycache__ --exclude='*.pyc' --files-from="$files" "$REPO_ROOT/" /opt/elden/repo/
-      run_root install -o root -g wheel -m 755 "$REPO_ROOT/scripts/elden-self-update.sh" /usr/local/bin/elden-self-update
+      clear_installed_quarantine /opt/elden/repo
+      install_tool_file 755 "$REPO_ROOT/scripts/elden-self-update.sh" /usr/local/bin/elden-self-update
       # Old system updaters check identity before downloading their replacement.
       # Component alignment is the first point where the new CLI is available.
       if [ "$DRY_RUN" -eq 1 ] || /usr/sbin/ioreg -r -c EldenEspDisk -d 1 | grep -q EldenEspDisk; then
         run_root /usr/local/bin/elden-ota ensure-identity --for-update ||
           echo "[提示] 设备身份检查未完成，系统更新时会自动重试。" >&2
       fi
-      if [ "$ACTION" != update ]; then register_boot_healthy; fi
+      register_boot_healthy
       ;;
 
     haptics)
@@ -932,7 +962,7 @@ install_tool() {
         return 1
       }
       run_root install -d -m 755 /usr/local/bin
-      run_root install -o root -g wheel -m 755 "$hap_src" /usr/local/bin/elden-haptic
+      install_tool_file 755 "$hap_src" /usr/local/bin/elden-haptic
       ;;
 
     unlock)
@@ -959,27 +989,28 @@ install_tool() {
       run_root chmod 0700 "/Library/Application Support/org.elden.EldenUnlock"
       run_root chown root:wheel "/Library/Application Support/org.elden.EldenUnlock"
       run_root install -d -m 0755 -o root -g wheel /Library/Security/EldenUnlock
-      run_root install -o root -g wheel -m 0755 "$pam_src" /Library/Security/EldenUnlock/pam_elden.so
+      install_tool_file 0755 "$pam_src" /Library/Security/EldenUnlock/pam_elden.so
       run_root rsync -ac --delete "$admin_src/" /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle/
       run_root chown -R root:wheel /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
       run_root chmod -R u+rwX,go+rX,go-w /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
+      clear_installed_quarantine /Library/Security/SecurityAgentPlugins/EldenAdmin.bundle
       if [ "$KEEP_LEGACY_APPS" -eq 1 ] || { [ "$CENTER_SELECTED" -eq 0 ] && ! { [ "$DRY_RUN" -eq 0 ] && [ -x "$APPS_DIR/EldenCenter.app/Contents/Helpers/EldenUnlock" ]; }; }; then
-        run_root rsync -ac --delete "$settings_src/" /Applications/EldenUnlock.app/
-        run_root chown -R root:wheel /Applications/EldenUnlock.app
-        run_root chmod -R u+rwX,go+rX,go-w /Applications/EldenUnlock.app
-        queue_tcc_refresh_app /Applications/EldenUnlock.app
+        install_root_app_bundle "$settings_src" "$APPS_DIR/EldenUnlock.app"
+        clear_installed_quarantine "$APPS_DIR/EldenUnlock.app"
+        queue_tcc_refresh_app "$APPS_DIR/EldenUnlock.app"
       else
         echo "    [单 App 整合] 人脸解锁设置已内置于 EldenCenter.app，跳过安装独立 EldenUnlock.app"
       fi
       run_root rsync -ac --delete "$bundle_src/" /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle/
       run_root chown -R root:wheel /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
       run_root chmod -R 755 /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
-      run_root install -o root -g wheel -m 0755 "$ctl_src" /usr/local/bin/elden-unlock-ctl
+      clear_installed_quarantine /Library/Security/SecurityAgentPlugins/EldenUnlockPlugin.bundle
+      install_tool_file 0755 "$ctl_src" /usr/local/bin/elden-unlock-ctl
       if [ -n "${prev_src:-}" ] && [ -e "$prev_src" ]; then
-        run_root install -o root -g wheel -m 0755 "$prev_src" /usr/local/bin/elden-unlock-preview
+        install_tool_file 0755 "$prev_src" /usr/local/bin/elden-unlock-preview
       fi
-      run_root install -o root -g wheel -m 0700 "$restore_src" "/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh"
-      run_root install -o root -g wheel -m 0700 "$d_src" "/Library/Application Support/org.elden.EldenUnlock/elden-unlockd"
+      install_tool_file 0700 "$restore_src" "/Library/Application Support/org.elden.EldenUnlock/restore_authdb.sh"
+      install_tool_file 0700 "$d_src" "/Library/Application Support/org.elden.EldenUnlock/elden-unlockd"
       if [ -n "${face_bin:-}" ] && [ -e "$face_bin" ]; then
         face_src="$(dirname "$face_bin")"
         run_root install -d -m 0700 -o root -g wheel "/Library/Application Support/org.elden.EldenUnlock/Face"
@@ -991,6 +1022,7 @@ install_tool() {
         if [ -e "$face_src/libonnxruntime.1.24.4.dylib" ]; then
           run_root chmod 0755 "/Library/Application Support/org.elden.EldenUnlock/Face/libonnxruntime.1.24.4.dylib"
         fi
+        clear_installed_quarantine "/Library/Application Support/org.elden.EldenUnlock/Face"
         echo "    [已内置] 离线人脸识别组件已安装至 /Library/Application Support/org.elden.EldenUnlock/Face"
       else
         echo "    [提示] 当前目录未包含预编译人脸识别组件（EldenUnlock/Face/elden-face），已跳过人脸组件安装。"
@@ -1010,6 +1042,7 @@ install_tool() {
         run_root /bin/bash "$REPO_ROOT/scripts/elden-install-runtime.sh" "$SCRIPT_DIR/EldenOta" /opt/elden
       else
         run_root /usr/bin/python3 "$REPO_ROOT/scripts/elden_runtime.py" ensure --system
+        clear_installed_quarantine /opt/elden/python
       fi
       run_root install -d -m 755 /opt/elden/bin /usr/local/bin
       run_root ln -sfn /opt/elden/python/bin/python3 /opt/elden/bin/python3
@@ -1181,6 +1214,7 @@ set_autostart() {
           echo "ERROR: 缺少 elden-$item，请先修复状态中心。" >&2
           return 1
         fi
+        clear_installed_quarantine "/usr/local/bin/elden-$item"
         install_system_daemon_btm_safe "org.elden.$item" "$SCRIPT_DIR/EldenStatus/org.elden.$item.plist"
       else
         disable_system_daemon "org.elden.$item"
@@ -1211,6 +1245,7 @@ set_autostart() {
           return 1
         fi
         AUTOSTART_MODE="on"
+        clear_installed_quarantine /usr/local/libexec/elden-powerkey-sleep
         install_system_daemon_btm_safe "org.elden.powerkey-sleep" "$SCRIPT_DIR/EldenPowerKeySleep/org.elden.powerkey-sleep.plist"
       else
         disable_system_daemon "org.elden.powerkey-sleep"
@@ -1233,6 +1268,7 @@ set_autostart() {
           return 1
         fi
         AUTOSTART_MODE="on"
+        clear_installed_quarantine "/Library/Application Support/org.elden.EldenUnlock/elden-unlockd"
         install_system_daemon_btm_safe "org.elden.unlockd" "$SCRIPT_DIR/EldenUnlock/org.elden.unlockd.plist"
       else
         disable_system_daemon "org.elden.unlockd"
@@ -1567,7 +1603,7 @@ elif [ "$STATUS_NEW_INSTALL" -eq 1 ] && [ "$AUTOSTART_MODE" != off ]; then
 fi
 
 if [ "${#SERVICE_FAILURES[@]}" -gt 0 ]; then
-  echo "服务未就绪：${SERVICE_FAILURES[*]}。请在「登录项与扩展」允许后台运行后回到组件页重试。" >&2
+  echo "服务未就绪：${SERVICE_FAILURES[*]}。请在「组件与自启」修复。若显示已禁用，请检查「登录项与扩展」。" >&2
   exit 3
 fi
 
