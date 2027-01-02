@@ -326,7 +326,7 @@ struct FocusProbe {
     var isChromium: Bool { web.chromium }
     var isWebPending: Bool { web.isPending }
 
-    mutating func sample(_ pid: pid_t, bundle: URL?, auto: Bool) -> InputFocus<AXUIElement> {
+    mutating func sample(_ pid: pid_t, bundle: URL?, auto: Bool, prepareWeb: Bool = false) -> InputFocus<AXUIElement> {
         if auto, let search = SpotlightPanel.visibleOwner() {
             // Keep one identity as the results panel expands or contracts.
             return .editor(AXUIElementCreateApplication(search), false)
@@ -334,7 +334,7 @@ struct FocusProbe {
         guard pid != getpid() else { return .outside }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.10)
-        if auto {
+        if auto || prepareWeb {
             web.prepare(bundle: bundle, now: ProcessInfo.processInfo.systemUptime,
                         read: app.metadata,
                         enable: { AXUIElementSetAttributeValue(app, $0 as CFString, kCFBooleanTrue) })
