@@ -106,7 +106,7 @@ Not a VM, not remote desktop, and not an emulator — native macOS 27.3 runs dir
 
 On existing installs, download **EldenCenter** from the [latest release](https://github.com/chenyuhao0628/legion-y700-gen4-macos/releases/latest), click **一键安装并合并至系统** (or **一键对齐** in legacy Toolbox to migrate), then click **系统更新**. Fresh installs bundle `EldenCenter`.
 
-- **EldenCenter** ([tools/EldenCenter](tools/EldenCenter)): Unified single app combining the menu bar control center (60–165Hz, per-power sleep policies, trackpad, 80%/bypass power, flashlight, rotation lock, NPU toggle), plugin hub, 6-row/split-thumb keyboard, lockscreen/face UI, and built-in [TinyASR](tools/TinyASR) voice & rotation HUD plugins with a single privacy grant.
+- **EldenCenter** ([tools/EldenCenter](tools/EldenCenter)): Unified single app combining the menu bar control center (60–165Hz, per-power sleep policies, trackpad, 80%/bypass power, flashlight, rotation lock, NPU toggle), plugin hub ([publish guide](docs/PLUGIN_PUBLISH_GUIDE.md) / [protocol](docs/plugin-development.md)), 6-row/split-thumb keyboard, lockscreen/face UI, and built-in [TinyASR](tools/TinyASR) voice & rotation HUD plugins with a single privacy grant.
 - **EldenOta** ([tools/EldenOta](tools/EldenOta)): Native GUI updater with 5-source auto-failover ([official mirror](https://elden.0v0.live/download) + GitHub), companion sync, and automatic rollback.
 - **EldenPowerKeySleep** ([tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)), **EldenUnlock** ([tools/EldenUnlock](tools/EldenUnlock)) & **EldenHaptics** ([tools/EldenHaptics](tools/EldenHaptics)): Power-key instant lock, touch PIN/pattern/face lockscreen, and dual linear-motor haptics CLI.
 

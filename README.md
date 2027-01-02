@@ -108,7 +108,7 @@
 
 - **EldenCenter**（[tools/EldenCenter](tools/EldenCenter)）：全新统一单应用，整合菜单栏控制中心（60–165Hz、电池/插电独立休眠、触控板、80%/旁路充、手电筒、旋转锁、双口功率与实验性 NPU 开关）、设置与插件中心、6 行/双拇指分体软键盘、锁屏人脸设置及内置离线语音（[TinyASR](tools/TinyASR)）与旋转 HUD 插件；系统设置仅需授权一次并自动封签保权。
 - [桌面增强](tools/EldenDesktopExtras)可在「插件管理 → 插件广场」按需安装。到「已安装与权限」点「信任并启用」，从侧栏打开窗口管理、全面屏手势、触控应用库、外接显示、内屏色彩和智能原彩。[横屏双系统菜单](tools/EldenLandscapePicker)供开发者单独构建。
-- **键盘布局**：在插件广场安装「手机式触屏键盘」或「居中全尺寸键盘」后，进入「外观与插槽 → 键盘布局」选用。点击「恢复默认」可切回原布局。
+- **键盘布局与插件**：在广场安装键盘布局后于「外观与插槽」选用（可随时恢复默认）；自制发布见 [发布教程](docs/PLUGIN_PUBLISH_GUIDE.md) / [协议](docs/plugin-development.md)。
 - **EldenOta**（[tools/EldenOta](tools/EldenOta)）：原生图形界面机内更新，5 源自动测速回退、联动同步配套软件，失败自动回滚。
 - **EldenPowerKeySleep**（[tools/EldenPowerKeySleep](tools/EldenPowerKeySleep)）、**EldenUnlock**（[tools/EldenUnlock](tools/EldenUnlock)）& **EldenHaptics**（[tools/EldenHaptics](tools/EldenHaptics)）：电源键瞬时锁屏守护、触控 PIN/手势/离线人脸锁屏与双线性马达震动 CLI。
 

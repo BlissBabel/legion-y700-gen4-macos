@@ -219,36 +219,13 @@ def build_eldenpack(src_dir: Path, out_path: Path) -> tuple[dict, str]:
     return manifest, digest
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Validate & pack an Elden .eldenpack archive.")
-    parser.add_argument("source_dir", type=Path, help="Plugin/theme/layout directory containing manifest.json")
-    parser.add_argument("--out", type=Path, default=None, help="Output .eldenpack path")
-    parser.add_argument("--download-url", default="", help="Optional HTTPS download URL for registry snippet")
-    parser.add_argument("--github", metavar="OWNER/REPO", help="Generate GitHub release assets")
-    parser.add_argument("--tag", help="Release tag, must equal v<manifest version>")
-    args = parser.parse_args(argv)
+SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+GITHUB_REPO_RE = re.compile(r"^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$")
+SAFE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 
-    src = args.source_dir.resolve()
-    try:
-        manifest, files = validate_package_dir(src)
-        out_path = args.out
-        if args.github:
-            expected_id = "io.github." + args.github.lower().replace("/", ".")
-            version = manifest["version"]
-            if not re.fullmatch(r"[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+", args.github) or manifest["id"] != expected_id:
-                raise PackValidationError(f"GitHub id must be {expected_id}")
-            if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) or args.tag != f"v{version}":
-                raise PackValidationError("Use a vX.Y.Z tag matching manifest.version")
-            out_path = (args.out or Path("dist")) / "plugin.eldenpack"
-            args.download_url = f"https://github.com/{args.github}/releases/download/{args.tag}/plugin.eldenpack"
-        if out_path is None:
-            out_path = Path.cwd() / f"{manifest['id']}-{manifest.get('version', '1.0.0')}.eldenpack"
-        manifest, digest = build_eldenpack(src, out_path)
-    except PackValidationError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
 
-    snippet = {
+def _make_snippet(manifest: dict, download_url: str, digest: str) -> dict:
+    return {
         "id": manifest["id"],
         "name": manifest.get("name", manifest["id"]),
         "version": manifest.get("version", "1.0.0"),
@@ -256,15 +233,121 @@ def main(argv: list[str] | None = None) -> int:
         "description": manifest.get("description", ""),
         "kind": manifest.get("kind") or "extension",
         "slot": manifest.get("slot"),
-        "download_url": args.download_url or f"https://example.com/{out_path.name}",
+        "download_url": download_url,
         "mirror_urls": [],
         "sha256": digest,
         "capabilities": manifest.get("capabilities", []),
         "min_host_version": manifest.get("min_host_version"),
     }
-    if args.github:
-        listing = out_path.with_name("elden-plugin.json")
-        listing.write_text(json.dumps(snippet, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Validate & pack one or more Elden .eldenpack archives.")
+    parser.add_argument("source_dirs", nargs="+", type=Path, help="Plugin/theme/layout director(ies) containing manifest.json")
+    parser.add_argument("--out", type=Path, default=None, help="Output .eldenpack path (single mode) or dist directory (GitHub/multi mode)")
+    parser.add_argument("--download-url", default="", help="Optional HTTPS download URL for registry snippet (single mode)")
+    parser.add_argument("--github", metavar="OWNER/REPO", help="Generate GitHub release assets (supports single-plugin and multi-plugin repos)")
+    parser.add_argument("--tag", help="Release tag, must match vX.Y.Z (and equal v<manifest version> in single-plugin mode)")
+    parser.add_argument("--feed-name", default="", help="Optional display name for multi-plugin collection metadata")
+    parser.add_argument("--check-only", action="store_true", help="Validate manifest, payload, and GitHub naming rules without writing archives")
+    args = parser.parse_args(argv)
+
+    sources = [p.resolve() for p in args.source_dirs]
+    try:
+        validated = [(src, *validate_package_dir(src)) for src in sources]
+
+        if args.github:
+            if not GITHUB_REPO_RE.fullmatch(args.github):
+                raise PackValidationError(f"Invalid GitHub repository: {args.github!r}")
+            expected_prefix = "io.github." + args.github.lower().replace("/", ".")
+            if not args.tag or not re.fullmatch(r"^v[0-9]+\.[0-9]+\.[0-9]+$", args.tag):
+                raise PackValidationError("Use a vX.Y.Z tag (e.g. v1.0.0)")
+
+            single_exact = len(validated) == 1 and validated[0][1]["id"] == expected_prefix
+            dist_dir = args.out or Path("dist")
+            if single_exact:
+                src, manifest, files = validated[0]
+                version = manifest["version"]
+                if not SEMVER_RE.fullmatch(version) or args.tag != f"v{version}":
+                    raise PackValidationError("Use a vX.Y.Z tag matching manifest.version")
+                if args.check_only:
+                    print(f"OK (check-only): {manifest['id']} v{version} ({len(files)} files)")
+                    return 0
+                out_path = dist_dir / "plugin.eldenpack"
+                dl_url = f"https://github.com/{args.github}/releases/download/{args.tag}/plugin.eldenpack"
+                manifest, digest = build_eldenpack(src, out_path)
+                snippet = _make_snippet(manifest, dl_url, digest)
+                listing = out_path.with_name("elden-plugin.json")
+                listing.write_text(json.dumps(snippet, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                print(f"OK: packed {len(files)} files -> {out_path}")
+                print(f"SHA-256: {digest}")
+                print(json.dumps(snippet, ensure_ascii=False, indent=2))
+                return 0
+
+            # Multi-plugin collection repository (or single prefixed item in a collection repo)
+            seen_ids: set[str] = set()
+            seen_slugs: set[str] = set()
+            plan: list[tuple[Path, dict, list[Path], str]] = []
+            for src, manifest, files in validated:
+                pkg_id = manifest["id"]
+                version = manifest["version"]
+                if not SEMVER_RE.fullmatch(version):
+                    raise PackValidationError(f"Plugin {pkg_id} version must be X.Y.Z (got {version!r})")
+                if pkg_id == expected_prefix:
+                    slug = "plugin"
+                elif pkg_id.startswith(expected_prefix + "."):
+                    slug = pkg_id[len(expected_prefix) + 1:]
+                    if not SAFE_SLUG_RE.fullmatch(slug) or ".." in slug:
+                        raise PackValidationError(f"Invalid collection plugin slug in id: {pkg_id!r}")
+                else:
+                    if len(validated) == 1:
+                        raise PackValidationError(f"GitHub id must be {expected_prefix} (or {expected_prefix}.<slug> for a multi-plugin repo)")
+                    raise PackValidationError(f"GitHub collection id must start with {expected_prefix}. (got {pkg_id!r})")
+                if pkg_id in seen_ids:
+                    raise PackValidationError(f"Duplicate plugin id in collection: {pkg_id!r}")
+                if slug in seen_slugs:
+                    raise PackValidationError(f"Duplicate archive slug in collection: {slug!r}")
+                seen_ids.add(pkg_id)
+                seen_slugs.add(slug)
+                plan.append((src, manifest, files, slug))
+
+            if args.check_only:
+                for _, manifest, files, slug in plan:
+                    print(f"OK (check-only): {manifest['id']} v{manifest['version']} -> {slug}.eldenpack ({len(files)} files)")
+                return 0
+
+            items: list[dict] = []
+            for src, manifest, files, slug in plan:
+                archive_name = f"{slug}.eldenpack"
+                out_path = dist_dir / archive_name
+                dl_url = f"https://github.com/{args.github}/releases/download/{args.tag}/{archive_name}"
+                manifest, digest = build_eldenpack(src, out_path)
+                items.append(_make_snippet(manifest, dl_url, digest))
+                print(f"OK: packed {len(files)} files -> {out_path} (SHA-256: {digest})")
+
+            collection = {
+                "schema_version": 2,
+                "feed_name": args.feed_name.strip() or args.github,
+                "items": items,
+            }
+            listing = dist_dir / "elden-plugin.json"
+            listing.write_text(json.dumps(collection, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            print(json.dumps(collection, ensure_ascii=False, indent=2))
+            return 0
+
+        if len(validated) != 1:
+            raise PackValidationError("Passing multiple source_dirs requires --github OWNER/REPO --tag vX.Y.Z")
+        src, manifest, files = validated[0]
+        if args.check_only:
+            print(f"OK (check-only): {manifest['id']} v{manifest.get('version', '1.0.0')} ({len(files)} files)")
+            return 0
+        out_path = args.out or (Path.cwd() / f"{manifest['id']}-{manifest.get('version', '1.0.0')}.eldenpack")
+        manifest, digest = build_eldenpack(src, out_path)
+    except PackValidationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    snippet = _make_snippet(manifest, args.download_url or f"https://example.com/{out_path.name}", digest)
     print(f"OK: packed {len(files)} files -> {out_path}")
     print(f"SHA-256: {digest}")
     print(json.dumps(snippet, ensure_ascii=False, indent=2))
