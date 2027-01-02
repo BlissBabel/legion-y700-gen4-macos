@@ -1,0 +1,13 @@
+{
+  "api_version": 2,
+  "id": "org.elden.builtin.keyboard.layout.split_ipad",
+  "name": "iPad 分体全拼",
+  "version": "1.0.0",
+  "author": "Elden",
+  "description": "左右各有一个空格键，字母中排错开，逗号和句号放在右手边。",
+  "kind": "layout_pack",
+  "slot": "keyboard.layout",
+  "payload": "layout.json",
+  "entrypoint": null,
+  "capabilities": []
+}

@@ -254,21 +254,35 @@ private final class KeyClickAudio: KeyClickOutput {
 
 private final class KeyHaptics {
     var enabled = true
+    var config = HapticConfig()
     private let queue = DispatchQueue(label:"org.elden.keyboard.feedback",qos:.userInteractive)
     // Bound the queue during a stalled driver without dropping ordinary two-finger taps.
     private let slots = DispatchSemaphore(value: 10)
     private var nextPulse: TimeInterval = 0  // feedback queue only
+    private var lastTickTime: TimeInterval = 0  // main actor only
 
-    private func sendPulse() -> kern_return_t {
+    private func sendPulse(command: UInt32) -> kern_return_t {
         guard let match = IOServiceMatching("ErhaiButtons") else { return kIOReturnNotReady }
         let service = IOServiceGetMatchingService(kIOMainPortDefault, match)
         guard service != IO_OBJECT_NULL else { return kIOReturnNotReady }
         defer { IOObjectRelease(service) }
-        let request: NSDictionary = ["elden-haptic-pulse": NSNumber(value:2)]
+        let request: NSDictionary = ["elden-haptic-pulse": NSNumber(value: command)]
         return IORegistryEntrySetCFProperties(service, request)
     }
 
     func pulse() {
+        enqueue(config)
+    }
+
+    /// Subtle micro-tick for cursor trackpad steps (6ms crisp wave at ~42% gain, rate-limited >= 28ms).
+    func tick() {
+        let now = CACurrentMediaTime()
+        guard now - lastTickTime >= 0.028 else { return }
+        lastTickTime = now
+        enqueue(HapticConfig(mode: .crisp, intensity: config.intensity * 0.42, motor: config.motor))
+    }
+
+    private func enqueue(_ cfg: HapticConfig) {
         guard enabled, slots.wait(timeout: .now()) == .success else { return }
         let expires = Date().addingTimeInterval(0.40)
         queue.async { [self] in
@@ -285,15 +299,16 @@ private final class KeyHaptics {
                 timer.cancel()
             }
             guard Date() < expires else { return }
-            var result = sendPulse()
+            let cmd = cfg.packedCommand
+            var result = sendPulse(command: cmd)
             // NotReady means neither motor started. Never replay a partial I/O failure.
             if result == kIOReturnNotReady {
                 Thread.sleep(forTimeInterval: 0.035)
                 guard Date() < expires else { return }
-                result = sendPulse()
+                result = sendPulse(command: cmd)
             }
-            // Preset 2 lasts 12 ms. The next GO stops the previous waveform.
-            nextPulse = CACurrentMediaTime() + 0.012
+            // Wait for the selected SRAM waveform duration (6 / 12 / 18 ms). The next GO stops the previous waveform.
+            nextPulse = CACurrentMediaTime() + cfg.duration
             if result != KERN_SUCCESS {
                 NSLog("[EldenKeyboard] haptic request failed 0x%08x", result)
             }
@@ -915,6 +930,11 @@ private final class KeyCalloutPopup {
         panel.orderFrontRegardless()
     }
 
+    func setAppearance(_ appearance: NSAppearance?) {
+        panel.appearance = appearance
+        bubble.needsDisplay = true
+    }
+
     func hideNow() {
         panel.orderOut(nil)
     }
@@ -1084,10 +1104,18 @@ private final class FullKeyboardCanvasView: NSView {
     let sound = KeyClickPlayer(output: KeyClickAudio())
     private let haptics = KeyHaptics()
 
+    func setCalloutAppearance(_ appearance: NSAppearance?) {
+        callout.setAppearance(appearance)
+    }
+
     func previewHaptics() { haptics.pulse() }
     var hapticEnabled: Bool {
         get { haptics.enabled }
         set { haptics.enabled = newValue }
+    }
+    var hapticConfig: HapticConfig {
+        get { haptics.config }
+        set { haptics.config = newValue }
     }
     private let callout = KeyCalloutPopup()
 
@@ -1103,6 +1131,11 @@ private final class FullKeyboardCanvasView: NSView {
     }
 
     private var activeSlots: [Int: ActiveTouchSlot] = [:]
+    private var spaceTrackpadToken: Int? = nil
+    private var trackpadSelectTokens: Set<Int> = []
+    private var trackpadEngine = SpaceTrackpadEngine()
+    private var isSpaceTrackpadActive: Bool { spaceTrackpadToken != nil }
+    private var isTrackpadSelecting: Bool { !trackpadSelectTokens.isEmpty }
     private var releaseFlashKeyIds: Set<String> = []
     private var keyRects: [(KeyDef, CGRect)] = []
     private var layoutRows = [[KeyDef]]()
@@ -1164,6 +1197,7 @@ private final class FullKeyboardCanvasView: NSView {
     required init?(coder: NSCoder) { fatalError("unused") }
 
     deinit {
+        DistributedNotificationCenter.default().removeObserver(self)
         if let m = flagsMonitor { NSEvent.removeMonitor(m) }
         if let lm = localFlagsMonitor { NSEvent.removeMonitor(lm) }
     }
@@ -1270,6 +1304,10 @@ private final class FullKeyboardCanvasView: NSView {
         }
         if layoutRows.isEmpty { layoutRows = rows() }
         let rows = layoutRows
+        if model.usesIPadSplit {
+            layoutIPadSplit(rows, rightBounds: other)
+            return
+        }
         let gap: CGFloat = 6
         for (r,row) in rows.enumerated() {
             let split = (row.count+1)/2
@@ -1287,6 +1325,41 @@ private final class FullKeyboardCanvasView: NSView {
                     keyRects.append((key,CGRect(x:x.rounded(), y:y, width:(x+w).rounded()-x.rounded(), height:rh)))
                     x += w+gap
                 }
+            }
+        }
+    }
+
+    private func layoutIPadSplit(_ rows: [[KeyDef]], rightBounds: CGRect) {
+        let gapX: CGFloat = 5
+        let gapY: CGFloat = 6
+        let hasNumberRow = rows.count == 5
+        let homeRow = hasNumberRow ? 2 : 1
+        let totalWeight = CGFloat(rows.count) - (hasNumberRow ? 0.22 : 0)
+        for right in [false, true] {
+            let origin = right ? rightOffset : .zero
+            let area = (right ? rightBounds : bounds).insetBy(dx: 8, dy: 6)
+            let keyWidth = floor((area.width - gapX * 4) / 5)
+            let usableHeight = area.height - gapY * CGFloat(rows.count - 1)
+            var y = origin.y + area.minY
+            for (index, row) in rows.enumerated() {
+                let weight: CGFloat = hasNumberRow && index == 0 ? 0.78 : 1
+                let height = index == rows.count - 1
+                    ? origin.y + area.maxY - y : floor(usableHeight * weight / totalWeight)
+                let split = (row.count + 1) / 2
+                let keys = right ? row[split...] : row[..<split]
+                let inset = index == homeRow ? floor(keyWidth * (right ? 0.22 : 0.20)) : 0
+                let width = index == homeRow && right
+                    ? keyWidth * 4 + gapX * 3 : area.width - inset
+                let usableWidth = width - gapX * CGFloat(keys.count - 1)
+                let total = keys.reduce(CGFloat.zero) { $0 + $1.weight }
+                var x = origin.x + area.minX + inset
+                for key in keys {
+                    let end = x + usableWidth * key.weight / total
+                    let rect = CGRect(x: x.rounded(), y: y, width: end.rounded() - x.rounded(), height: height)
+                    keyRects.append((key, rect))
+                    x = end + gapX
+                }
+                y += height + gapY
             }
         }
     }
@@ -1619,6 +1692,9 @@ private final class FullKeyboardCanvasView: NSView {
             }
             injector?.tapKey(vk, flags: finalFlags)
             clearOneShotStickyModifiers()
+            if finalFlags.isEmpty && (vk == CGKeyCode(kVK_Return) || vk == CGKeyCode(kVK_ANSI_KeypadEnter)) {
+                external?("回车")
+            }
 
         case .combo(let vk, let presetFlags):
             injector?.tapKey(vk, flags: presetFlags.union(flags))
@@ -1669,15 +1745,89 @@ private final class FullKeyboardCanvasView: NSView {
         return model.prefs.shortcuts.first(where: { $0.id == id })
     }
 
+    private func canUseTouchSpaceTrackpad() -> Bool {
+        model.board == .touch && !model.prefs.split && model.panel.isEmpty
+            && model.activeCustomLayout == nil
+            && model.prefs.spaceCursor && model.prefs.effectiveSpaceTrackpad2D
+            && model.raw.isEmpty && !model.secure
+    }
+
+    private func activateSpaceTrackpad(_ slot: ActiveTouchSlot, at point: CGPoint) {
+        guard !slot.scrubbing else { return }
+        slot.stopRepeat()
+        slot.scrubbing = true
+        markHeldModifiersAsChordUsed()
+        spaceTrackpadToken = slot.token
+        trackpadSelectTokens.removeAll()
+        // Reconcile pre-existing non-owner contacts so hidden keys cannot fire or repeat:
+        // preserve held modifiers, retire ordinary key slots, and transfer them to selection.
+        for (otherToken, otherSlot) in Array(activeSlots) where otherToken != slot.token {
+            if let key = otherSlot.key, case .modifier = key.action {
+                otherSlot.cancelHold()
+                continue
+            }
+            if let ownerID = otherSlot.holdShortcutOwner {
+                otherSlot.holdShortcutOwner = nil
+                if model.shortcutPress.owner == .gesture(ownerID) {
+                    model.shortcutPress.stop()
+                }
+            }
+            if otherSlot.holdReady { callout.hideNow() }
+            if otherSlot.gliding { clearTrail() }
+            otherSlot.stopRepeat()
+            activeSlots.removeValue(forKey: otherToken)
+            trackpadSelectTokens.insert(otherToken)
+        }
+        trackpadEngine.begin(at: point, time: CACurrentMediaTime())
+        haptics.pulse()
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let t = CATransition()
+            t.type = .fade
+            t.duration = 0.13
+            layer?.add(t, forKey: "trackpad")
+        }
+        redraw()
+    }
+
+    private func deactivateSpaceTrackpad(animated: Bool = true) {
+        guard spaceTrackpadToken != nil || !trackpadSelectTokens.isEmpty else { return }
+        spaceTrackpadToken = nil
+        trackpadSelectTokens.removeAll()
+        trackpadEngine.reset()
+        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let t = CATransition()
+            t.type = .fade
+            t.duration = 0.13
+            layer?.add(t, forKey: "trackpad")
+        }
+        redraw()
+    }
+
     private func startPress(token: Int) {
         guard let slot = activeSlots[token] else { return }
         slot.stopRepeat()
         guard let key = slot.key else { return }
         if case .modifier = key.action {
-            for other in activeSlots.values {
+            // Modifiers suppress alternate characters, but can be held while Space arms the trackpad.
+            for other in activeSlots.values where other.key?.hold != nil {
                 if other.holdReady { callout.hideNow() }
                 other.cancelHold()
             }
+        }
+        if key.id == "space" && slot.origin == "space" && canUseTouchSpaceTrackpad() {
+            // Optional iOS-style long-press on Spacebar transforms the Touch layout into a 2D cursor trackpad.
+            let timer = Timer(timeInterval: 0.26, repeats: false) { [weak self, weak slot] timer in
+                MainActor.assumeIsolated {
+                    guard let self, let slot, self.activeSlots[slot.token] === slot,
+                          slot.holdTimer === timer, !slot.scrubbing,
+                          self.canUseTouchSpaceTrackpad() else { return }
+                    let pt = slot.path.last ?? CGPoint(x: slot.rect.midX, y: slot.rect.midY)
+                    self.activateSpaceTrackpad(slot, at: pt)
+                }
+            }
+            slot.holdTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+            return
         }
         if !key.repeatable || (key.id == "space" && !model.raw.isEmpty) {
             armHold(slot, key: key)
@@ -1707,6 +1857,12 @@ private final class FullKeyboardCanvasView: NSView {
     private func pointerDown(token: Int, point: CGPoint) {
         model.shortcutPress.stop()
         if model.strip != .normal { model.strip = .normal }
+        if isSpaceTrackpadActive && token != spaceTrackpadToken {
+            trackpadSelectTokens.insert(token)
+            haptics.tick()
+            redraw()
+            return
+        }
         if let prev = activeSlots.removeValue(forKey: token) {
             prev.stopRepeat()
             invalidateKey(prev.key,prev.rect)
@@ -1736,6 +1892,7 @@ private final class FullKeyboardCanvasView: NSView {
     }
 
     private func pointerMoved(token: Int, point: CGPoint) {
+        if trackpadSelectTokens.contains(token) { return }
         guard let slot = activeSlots[token] else { return }
         if let ownerID = slot.holdShortcutOwner {
             if !slot.rect.insetBy(dx: -24, dy: -24).contains(point) {
@@ -1770,6 +1927,10 @@ private final class FullKeyboardCanvasView: NSView {
     }
 
     private func pointerUp(token: Int, point: CGPoint, cancelled: Bool) {
+        if trackpadSelectTokens.remove(token) != nil {
+            redraw()
+            return
+        }
         guard let slot = activeSlots.removeValue(forKey: token) else { return }
         let held = slot.holdReady && effectiveFlags().isEmpty
         if slot.holdReady { callout.hideNow() }
@@ -1803,7 +1964,11 @@ private final class FullKeyboardCanvasView: NSView {
             if !cancelled && effectiveFlags().isEmpty { finishGlide(slot,point:point) }
             return
         }
-        if slot.scrubbing { clearOneShotStickyModifiers(); return }
+        if slot.scrubbing {
+            if token == spaceTrackpadToken { deactivateSpaceTrackpad(animated: !cancelled) }
+            clearOneShotStickyModifiers()
+            return
+        }
         guard !cancelled, let key = slot.key,
               !held || slot.rect.insetBy(dx: -2, dy: -2).contains(point) else {
             return
@@ -1876,6 +2041,10 @@ private final class FullKeyboardCanvasView: NSView {
     func drawKeys(_ dirtyRect: NSRect) {
         if keyRects.isEmpty { recomputeRects() }
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if isSpaceTrackpadActive {
+            drawSpaceTrackpad(in: dirtyRect, isDark: isDark)
+            return
+        }
         let shiftActive = isShiftEffective()
         let heldMods = heldModifiers()
         let heldIds = Set(activeSlots.values.compactMap { $0.holdReady ? $0.key?.id : nil })
@@ -1898,7 +2067,7 @@ private final class FullKeyboardCanvasView: NSView {
             let palette = activeTheme.palette(isDark: isDark)
             let drawRect = pressed ? rect.insetBy(dx: 1.0, dy: 1.0) : rect
             let baseRadius = model.prefs.split
-                ? max(activeTheme.clampedKeyCornerRadius, 12.0)
+                ? max(activeTheme.clampedKeyCornerRadius, activeTheme.usesSplitGlassContainer ? 9.5 : 12.0)
                 : (model.usesTouchSize ? max(activeTheme.clampedKeyCornerRadius, 9.5) : activeTheme.clampedKeyCornerRadius)
             let radius: CGFloat = min(baseRadius, drawRect.height * 0.24)
             let path = NSBezierPath(roundedRect: drawRect, xRadius: radius, yRadius: radius)
@@ -1934,7 +2103,7 @@ private final class FullKeyboardCanvasView: NSView {
                 }
             }
             if bg != .clear {
-                let base = (model.prefs.split && activeTheme.material == .glass) ? bg.withAlphaComponent(1) : bg
+                let base = (model.prefs.split && activeTheme.material == .glass && !activeTheme.usesSplitGlassContainer) ? bg.withAlphaComponent(1) : bg
                 (pressed || modHeld || sticky != .off ? bg : base).setFill()
                 path.fill()
             }
@@ -2083,6 +2252,76 @@ private final class FullKeyboardCanvasView: NSView {
                 NSBezierPath(ovalIn: dotRect).fill()
             }
         }
+    }
+
+    private func drawSpaceTrackpad(in dirtyRect: NSRect, isDark: Bool) {
+        var padBounds = CGRect.null
+        for (key, rect) in keyRects {
+            if key.style == .chin { continue }
+            padBounds = padBounds.union(rect)
+            guard rect.intersects(dirtyRect) else { continue }
+            let radius: CGFloat = min(9.5, rect.height * 0.22)
+            let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+            let fill = isDark ? NSColor(white: 0.25, alpha: 0.26) : NSColor(white: 0.96, alpha: 0.34)
+            fill.setFill()
+            path.fill()
+            let stroke = isDark ? NSColor.white.withAlphaComponent(0.06) : NSColor.black.withAlphaComponent(0.05)
+            stroke.setStroke()
+            path.lineWidth = 0.5
+            path.stroke()
+        }
+
+        let area = padBounds.isNull ? bounds.insetBy(dx: 8, dy: 8) : padBounds.insetBy(dx: -1, dy: -1)
+        let areaPath = NSBezierPath(roundedRect: area, xRadius: 12, yRadius: 12)
+        let selecting = isTrackpadSelecting
+        let tint: NSColor = selecting
+            ? NSColor.controlAccentColor.withAlphaComponent(isDark ? 0.14 : 0.10)
+            : (isDark ? NSColor(white: 0.18, alpha: 0.22) : NSColor(white: 0.98, alpha: 0.25))
+        tint.setFill()
+        areaPath.fill()
+        let border: NSColor = selecting
+            ? NSColor.controlAccentColor.withAlphaComponent(0.75)
+            : (isDark ? NSColor.white.withAlphaComponent(0.16) : NSColor.black.withAlphaComponent(0.12))
+        border.setStroke()
+        areaPath.lineWidth = selecting ? 1.5 : 0.8
+        areaPath.stroke()
+
+        let caption = selecting ? "扩选文本中" : "光标触控板 · 双指按住扩选"
+        let fg = selecting
+            ? NSColor.controlAccentColor
+            : (isDark ? NSColor.white.withAlphaComponent(0.62) : NSColor.black.withAlphaComponent(0.52))
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: fg,
+        ]
+        let sz = (caption as NSString).size(withAttributes: attrs)
+        let pillW = sz.width + 24
+        let pillH: CGFloat = 24
+        let pillRect = CGRect(x: area.midX - pillW / 2, y: area.minY + 12, width: pillW, height: pillH)
+        let pillBg = selecting
+            ? NSColor.controlAccentColor.withAlphaComponent(0.14)
+            : (isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.05))
+        pillBg.setFill()
+        NSBezierPath(roundedRect: pillRect, xRadius: pillH / 2, yRadius: pillH / 2).fill()
+        (caption as NSString).draw(
+            at: NSPoint(x: pillRect.midX - sz.width / 2, y: pillRect.midY - sz.height / 2),
+            withAttributes: attrs
+        )
+
+        let p = CGPoint(
+            x: max(area.minX + 18, min(area.maxX - 18, trackpadEngine.filteredPoint.x)),
+            y: max(area.minY + 18, min(area.maxY - 18, trackpadEngine.filteredPoint.y))
+        )
+        let haloRect = CGRect(x: p.x - 20, y: p.y - 20, width: 40, height: 40)
+        NSColor.controlAccentColor.withAlphaComponent(selecting ? 0.24 : 0.14).setFill()
+        NSBezierPath(ovalIn: haloRect).fill()
+        NSColor.controlAccentColor.withAlphaComponent(selecting ? 0.72 : 0.42).setStroke()
+        let ring = NSBezierPath(ovalIn: haloRect.insetBy(dx: 0.75, dy: 0.75))
+        ring.lineWidth = 1.2
+        ring.stroke()
+        let coreRect = CGRect(x: p.x - 4.5, y: p.y - 4.5, width: 9, height: 9)
+        NSColor.controlAccentColor.withAlphaComponent(0.92).setFill()
+        NSBezierPath(ovalIn: coreRect).fill()
     }
 
     func cleanup() {
@@ -2368,6 +2607,26 @@ private extension FullKeyboardCanvasView {
                     bottomRow,
                 ]
             }
+            if model.usesIPadSplit {
+                let splitSpace = KeyDef("space", "空格", w: 2.15, action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true)
+                let splitShift = KeyDef("lshift", symbol: "shift", activeSymbol: "shift.fill", w: 1.15, action: .modifier(.shift), style: .function)
+                let splitComma = KeyDef("comma", ",", shift: "<", hold: HoldKey("?", kVK_ANSI_Slash, .maskShift),
+                                        w: 0.90, action: .vk(CGKeyCode(kVK_ANSI_Comma)))
+                let splitDot = KeyDef("dot", ".", shift: ">", hold: HoldKey("!", kVK_ANSI_1, .maskShift),
+                                      w: 0.90, action: .vk(CGKeyCode(kVK_ANSI_Period)))
+                let splitBackspace = KeyDef("bs", symbol: "delete.left", w: 1.30, action: .vk(CGKeyCode(kVK_Delete)), style: .function, repeat: true)
+                let splitGlobe = KeyDef("globe", symbol: "globe", w: 0.95, action: .globe, style: .function)
+                let splitEnter = KeyDef("ret", symbol: "return", w: 1.35, action: .vk(CGKeyCode(kVK_Return)), style: .accent)
+                let splitNum = KeyDef("123", "123", w: 1.05, action: .tool("123"), style: .function)
+                let splitSym = KeyDef("符号", "符号", w: 1.05, action: .tool("符号"), style: .function)
+                let letters: [[KeyDef]] = [
+                    Array(base[2][1...10]),
+                    Array(base[3][1...9]),
+                    [splitShift] + Array(base[4][1...7]) + [splitComma, splitDot, splitBackspace],
+                    [splitNum, splitSym, splitSpace, splitSpace, splitGlobe, splitEnter],
+                ]
+                return (model.prefs.numberRow ? [Array(base[1][1...10])] : []) + letters
+            }
             let space = KeyDef("space", "空格", w: 2.0, action: .vk(CGKeyCode(kVK_Space)), style: .space, repeat: true)
             let shift = KeyDef("lshift", symbol: "shift", activeSymbol: "shift.fill", w: 1.0, action: .modifier(.shift), style: .function)
             let backspace = KeyDef("bs", symbol: "delete.left", w: 1.0, action: .vk(CGKeyCode(kVK_Delete)), style: .function, repeat: true)
@@ -2452,6 +2711,7 @@ private extension FullKeyboardCanvasView {
     }
 
     func switchPage(symbolSlide direction: Int = 0) {
+        deactivateSpaceTrackpad(animated: false)
         if activeSlots.values.contains(where: { $0.holdShortcutOwner != nil }) {
             model.shortcutPress.stop()
         }
@@ -2550,6 +2810,7 @@ private extension FullKeyboardCanvasView {
                 cycleSource()
             case "声音": model.prefs.sounds.toggle()
             case "振动": model.prefs.haptics.toggle()
+            case "试震": haptics.pulse()
             case "自动弹": model.prefs.auto.toggle()
             case "原生中文": model.prefs.builtinPinyin = !model.prefs.usesBuiltinPinyin
             case "数字行": model.prefs.numberRow.toggle()
@@ -2736,6 +2997,28 @@ private extension FullKeyboardCanvasView {
             callout.hideNow()
             return true
         }
+        if slot.origin == "space" && canUseTouchSpaceTrackpad() {
+            slot.path = [first, point]
+            if !slot.scrubbing {
+                if hypot(point.x - first.x, point.y - first.y) >= 14.0 {
+                    activateSpaceTrackpad(slot, at: point)
+                }
+                return true
+            }
+            let (dx, dy) = trackpadEngine.update(to: point, time: CACurrentMediaTime())
+            let flags = effectiveFlags().union(isTrackpadSelecting ? .maskShift : [])
+            if dx != 0 {
+                let code = CGKeyCode(dx > 0 ? kVK_RightArrow : kVK_LeftArrow)
+                for _ in 0..<abs(dx) { injector?.tapKey(code, flags: flags) }
+            }
+            if dy != 0 {
+                let code = CGKeyCode(dy > 0 ? kVK_DownArrow : kVK_UpArrow)
+                for _ in 0..<abs(dy) { injector?.tapKey(code, flags: flags) }
+            }
+            if dx != 0 || dy != 0 { haptics.tick() }
+            redraw()
+            return true
+        }
         if slot.origin == "space" && model.prefs.spaceCursor && model.raw.isEmpty && !model.secure {
             let steps = Int((point.x - first.x) / 15)
             if steps != 0 || slot.scrubbing {
@@ -2825,6 +3108,12 @@ private final class KeyboardContentView: NSView {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let radius = themeSpec.clampedPanelCornerRadius
         if split {
+            if themeSpec.usesSplitGlassContainer {
+                guard nine else { return }
+                NSColor.controlBackgroundColor.withAlphaComponent(0.90).setFill()
+                NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+                return
+            }
             guard themeSpec.material != .glass else { return }
             let palette = themeSpec.palette(isDark: isDark)
             let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
@@ -3005,8 +3294,15 @@ private final class KeyboardGrip: NSView {
             arc.stroke()
             return
         }
-        let r = bounds.insetBy(dx: dragging ? 9 : 14, dy: 10)
-        let pill = NSBezierPath(roundedRect: r, xRadius: 5, yRadius: 5)
+        let insetX: CGFloat = dragging ? 9 : 14
+        let pillH = max(4.0, min(10.0, floor(bounds.height * 0.34)))
+        let r = CGRect(
+            x: bounds.minX + insetX,
+            y: round(bounds.midY - pillH / 2),
+            width: max(20, bounds.width - insetX * 2),
+            height: pillH
+        )
+        let pill = NSBezierPath(roundedRect: r, xRadius: pillH / 2, yRadius: pillH / 2)
         NSColor(white: 0.12, alpha: dragging ? 0.98 : 0.78).setFill()
         pill.fill()
         NSColor.white.withAlphaComponent(0.78).setStroke()
@@ -3126,12 +3422,42 @@ private func loadLexicon(for cv: FullKeyboardCanvasView) {
     }
 }
 
+private func eldenAxObserverCallback(
+    _ observer: AXObserver,
+    _ element: AXUIElement,
+    _ notification: CFString,
+    _ refcon: UnsafeMutableRawPointer?
+) {
+    guard let refcon else { return }
+    let delegate = Unmanaged<EldenKeyboardAppDelegate>.fromOpaque(refcon).takeUnretainedValue()
+    let name = notification as String
+    Task { @MainActor [weak delegate] in
+        delegate?.handleAccessibilityNotification(name)
+    }
+}
+
+private func eldenHidKeyboardCallback(
+    _ context: UnsafeMutableRawPointer?,
+    _ result: IOReturn,
+    _ sender: UnsafeMutableRawPointer?,
+    _ device: IOHIDDevice
+) {
+    guard let context else { return }
+    let delegate = Unmanaged<EldenKeyboardAppDelegate>.fromOpaque(context).takeUnretainedValue()
+    Task { @MainActor [weak delegate] in
+        delegate?.handleKeyboardDeviceChanged()
+    }
+}
+
 @main
 @MainActor
 final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private var hasStarted = false
+    private var instanceLock: SingleInstanceLock?
     private var panel: FloatingKeyboardPanel!
     private var activeThemeMaterial: KeyboardSurfaceMaterial?
     private var rightPanel: FloatingKeyboardPanel?
+    private var rightContent: KeyboardContentView?
     private var handles = [(wing: FloatingKeyboardPanel, bar: FloatingKeyboardPanel)]()
     private var gripPanel: FloatingKeyboardPanel!
     private var corners = [KeyboardGrip]()
@@ -3144,21 +3470,62 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private var settings: NSWindow?
     private var lastEditor: AXUIElement?
     private var shortcutPress: ShortcutPress { model.shortcutPress }
+    private lazy var systemDictation: SystemDictationController = {
+        let backend = LiveSystemDictationBackend(focusSampler: { [weak self] pid, bundleURL in
+            self?.sampleDictationFocus(pid: pid, bundleURL: bundleURL) ?? .unavailable
+        })
+        let controller = SystemDictationController(backend: backend)
+        controller.onStateChanged = { [weak self] state in
+            self?.model.systemDictationActive = state.isActive
+        }
+        controller.onNotice = { [weak self] text in
+            self?.shortcutNotice(text, duration: .seconds(3.5))
+        }
+        return controller
+    }()
+
+    // Reuse a local copy of the delegate's already-warmed FocusProbe and pass auto: false so Spotlight
+    // never hijacks focus to an underlying app PID and self.probe is never overwritten on main.
+    private func sampleDictationFocus(pid: pid_t, bundleURL: URL?) -> InputFocus<AXUIElement> {
+        guard AXIsProcessTrusted(), pid != getpid() else { return .unavailable }
+        var localProbe = target?.processIdentifier == pid ? probe : FocusProbe()
+        return localProbe.sample(pid, bundle: bundleURL, auto: false, prepareWeb: true)
+    }
+
+    /// Fire-and-forget stop when hiding the keyboard / changing voice engine; the controller
+    /// keeps its state truthful if every stop path fails.
+    private func cancelSystemDictationIfSafe(frontmostPID: pid_t? = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                                             modelSecure: Bool? = nil) {
+        let controller = systemDictation
+        let secure = modelSecure ?? model.secure
+        guard controller.isActive else {
+            controller.cancelPendingStart(stopIfStillFocused: secure ? nil : frontmostPID)
+            return
+        }
+        Task { @MainActor in
+            await controller.cancelIfActive(stopIfSafe: true, frontmostPID: frontmostPID, modelSecure: secure)
+        }
+    }
+
     private var noticeTask: Task<Void, Never>?
 
-    private func shortcutNotice(_ text: String) {
+    private func shortcutNotice(_ text: String, duration: Duration = .seconds(2)) {
         noticeTask?.cancel()
         model.shortcutNotice = text
         noticeTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.sleep(for: duration)
             if !Task.isCancelled { self?.model.shortcutNotice = nil }
         }
     }
 
     private func runShortcut(_ item: Shortcut, owner: ShortcutPress.Owner?) {
-        guard !model.secure, model.raw.isEmpty, let code = model.keys[item.key] else { return }
+        guard !model.secure, model.raw.isEmpty else { return }
         if model.previewText != nil {
-            shortcutNotice((item.isVoice ? "仅预览 " : "试打 ") + item.description)
+            if item.isVoice && model.prefs.resolvedVoiceEngine == .systemDictation {
+                shortcutNotice("仅预览 系统听写")
+            } else {
+                shortcutNotice((item.isVoice ? "仅预览 " : "试打 ") + item.description)
+            }
             return
         }
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return }
@@ -3173,25 +3540,42 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             shortcutNotice("已触发语音插件")
             return
         }
-        if item.isVoice && model.prefs.localVoice == true, let owner {
-            shortcutPress.speech.changed = { [weak self] state in
+        if item.isVoice && model.prefs.resolvedVoiceEngine == .systemDictation {
+            shortcutPress.stop()
+            let pid = app.processIdentifier
+            let bundle = app.bundleURL
+            let controller = systemDictation
+            Task { @MainActor [weak self] in
+                guard let self, self.panel.isVisible, !self.sleeping, !self.screenLocked,
+                      self.model.prefs.resolvedVoiceEngine == .systemDictation,
+                      NSWorkspace.shared.frontmostApplication == app else { return }
+                _ = await controller.toggle(
+                    frontmostPID: pid,
+                    frontmostBundleURL: bundle,
+                    modelSecure: self.model.secure
+                )
+            }
+            return
+        }
+        if item.isVoice && model.prefs.resolvedVoiceEngine == .tinyASR, let owner {
+            shortcutPress.beginSpeech(owner: owner, language: model.prefs.speechLanguage ?? "auto", valid: { [weak self] in
+                guard let self else { return false }
+                return panel.isVisible && !sleeping && !screenLocked && !model.secure && model.raw.isEmpty
+                    && model.prefs.resolvedVoiceEngine == .tinyASR && NSWorkspace.shared.frontmostApplication == app
+            }, stateChanged: { [weak self] state in
                 guard let self else { return }
                 noticeTask?.cancel()
                 switch state {
                 case .idle: model.shortcutNotice = nil
                 case .waiting: model.shortcutNotice = "请按住"
-                case .listening: model.shortcutNotice = "正在录音 · 松开识别"
+                case .listening: model.shortcutNotice = "本机录音中，松开识别"
                 case .recognizing: model.shortcutNotice = "本机识别中…"
-                case .failed(let text): shortcutNotice(text)
+                case .failed(let text): shortcutNotice(SpeechFailure.shortNotice(for: text), duration: .seconds(4))
                 }
-            }
-            shortcutPress.beginSpeech(owner: owner, language: model.prefs.speechLanguage ?? "auto") { [weak self] in
-                guard let self else { return false }
-                return panel.isVisible && !sleeping && !screenLocked && !model.secure && model.raw.isEmpty
-                    && model.prefs.localVoice == true && NSWorkspace.shared.frontmostApplication == app
-            }
+            })
             return
         }
+        guard let code = model.keys[item.key] else { return }
         let voiceTarget = item.isVoice ? SpeechTarget() : nil
         if item.isVoice && !AXIsProcessTrusted() { shortcutNotice("请开启系统与App保护覆盖"); return }
         if voiceTarget?.valid() == false {
@@ -3204,7 +3588,19 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                   NSWorkspace.shared.frontmostApplication == app else { return false }
             return voiceTarget?.valid() != false
         }, current: { InputSourceHelper.current().id }, select: DoubaoVoice.select,
-           press: { KeyInjector.shortcut(code, flags: item.flags, hold: item.isHold) },
+           press: { [weak self] in
+               guard let out = KeyInjector.shortcut(code, flags: item.flags, hold: item.isHold) else { return nil }
+               guard item.isVoice && item.isHold, let self else { return out }
+               let label = "豆包语音（按住 \(item.description)）"
+               noticeTask?.cancel()
+               model.shortcutNotice = label
+               return ShortcutPress.Output(refresh: out.refresh, release: { [weak self] in
+                   out.release()
+                   if self?.model.shortcutNotice == label {
+                       self?.model.shortcutNotice = nil
+                   }
+               })
+           },
            message: { [weak self] in self?.shortcutNotice($0) })
     }
 
@@ -3231,7 +3627,9 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
         configuration.activates = false
-        configuration.arguments = CommandLine.arguments.filter { ["--input-status", "--background"].contains($0) }
+        configuration.arguments =
+            CommandLine.arguments.filter { ["--input-status", "--background"].contains($0) }
+            + [SingleInstancePolicy.replacePidFlag, String(getpid())]
         NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { [weak self] app, error in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -3244,6 +3642,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                     else { alert.runModal() }
                     return
                 }
+                self.instanceLock?.release()
+                self.instanceLock = nil
                 NSApp.terminate(nil)
             }
         }
@@ -3287,13 +3687,35 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             }
         }
         NSApp.unhide(nil)
+        // macOS 14+ cooperative activation ignores NSApp.activate() from a background
+        // .accessory helper (like elden-kbd-worker), which would open a .normal window
+        // behind the frontmost app. Elevate to .floating until the user interacts with
+        // Settings (becoming active) or switches to another app; .floating stays strictly
+        // below the keyboard's assistiveTechHighWindow level.
+        settings.level = NSApp.isActive ? .normal : .floating
         NSApp.activate()
-        settings.makeKeyAndOrderFront(nil)
+        NSRunningApplication.current.activate(options: .activateAllWindows)
         settings.orderFrontRegardless()
+        settings.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.async { [weak settings] in
+            guard let settings, settings.isVisible else { return }
+            NSApp.activate()
+            settings.orderFrontRegardless()
+            settings.makeKeyAndOrderFront(nil)
+            if NSApp.isActive { settings.level = .normal }
+        }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === settings,
+              NSApp.isActive, window.level != .normal else { return }
+        window.level = .normal
     }
 
     func windowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow, window === settings, model.previewText != nil else { return }
+        guard let window = notification.object as? NSWindow, window === settings else { return }
+        window.level = .normal
+        guard model.previewText != nil else { return }
         showPanel()
         canvas.performTool("快捷键")
     }
@@ -3387,15 +3809,40 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             let hideLock = lockPanel.externalConnected(locked: screenLocked)
             if hideAuto || hideLock { hidePanel() }
         }
+        updateFocusTimer()
+        if !connected && autoEnabled && !sleeping && !screenLocked {
+            scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce)
+        }
         NSLog("[EldenKeyboard] External keyboard connected=%d", connected ? 1 : 0)
     }
+
+    func handleKeyboardDeviceChanged() {
+        guard hasStarted else { return }
+        refreshKeyboards()
+    }
+
     private var focus = FocusPolicy<AXUIElement>()
     private var focusTimer: Timer?
+    private var focusTimerInterval: TimeInterval?
+    private var pendingFocusWork: DispatchWorkItem?
+    private var focusScheduleGen = 0
+    private var axObserver: AXObserver?
+    private var axObserverElement: AXUIElement?
+    private var axObserverPid: pid_t = 0
+    private var axObserverNotifications = [String]()
+    private var axObserverRetry = ObserverRetryGate()
+    private var appearanceTimer: Timer?
     private var clickMonitor: Any?
+    private var directTouchMonitor: Any?
+    private var caretObserver: AXObserver?
+    private var caretObserverTarget: (pid: pid_t, element: AXUIElement)?
     private var editorTap = EditorTap()
+    private var reopenTap = ReopenTap()
+    private var directReopenTap = ReopenTap()
     private var pendingClickFollowUp: DispatchWorkItem?
     private var retap = RetapTracker<AXUIElement>()
     private var checking = false
+    private var pendingFocusRecheck = false
     private var epoch = 0
     private var target: NSRunningApplication?
     private var probe = FocusProbe()
@@ -3403,11 +3850,6 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private var displayAsleep = false
     private var sessionInactive = false
     private var sleeping: Bool { displayAsleep || sessionInactive }
-
-    private func cgPoint(fromAppKit pt: NSPoint) -> CGPoint {
-        let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? NSScreen.main?.frame.maxY ?? 0
-        return CGPoint(x: pt.x, y: primaryMaxY - pt.y)
-    }
 
     private func isPointInsideOwnPanels(_ appKitPoint: NSPoint) -> Bool {
         if let p = panel, p.isVisible && p.frame.contains(appKitPoint) { return true }
@@ -3419,11 +3861,77 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         return false
     }
 
+    private func removeCaretObserver() {
+        if let obs = caretObserver {
+            if let target = caretObserverTarget {
+                AXObserverRemoveNotification(obs, target.element, kAXSelectedTextChangedNotification as CFString)
+            }
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+            caretObserver = nil
+        }
+        caretObserverTarget = nil
+    }
+
+    private func installCaretObserver(pid: pid_t, element: AXUIElement) {
+        if let current = caretObserverTarget, current.pid == pid, current.element == element { return }
+        removeCaretObserver()
+        var obs: AXObserver?
+        let cb: AXObserverCallback = { _, _, _, refcon in
+            guard let refcon else { return }
+            let delegate = Unmanaged<EldenKeyboardAppDelegate>.fromOpaque(refcon).takeUnretainedValue()
+            MainActor.assumeIsolated {
+                delegate.handleDismissedCaretChanged()
+            }
+        }
+        guard AXObserverCreate(pid, cb, &obs) == .success, let obs else { return }
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let err = AXObserverAddNotification(obs, element, kAXSelectedTextChangedNotification as CFString, refcon)
+        guard err == .success || err == .notificationAlreadyRegistered else { return }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+        caretObserver = obs
+        caretObserverTarget = (pid, element)
+    }
+
+    private func handleDismissedCaretChanged() {
+        guard !sleeping, !screenLocked, autoEnabled, !externalConnected,
+              !panel.isVisible, let editor = lastEditor, focus.isDismissed(editor) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        // Require a recent tap/click whose actual screen coordinate hit the dismissed editor
+        // so programmatic caret updates and clicks on unrelated controls never reopen the panel.
+        guard let pt = retap.activeCandidate(now: now)?.point,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == caretObserverTarget?.pid else { return }
+        let frame = editor.elementFrame()
+        let hitEditor = matchesRetapPoint(pt, frame: frame, margin: 24) {
+            editor.containsHitTestPoint(pt, maxParentHops: 8)
+        } || editor.matchesRetapHit(at: pt, chromium: probe.isChromium)
+        guard hitEditor else { return }
+        retap.clear()
+        removeCaretObserver()
+        focus.clearDismissedForRetap()
+        if focus.update(editor, visible: false) == .show {
+            showPanel()
+        }
+    }
+
+    private func updateDismissedCaretObserver(editor: AXUIElement?, pid: pid_t) {
+        let settingsBlocking = settings.map { $0.isVisible && !$0.isMiniaturized } ?? false
+        guard model.previewText == nil,
+              !panel.isVisible, !sleeping, !screenLocked,
+              autoEnabled, !externalConnected, !settingsBlocking,
+              let editor, focus.isDismissed(editor) else {
+            removeCaretObserver()
+            return
+        }
+        installCaretObserver(pid: pid, element: editor)
+    }
+
     private func cancelClickFollowUp(clearRetap: Bool = false) {
         pendingClickFollowUp?.cancel()
         pendingClickFollowUp = nil
         if clearRetap {
             editorTap.cancel()
+            reopenTap.cancel()
+            directReopenTap.cancel()
             retap.clear()
         }
     }
@@ -3468,27 +3976,137 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         }
     }
 
-    @objc private func activeApplicationChanged(_ notification: Notification) {
-        if screenLocked && !Self.isLoginWindowOrLockedSession() {
-            onScreenUnlocked()
+    private func detachFocusObserver() {
+        if let obs = axObserver {
+            if let el = axObserverElement {
+                for name in axObserverNotifications {
+                    AXObserverRemoveNotification(obs, el, name as CFString)
+                }
+            }
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
         }
-        guard !sleeping, !screenLocked, autoEnabled || panel.isVisible else { return }
-        checkFocus()
+        axObserver = nil
+        axObserverElement = nil
+        axObserverPid = 0
+        axObserverNotifications.removeAll()
+    }
+
+    private func attachFocusObserver(for pid: pid_t) {
+        guard pid > 0, pid != getpid(), trusted else {
+            detachFocusObserver()
+            return
+        }
+        if axObserver != nil && axObserverPid == pid { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard axObserverRetry.shouldAttempt(pid: pid, now: now) else { return }
+        detachFocusObserver()
+        var observer: AXObserver?
+        guard AXObserverCreate(pid, eldenAxObserverCallback, &observer) == .success,
+              let obs = observer else {
+            axObserverRetry.recordFailure(pid: pid, now: ProcessInfo.processInfo.systemUptime)
+            return
+        }
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.08)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let desired: [String] = [
+            kAXFocusedUIElementChangedNotification,
+            kAXFocusedWindowChangedNotification,
+            kAXMainWindowChangedNotification,
+            kAXUIElementDestroyedNotification,
+        ]
+        var registered = [String]()
+        for name in desired {
+            let err = AXObserverAddNotification(obs, appElement, name as CFString, refcon)
+            if err == .success || err == .notificationAlreadyRegistered {
+                registered.append(name)
+            }
+        }
+        guard registered.contains(kAXFocusedUIElementChangedNotification)
+                || registered.contains(kAXFocusedWindowChangedNotification) else {
+            for name in registered {
+                AXObserverRemoveNotification(obs, appElement, name as CFString)
+            }
+            axObserverRetry.recordFailure(pid: pid, now: ProcessInfo.processInfo.systemUptime)
+            return
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+        axObserver = obs
+        axObserverElement = appElement
+        axObserverPid = pid
+        axObserverNotifications = registered
+        axObserverRetry.recordSuccess()
+    }
+
+    func handleAccessibilityNotification(_ notification: String) {
+        guard hasStarted, !sleeping, !screenLocked, autoEnabled || panel.isVisible else { return }
+        scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce)
+    }
+
+    private func scheduleFocusCheck(delay: TimeInterval) {
+        guard hasStarted, !sleeping, !screenLocked, autoEnabled || panel.isVisible else { return }
+        pendingFocusWork?.cancel()
+        focusScheduleGen &+= 1
+        let gen = focusScheduleGen
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.focusScheduleGen == gen else { return }
+                self.pendingFocusWork = nil
+                self.checkFocus()
+            }
+        }
+        pendingFocusWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func updateFocusTimer(axTrusted: Bool? = nil) {
+        guard hasStarted else { return }
+        let desired = FocusSchedulePolicy.sweepInterval(
+            sleeping: sleeping,
+            screenLocked: screenLocked,
+            autoEnabled: autoEnabled,
+            panelVisible: panel.isVisible,
+            axTrusted: axTrusted ?? trusted,
+            externalConnected: externalConnected,
+            observerAttached: axObserver != nil,
+            webPending: probe.isWebPending
+        )
+        if desired == focusTimerInterval { return }
+        focusTimer?.invalidate()
+        focusTimer = nil
+        focusTimerInterval = desired
+        guard let interval = desired else { return }
+        let timer = Timer(timeInterval: interval, target: self, selector: #selector(checkFocus), userInfo: nil, repeats: true)
+        timer.tolerance = min(0.15, interval * 0.25)
+        RunLoop.main.add(timer, forMode: .default)
+        focusTimer = timer
     }
 
     private func resetFocus() {
         shortcutPress.stop()
+        if sleeping || screenLocked { systemDictation.cancelIfActiveWithoutStopping() }
         epoch &+= 1
         cancelClickFollowUp(clearRetap: true)
+        focusScheduleGen &+= 1
+        pendingFocusWork?.cancel()
+        pendingFocusWork = nil
+        axObserverRetry.reset()
+        detachFocusObserver()
+        removeCaretObserver()
         lastEditor = nil
         model.clear()
         target = nil
         if focus.reset() == .hide { hidePanel() }
+        updateFocusTimer()
     }
 
     @objc private func focusActivityChanged(_ notification: Notification) {
+        handleFocusActivity(notification.name, isSessionLocked: Self.isLoginWindowOrLockedSession)
+    }
+
+    private func handleFocusActivity(_ name: Notification.Name, isSessionLocked: () -> Bool) {
         // A session activation may arrive before the display wakes (or vice versa).
-        switch notification.name {
+        switch name {
         case NSWorkspace.screensDidSleepNotification: displayAsleep = true
         case NSWorkspace.screensDidWakeNotification: displayAsleep = false
         case NSWorkspace.sessionDidResignActiveNotification: sessionInactive = true
@@ -3501,54 +4119,178 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             resetFocus()
         } else {
             refreshKeyboards()
-            if !Self.isLoginWindowOrLockedSession() { onScreenUnlocked() }
+            applyKeyboardAppearance()
+            if !isSessionLocked() { onScreenUnlocked() }
+            updateFocusTimer()
+            scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce)
         }
         updateSessionUnlockTimer()
     }
 
+    @objc private func activeApplicationChanged(_ notification: Notification) {
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid(),
+           let settings, settings.isVisible {
+            settings.level = .normal
+        }
+        if screenLocked && !Self.isLoginWindowOrLockedSession() {
+            onScreenUnlocked()
+        }
+        guard !sleeping, !screenLocked, autoEnabled || panel.isVisible else { return }
+        if let app = NSWorkspace.shared.frontmostApplication, app != target {
+            systemDictation.cancelIfActiveWithoutStopping()
+            cancelClickFollowUp(clearRetap: true)
+            epoch &+= 1
+            target = app
+            probe = FocusProbe()
+            lastEditor = nil
+            model.focusChanged(to: app.processIdentifier, attaching: true)
+            axObserverRetry.reset()
+            attachFocusObserver(for: app.processIdentifier)
+        }
+        updateSessionUnlockTimer()
+        updateFocusTimer()
+        scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce)
+    }
+
+    private func eventScreenPoints(for event: NSEvent) -> (appKit: NSPoint, cg: CGPoint) {
+        let primaryMaxY = NSScreen.screens.first?.frame.maxY ?? NSScreen.main?.frame.maxY ?? 0
+        let pts = resolveGlobalEventPoints(
+            cgLocation: event.cgEvent?.location,
+            eventLocation: event.locationInWindow,
+            mouseLocation: NSEvent.mouseLocation,
+            primaryMaxY: primaryMaxY
+        )
+        return (NSPoint(x: pts.appKit.x, y: pts.appKit.y), pts.cg)
+    }
+
+    private func directTouchScreenPoints(for event: NSEvent, touch: NSTouch) -> (appKit: NSPoint, cg: CGPoint) {
+        let primary = NSScreen.screens.first?.frame ?? NSScreen.main?.frame ?? .zero
+        let primaryMaxY = primary.maxY
+        if let cg = event.cgEvent?.location, cg != .zero {
+            return (NSPoint(x: cg.x, y: primaryMaxY - cg.y), cg)
+        }
+        let np = touch.normalizedPosition
+        if primary.width > 0, primary.height > 0,
+           np.x >= 0, np.x <= 1, np.y >= 0, np.y <= 1, (np.x > 0 || np.y > 0) {
+            let appKit = NSPoint(x: primary.minX + np.x * primary.width,
+                                 y: primary.minY + np.y * primary.height)
+            return (appKit, CGPoint(x: appKit.x, y: primaryMaxY - appKit.y))
+        }
+        return eventScreenPoints(for: event)
+    }
+
+    private func handleDirectTouchEvent(_ event: NSEvent) {
+        guard !sleeping, !screenLocked, !panel.isVisible,
+              autoEnabled, !externalConnected else { return }
+        let touches = event.touches(matching: .any, in: nil)
+        let active = touches.filter { $0.phase == .began || $0.phase == .moved || $0.phase == .stationary }
+        if touches.count > 1 || touches.contains(where: { $0.phase == .cancelled }) {
+            cancelClickFollowUp(clearRetap: true)
+            return
+        }
+        if let began = touches.first(where: { $0.phase == .began }), active.count == 1 {
+            let pts = directTouchScreenPoints(for: event, touch: began)
+            cancelClickFollowUp(clearRetap: true)
+            directReopenTap.start(pts.cg)
+            return
+        }
+        if let moved = touches.first(where: { $0.phase == .moved }) {
+            let pts = directTouchScreenPoints(for: event, touch: moved)
+            directReopenTap.moved(pts.cg)
+            return
+        }
+        if let ended = touches.first(where: { $0.phase == .ended }) {
+            let pts = directTouchScreenPoints(for: event, touch: ended)
+            let accepted = directReopenTap.finish(pts.cg, requireStart: true)
+            guard accepted, !isPointInsideOwnPanels(pts.appKit) else { return }
+            retap.recordClick(at: pts.cg, now: ProcessInfo.processInfo.systemUptime, ttl: 0.75)
+            scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce)
+            scheduleClickFollowUp()
+        }
+    }
+
+    private func handlePointerEvent(kind: NSEvent.EventType, appKitLoc: NSPoint, cgLoc: CGPoint) {
+        if screenLocked && !Self.isLoginWindowOrLockedSession() {
+            onScreenUnlocked()
+        }
+        guard !sleeping, !screenLocked,
+              autoEnabled || panel.isVisible else { return }
+        let visible = panel.isVisible
+        switch kind {
+        case .leftMouseDown:
+            cancelClickFollowUp(clearRetap: true)
+            editorTap.start(appKitLoc)
+            reopenTap.start(appKitLoc)
+            return
+        case .leftMouseDragged:
+            editorTap.moved(appKitLoc)
+            reopenTap.moved(appKitLoc)
+            return
+        case .leftMouseUp:
+            let accepted = visible ? editorTap.finish(appKitLoc) : reopenTap.finish(appKitLoc)
+            if visible { reopenTap.cancel() } else { editorTap.cancel() }
+            guard accepted else { return }
+        default:
+            cancelClickFollowUp(clearRetap: true)
+            return
+        }
+        if isPointInsideOwnPanels(appKitLoc) { return }
+        if autoEnabled && !externalConnected {
+            let ttl: TimeInterval = visible ? 0.35 : 0.75
+            retap.recordClick(at: cgLoc, now: ProcessInfo.processInfo.systemUptime, ttl: ttl)
+        }
+        scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce)
+        if autoEnabled && !panel.isVisible && !externalConnected {
+            scheduleClickFollowUp()
+        }
+    }
+
+    private func handleGlobalInputEvent(_ event: NSEvent) {
+        if event.type == .directTouch {
+            handleDirectTouchEvent(event)
+            return
+        }
+        let pts = eventScreenPoints(for: event)
+        handlePointerEvent(kind: event.type, appKitLoc: pts.appKit, cgLoc: pts.cg)
+    }
+
+    private func removeClickMonitors() {
+        if let monitor = clickMonitor {
+            NSEvent.removeMonitor(monitor)
+            clickMonitor = nil
+        }
+        if let directTouchMonitor {
+            NSEvent.removeMonitor(directTouchMonitor)
+            self.directTouchMonitor = nil
+        }
+    }
+
     private func installClickMonitor() {
-        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
-        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .scrollWheel]) { [weak self] event in
-            let loc = NSEvent.mouseLocation
-            let type = event.type
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.screenLocked && !Self.isLoginWindowOrLockedSession() {
-                    self.onScreenUnlocked()
+        removeClickMonitors()
+        let dispatch: (NSEvent) -> Void = { [weak self] event in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { [weak self] in
+                    self?.handleGlobalInputEvent(event)
                 }
-                guard !self.sleeping, !self.screenLocked,
-                      self.autoEnabled || self.panel.isVisible else { return }
-                switch type {
-                case .leftMouseDown:
-                    self.cancelClickFollowUp(clearRetap: true)
-                    self.editorTap.start(loc)
-                    return
-                case .leftMouseDragged:
-                    self.editorTap.moved(loc)
-                    return
-                case .leftMouseUp:
-                    guard self.editorTap.finish(loc) else { return }
-                default:
-                    self.cancelClickFollowUp(clearRetap: true)
-                    return
-                }
-                if self.isPointInsideOwnPanels(loc) { return }
-                if self.autoEnabled && !self.externalConnected {
-                    self.retap.recordClick(at: self.cgPoint(fromAppKit: loc),
-                                           now: ProcessInfo.processInfo.systemUptime)
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
-                    self?.checkFocus()
-                }
-                if self.autoEnabled && !self.panel.isVisible && !self.externalConnected {
-                    self.scheduleClickFollowUp()
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.handleGlobalInputEvent(event)
                 }
             }
         }
+        // macOS 27.3 can suppress mouse events when directTouch shares their mask.
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .scrollWheel],
+            handler: dispatch
+        )
+        directTouchMonitor = NSEvent.addGlobalMonitorForEvents(matching: .directTouch, handler: dispatch)
     }
 
     private func startFocusChecks() {
         IOHIDManagerSetDeviceMatching(keyboards, ["DeviceUsagePage": 1, "DeviceUsage": 6] as CFDictionary)
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        IOHIDManagerRegisterDeviceMatchingCallback(keyboards, eldenHidKeyboardCallback, refcon)
+        IOHIDManagerRegisterDeviceRemovalCallback(keyboards, eldenHidKeyboardCallback, refcon)
         IOHIDManagerScheduleWithRunLoop(keyboards, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
         if CommandLine.arguments.contains("--input-status") {
             kEldenKeyboardDefaults.set(false, forKey: "ExternalKeyboardConnected")
@@ -3561,15 +4303,23 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         }
         center.addObserver(self, selector: #selector(activeApplicationChanged(_:)),
                            name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        let localCenter = NotificationCenter.default
+        for name in [Notification.Name.NSSystemClockDidChange,
+                     Notification.Name.NSSystemTimeZoneDidChange,
+                     NSLocale.currentLocaleDidChangeNotification] {
+            localCenter.addObserver(self, selector: #selector(applyKeyboardAppearance), name: name, object: nil)
+        }
         installClickMonitor()
+        applyKeyboardAppearance()
         trusted = AXIsProcessTrusted()
         headerBar.refreshTrustState()
         updateIcon()
-        let timer = Timer(timeInterval: 0.15, target: self, selector: #selector(checkFocus), userInfo: nil, repeats: true)
-        timer.tolerance = 0.02
-        RunLoop.main.add(timer, forMode: .default)
-        focusTimer = timer
-        if autoEnabled && CommandLine.arguments.contains("--request-accessibility") && !AXIsProcessTrusted() {
+        if let front = NSWorkspace.shared.frontmostApplication {
+            target = front
+            attachFocusObserver(for: front.processIdentifier)
+        }
+        updateFocusTimer(axTrusted: trusted)
+        if autoEnabled && CommandLine.arguments.contains("--request-accessibility") && !trusted {
             let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
             _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
         }
@@ -3578,14 +4328,28 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     @objc private func checkFocus() {
         guard !sleeping else { return }
         refreshKeyboards()
-        guard !checking, !screenLocked, autoEnabled || panel.isVisible else { return }
+        guard !screenLocked, autoEnabled || panel.isVisible else {
+            pendingFocusRecheck = false
+            updateFocusTimer()
+            return
+        }
+        if checking {
+            pendingFocusRecheck = true
+            return
+        }
+        pendingFocusRecheck = false
         let allowed = AXIsProcessTrusted()
         if trusted != allowed {
             trusted = allowed
             headerBar.refreshTrustState()
             updateIcon()
             installClickMonitor()
-            resetFocus()
+            if !allowed {
+                resetFocus()
+            } else if let front = NSWorkspace.shared.frontmostApplication {
+                axObserverRetry.reset()
+                attachFocusObserver(for: front.processIdentifier)
+            }
             if CommandLine.arguments.contains("--input-status"),
                var status = kEldenKeyboardDefaults.dictionary(forKey: "LastInputStatus") {
                 status["axTrusted"] = allowed
@@ -3593,24 +4357,38 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 kEldenKeyboardDefaults.set(status, forKey: "LastInputStatus")
             }
             NSLog("[EldenKeyboard] AutoShow AX=%d", allowed ? 1 : 0)
+            updateFocusTimer(axTrusted: allowed)
         }
         // Keep AX secure-input sampling active even while an external keyboard is connected;
         // automatic display is suppressed below so manual show in password fields stays secure.
         guard allowed, !Self.isLoginWindowOrLockedSession(),
-              let app = NSWorkspace.shared.frontmostApplication else { return }
+              let app = NSWorkspace.shared.frontmostApplication else {
+            updateFocusTimer(axTrusted: allowed)
+            systemDictation.cancelIfActiveWithoutStopping()
+            return
+        }
         if target != app {
             cancelClickFollowUp(clearRetap: true)
+            epoch &+= 1
             target = app
             probe = FocusProbe()
             lastEditor = nil
+            systemDictation.cancelIfActiveWithoutStopping()
             model.focusChanged(to: app.processIdentifier, attaching: true)
+            axObserverRetry.reset()
+            attachFocusObserver(for: app.processIdentifier)
+        } else if axObserver == nil || axObserverPid != app.processIdentifier {
+            attachFocusObserver(for: app.processIdentifier)
         }
-        let pid = app.processIdentifier
-        let bundle = app.bundleURL
+        let sampledApp = app
+        let pid = sampledApp.processIdentifier
+        let bundle = sampledApp.bundleURL
         let auto = autoEnabled
         let currentProbe = probe
+        let dictationMenuProbeToken = systemDictation.shouldProbeExternalMenu(for: pid)
         let ticket = epoch
         let retapCandidate = retap.activeCandidate(now: ProcessInfo.processInfo.systemUptime)
+        let wasVisible = panel.isVisible
         checking = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var nextProbe = currentProbe
@@ -3619,20 +4397,60 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             var outside = false
             if case .editor(let item, _) = result, let candidate = retapCandidate {
                 let frame = item.elementFrame()
-                hitRetap = matchesRetapPoint(candidate.point, frame: frame) {
-                    item.containsHitTestPoint(candidate.point)
+                if wasVisible {
+                    hitRetap = matchesRetapPoint(candidate.point, frame: frame) {
+                        item.containsHitTestPoint(candidate.point)
+                    } || item.matchesRetapHit(at: candidate.point, chromium: nextProbe.isChromium, margin: 10)
+                    outside = frame != nil && !hitRetap
+                } else {
+                    hitRetap = matchesRetapPoint(candidate.point, frame: frame, margin: 24) {
+                        item.containsHitTestPoint(candidate.point, maxParentHops: 8)
+                    } || item.matchesRetapHit(at: candidate.point, chromium: nextProbe.isChromium, margin: 24)
+                    outside = false
                 }
-                outside = frame != nil && !hitRetap
             }
-            DispatchQueue.main.async { [weak self, nextProbe, hitRetap, outside, retapCandidate] in
+            let sampledMenuState: SystemDictationMenuState? = dictationMenuProbeToken != nil
+                ? SystemDictationMenuProbe.probeState(pid: pid)
+                : nil
+            Task { @MainActor [weak self, nextProbe, hitRetap, outside, retapCandidate, sampledMenuState] in
                 guard let self else { return }
                 self.checking = false
-                guard self.epoch == ticket, !self.sleeping, !self.screenLocked,
-                      !Self.isLoginWindowOrLockedSession(),
-                      NSWorkspace.shared.frontmostApplication == self.target else { return }
+                let needRecheck = self.pendingFocusRecheck
+                self.pendingFocusRecheck = false
+                let front = NSWorkspace.shared.frontmostApplication
+                guard !Self.isLoginWindowOrLockedSession(),
+                      FocusSampleGuard.accepts(
+                          ticket: ticket,
+                          currentEpoch: self.epoch,
+                          sampledPid: pid,
+                          targetPid: self.target?.processIdentifier,
+                          frontmostPid: front?.processIdentifier,
+                          sleeping: self.sleeping,
+                          screenLocked: self.screenLocked
+                      ),
+                      self.target == sampledApp,
+                      front == sampledApp else {
+                    if !self.sleeping, !self.screenLocked, self.trusted,
+                       !Self.isLoginWindowOrLockedSession(),
+                       self.autoEnabled || self.panel.isVisible,
+                       front != nil,
+                       (needRecheck || front != sampledApp || ticket != self.epoch || self.target != front) {
+                        self.scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce)
+                    }
+                    return
+                }
                 self.probe = nextProbe
                 self.applyFocus(result, pid: pid, retapCandidate: retapCandidate,
-                                hitRetap: hitRetap, outside: outside)
+                                hitRetap: hitRetap, outside: outside,
+                                sampledMenuState: sampledMenuState,
+                                menuSampleToken: dictationMenuProbeToken)
+                self.updateFocusTimer()
+                let newTap = retapCandidate == nil && !self.panel.isVisible &&
+                    self.retap.activeCandidate(now: ProcessInfo.processInfo.systemUptime) != nil
+                if needRecheck || newTap, !self.sleeping, !self.screenLocked, self.trusted,
+                   !Self.isLoginWindowOrLockedSession(), self.autoEnabled || self.panel.isVisible {
+                    self.scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce)
+                }
             }
         }
     }
@@ -3640,20 +4458,47 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     // Only apply a sample after checking the foreground app and probe generation.
     private func applyFocus(_ result: InputFocus<AXUIElement>, pid: pid_t,
                             retapCandidate: RetapTracker<AXUIElement>.Candidate? = nil,
-                            hitRetap: Bool = false, outside: Bool = false) {
+                            hitRetap: Bool = false, outside: Bool = false,
+                            sampledMenuState: SystemDictationMenuState? = nil,
+                            menuSampleToken: UInt64? = nil) {
         // Keep the keyboard out of the way of settings, except when naming a shortcut.
         if let settings, settings.isVisible, !settings.isMiniaturized,
-           settings.isKeyWindow || NSApp.isActive, model.editing == nil { return }
+           (settings.isKeyWindow || NSApp.isActive || settings.level == .floating), model.editing == nil {
+            removeCaretObserver()
+            return
+        }
         var editor: AXUIElement?
+        let dictationFocus: SystemDictationFocusState
         switch result {
         case .unavailable:
+            if systemDictation.isActive {
+                systemDictation.syncExternalState(
+                    frontmostPID: pid,
+                    modelSecure: model.secure,
+                    focus: .unavailable,
+                    sampledMenuState: sampledMenuState,
+                    menuSampleToken: menuSampleToken
+                )
+            }
             if focus.unavailable() == .hide { hidePanel() }
+            updateFocusTimer()
             return
         case .outside:
+            dictationFocus = .nonEditable
             setSecure(false)
-        case .editor(let item,let secure):
+        case .editor(let item, let secure):
             editor = item
+            dictationFocus = secure ? .secureField : .editable
             setSecure(secure)
+        }
+        if systemDictation.isActive {
+            systemDictation.syncExternalState(
+                frontmostPID: pid,
+                modelSecure: model.secure,
+                focus: dictationFocus,
+                sampledMenuState: sampledMenuState,
+                menuSampleToken: menuSampleToken
+            )
         }
         let retained = editor != nil && editor == lastEditor
         if editor != lastEditor {
@@ -3661,7 +4506,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             model.focusChanged(to: pid, attaching: lastEditor == nil && editor != nil)
             lastEditor = editor
         }
-        guard autoEnabled, !externalConnected else { return }
+        guard autoEnabled, !externalConnected else {
+            removeCaretObserver()
+            return
+        }
         if focus.automatic, retained, outside, panel.isVisible, let candidate = retapCandidate,
            retap.consumeOutside(candidate, now: ProcessInfo.processInfo.systemUptime) {
             dismissManually()
@@ -3677,6 +4525,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         case .hide: hidePanel()
         case .none: break
         }
+        updateDismissedCaretObserver(editor: editor, pid: pid)
     }
 
     private func dismissManually() {
@@ -3686,9 +4535,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     @objc private func menuAuto() {
-        let enabled = !autoEnabled
-        model.prefs.auto = enabled
-        if enabled && !AXIsProcessTrusted() { openAccessibilitySettings() }
+        model.prefs.auto = !autoEnabled
     }
 
     static func main() {
@@ -3754,11 +4601,24 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             showPanel()
             return
         }
+        let launch = SingleInstancePolicy.acquireOrForward(arguments: CommandLine.arguments)
+        switch launch.action {
+        case .run:
+            instanceLock = launch.lock
+        case .forwardAndExit(let show):
+            if show {
+                DistributedNotificationCenter.default().postNotificationName(
+                    NSNotification.Name("org.elden.EldenKeyboard.show"), object: nil
+                )
+            }
+            NSApp.terminate(nil)
+            return
+        }
         model.reloadPacks()
         buildPanel()
         buildLockPill()
         buildStatusItem()
-        startFocusChecks()
+        hasStarted = true
         let dnc = DistributedNotificationCenter.default()
         dnc.addObserver(
             self, selector: #selector(menuToggle),
@@ -3785,6 +4645,14 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             name: NSNotification.Name("org.elden.EldenKeyboard.setAutoShow"), object: nil
         )
         dnc.addObserver(
+            self, selector: #selector(menuShow),
+            name: NSNotification.Name("org.elden.EldenKeyboard.show"), object: nil
+        )
+        dnc.addObserver(
+            self, selector: #selector(openSettings),
+            name: NSNotification.Name("org.elden.EldenKeyboard.openSettings"), object: nil
+        )
+        dnc.addObserver(
             self, selector: #selector(onScreenLocked),
             name: NSNotification.Name("com.apple.screenIsLocked"), object: nil
         )
@@ -3792,14 +4660,17 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             self, selector: #selector(onScreenUnlocked),
             name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil
         )
+        startFocusChecks()
         if Self.isLoginWindowOrLockedSession() {
+            _ = instanceLock?.consumeShowRequest()
             screenLocked = true
             setSecure(true)
             showLockPill()
             updateSessionUnlockTimer()
         } else {
-            if focus.launch(auto: autoEnabled, trusted: AXIsProcessTrusted(),
-                            arguments: CommandLine.arguments, external: externalConnected) == .show {
+            let forwardedShow = instanceLock?.consumeShowRequest() == true
+            if forwardedShow || focus.launch(auto: autoEnabled, trusted: AXIsProcessTrusted(),
+                                             arguments: CommandLine.arguments, external: externalConnected) == .show {
                 showPanel()
             }
             checkFocus()
@@ -3849,6 +4720,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private func setSecure(_ value:Bool) {
         guard model.secure != value else { return }
         shortcutPress.stop()
+        if value { systemDictation.cancelIfActiveWithoutStopping() }
         model.secure = value
         model.panel = ""
         canvas.switchPage()
@@ -3857,8 +4729,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
 
     @objc private func onScreenLocked() {
         canvas.sound.stop()
-        resetFocus()
         screenLocked = true
+        resetFocus()
         settings?.orderOut(nil)
         setSecure(true)
         showLockPill()
@@ -3868,6 +4740,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             showPanel()
         }
         updateSessionUnlockTimer()
+        updateFocusTimer()
     }
 
     @objc private func onScreenUnlocked() {
@@ -3882,21 +4755,40 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         trusted = allowed
         headerBar.refreshTrustState()
         updateIcon()
-        checkFocus()
+        updateFocusTimer()
+        scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         shortcutPress.stop()
-        if model.previewText != nil { return }
-        cancelClickFollowUp(clearRetap: true)
-        if let monitor = clickMonitor {
-            NSEvent.removeMonitor(monitor)
-            clickMonitor = nil
+        systemDictation.cancelIfActiveWithoutStopping()
+        defer {
+            instanceLock?.release()
+            instanceLock = nil
         }
+        if model.previewText != nil { return }
+        guard hasStarted else { return }
+        cancelClickFollowUp(clearRetap: true)
+        pendingFocusWork?.cancel()
+        pendingFocusWork = nil
+        axObserverRetry.reset()
+        detachFocusObserver()
+        removeCaretObserver()
+        removeClickMonitors()
         sessionUnlockTimer?.invalidate()
         sessionUnlockTimer = nil
+        IOHIDManagerRegisterDeviceMatchingCallback(keyboards, nil, nil)
+        IOHIDManagerRegisterDeviceRemovalCallback(keyboards, nil, nil)
+        appearanceTimer?.invalidate()
+        appearanceTimer = nil
         IOHIDManagerUnscheduleFromRunLoop(keyboards, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
         focusTimer?.invalidate()
+        focusTimer = nil
+        trustPollTimer?.invalidate()
+        trustPollTimer = nil
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        DistributedNotificationCenter.default().removeObserver(self)
+        NotificationCenter.default.removeObserver(self)
         canvas.cleanup()
     }
 
@@ -3914,15 +4806,70 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         corners.removeAll()
         handles.removeAll()
         rightPanel = nil
+        rightContent = nil
         model.refreshOpacity = nil
         buildPanel(on: screen)
         if visible { showPanel() }
     }
 
+    private func resolvedKeyboardAppearance(for theme: KeyboardThemeSpec) -> NSAppearance? {
+        let prefs = model.prefs
+        let isDark = AppearanceSchedule.resolveDark(
+            mode: prefs.effectiveAppearanceMode,
+            darkStartMinutes: prefs.effectiveDarkStartMinutes,
+            darkEndMinutes: prefs.effectiveDarkEndMinutes
+        )
+        let themeForced = theme.forcedAppearanceName.flatMap(NSAppearance.init(named:))
+        return isDark.map { NSAppearance(named: $0 ? .darkAqua : .aqua) } ?? themeForced
+    }
+
+    private func refreshThemeContainerAppearance(_ container: NSView?, theme: KeyboardThemeSpec,
+                                                 target: NSAppearance?) {
+        guard let container else { return }
+        container.appearance = target
+        let effectiveApp = target ?? panel?.effectiveAppearance ?? NSApp.effectiveAppearance
+        let isDark = effectiveApp.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let palette = theme.palette(isDark: isDark)
+        switch theme.material {
+        case .frosted:
+            container.layer?.borderColor = palette.panelBorder?.nsColor.cgColor
+            container.layer?.borderWidth = palette.panelBorder != nil ? 0.8 : 0
+            if let bg = palette.panelBackground {
+                let tintView: NSView
+                if let existing = container.subviews.first(where: { $0.identifier?.rawValue == "elden-theme-tint" }) {
+                    tintView = existing
+                } else {
+                    let created = NSView(frame: container.bounds)
+                    created.identifier = NSUserInterfaceItemIdentifier("elden-theme-tint")
+                    created.wantsLayer = true
+                    created.autoresizingMask = [.width, .height]
+                    if let first = container.subviews.first {
+                        container.addSubview(created, positioned: .below, relativeTo: first)
+                    } else {
+                        container.addSubview(created)
+                    }
+                    tintView = created
+                }
+                tintView.layer?.backgroundColor = bg.nsColor.cgColor
+                tintView.isHidden = false
+            } else if let existing = container.subviews.first(where: { $0.identifier?.rawValue == "elden-theme-tint" }) {
+                existing.layer?.backgroundColor = nil
+                existing.isHidden = true
+            }
+        case .transparent, .solid:
+            container.layer?.backgroundColor = (palette.panelBackground ?? .gray(0.0, theme.material == .transparent ? 0.08 : 0.94)).nsColor.cgColor
+            container.layer?.borderColor = palette.panelBorder?.nsColor.cgColor
+            container.layer?.borderWidth = palette.panelBorder != nil ? (theme.material == .transparent ? 0.9 : 0.65) : 0
+        case .glass:
+            break
+        }
+        container.needsDisplay = true
+    }
+
     private func makeThemeContainer(for theme: KeyboardThemeSpec, size sz: NSSize, split: Bool) -> NSView {
         if split { return NSView(frame: NSRect(origin: .zero, size: sz)) }
-        let forcedApp = theme.forcedAppearanceName.flatMap(NSAppearance.init(named:))
-        let effectiveApp = forcedApp ?? panel?.effectiveAppearance ?? NSApp.effectiveAppearance
+        let resolvedApp = resolvedKeyboardAppearance(for: theme)
+        let effectiveApp = resolvedApp ?? panel?.effectiveAppearance ?? NSApp.effectiveAppearance
         let isDark = effectiveApp.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let palette = theme.palette(isDark: isDark)
         let corner = theme.clampedPanelCornerRadius
@@ -3950,7 +4897,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             vfx.material = .hudWindow
             vfx.blendingMode = .behindWindow
             vfx.state = .active
-            vfx.appearance = forcedApp
+            vfx.appearance = resolvedApp
             vfx.wantsLayer = true
             vfx.layer?.cornerRadius = corner
             vfx.layer?.masksToBounds = true
@@ -3970,7 +4917,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             return vfx
         case .transparent, .solid:
             let view = NSView(frame: NSRect(origin: .zero, size: sz))
-            view.appearance = forcedApp
+            view.appearance = resolvedApp
             view.wantsLayer = true
             view.layer?.cornerRadius = corner
             view.layer?.masksToBounds = true
@@ -3984,46 +4931,63 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         }
     }
 
+    private func mountContent(_ content: NSView, inside container: NSView) {
+        content.frame = NSRect(origin: .zero, size: container.bounds.size)
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), let glass = container as? NSGlassEffectView {
+            glass.contentView = content
+            return
+        }
+        #endif
+        container.addSubview(content)
+    }
+
+    private func rewrapPanel(_ targetPanel: FloatingKeyboardPanel, content: NSView,
+                             theme: KeyboardThemeSpec, forcedApp: NSAppearance?, wrapInContainer: Bool) {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), let oldGlass = targetPanel.contentView as? NSGlassEffectView {
+            oldGlass.contentView = nil
+        }
+        #endif
+        content.removeFromSuperview()
+        content.removeConstraints(content.constraints.filter { $0.firstItem === content && $0.secondItem == nil })
+        content.translatesAutoresizingMaskIntoConstraints = true
+        content.autoresizingMask = [.width, .height]
+        if wrapInContainer {
+            let newContainer = makeThemeContainer(for: theme, size: targetPanel.frame.size, split: false)
+            mountContent(content, inside: newContainer)
+            targetPanel.contentView = newContainer
+            targetPanel.hasShadow = true
+            targetPanel.appearance = forcedApp
+            newContainer.layoutSubtreeIfNeeded()
+        } else {
+            content.frame = NSRect(origin: .zero, size: targetPanel.frame.size)
+            targetPanel.contentView = content
+            targetPanel.hasShadow = false
+            targetPanel.appearance = forcedApp
+        }
+        targetPanel.invalidateShadow()
+    }
+
     private func applyTheme(_ loaded: LoadedTheme) {
         activeThemeMaterial = loaded.spec.material
         canvas?.activeTheme = loaded.spec
         canvas?.sound.setCustomSoundURL(loaded.soundURL)
-        let forcedApp = loaded.spec.forcedAppearanceName.flatMap(NSAppearance.init(named:))
-        panel?.appearance = forcedApp
-        rightPanel?.appearance = forcedApp
+        let resolvedApp = resolvedKeyboardAppearance(for: loaded.spec)
+        panel?.appearance = resolvedApp
+        rightPanel?.appearance = resolvedApp
         (canvas?.superview as? KeyboardContentView)?.themeSpec = loaded.spec
-        (rightPanel?.contentView as? KeyboardContentView)?.themeSpec = loaded.spec
+        rightContent?.themeSpec = loaded.spec
         model.refreshOpacity?(model.transparency)
-        if !model.prefs.split, let p = panel, let content = canvas?.superview {
-            #if compiler(>=6.2)
-            if #available(macOS 26.0, *), let oldGlass = p.contentView as? NSGlassEffectView {
-                oldGlass.contentView = nil
-            }
-            #endif
-            content.removeFromSuperview()
-            content.removeConstraints(content.constraints.filter { $0.firstItem === content && $0.secondItem == nil })
-            content.translatesAutoresizingMaskIntoConstraints = true
-            content.autoresizingMask = [.width, .height]
-            let newContainer = makeThemeContainer(for: loaded.spec, size: p.frame.size, split: false)
-            content.frame = NSRect(origin: .zero, size: newContainer.bounds.size)
-            #if compiler(>=6.2)
-            if #available(macOS 26.0, *), let glass = newContainer as? NSGlassEffectView {
-                glass.contentView = content
-            } else {
-                newContainer.addSubview(content)
-            }
-            #else
-            newContainer.addSubview(content)
-            #endif
-            p.contentView = newContainer
-            p.appearance = forcedApp
-            newContainer.layoutSubtreeIfNeeded()
-            p.invalidateShadow()
+        let wrap = !model.prefs.split || loaded.spec.usesSplitGlassContainer
+        if let panel, let content = canvas?.superview {
+            rewrapPanel(panel, content: content, theme: loaded.spec, forcedApp: resolvedApp, wrapInContainer: wrap)
+        }
+        if let rightPanel, let rightContent {
+            rewrapPanel(rightPanel, content: rightContent, theme: loaded.spec, forcedApp: resolvedApp, wrapInContainer: wrap)
         }
         canvas?.recomputeRects()
-        canvas?.redraw()
-        headerBar?.needsDisplay = true
-        rightPanel?.contentView?.needsDisplay = true
+        applyKeyboardAppearance()
     }
 
     private func buildPanel(on display: NSScreen? = nil) {
@@ -4033,7 +4997,9 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         let sz = split ? restoredWing(in: screen.visibleFrame, right: false).size
                        : preferredSize(for: screen)
         let origin = placement.frame(size: sz, in: screen.visibleFrame).origin
-        func makePanel() -> FloatingKeyboardPanel {
+        let loadedTheme = model.activeTheme
+        let splitGlass = split && loadedTheme.spec.usesSplitGlassContainer
+        func makePanel(shadow: Bool? = nil) -> FloatingKeyboardPanel {
             let p = FloatingKeyboardPanel(
                 contentRect: NSRect(origin: origin, size: sz),
                 styleMask: [.borderless, .nonactivatingPanel],
@@ -4042,7 +5008,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             )
             p.isOpaque = false
             p.backgroundColor = .clear
-            p.hasShadow = !split
+            p.hasShadow = shadow ?? (!split || splitGlass)
             p.isFloatingPanel = true
             p.hidesOnDeactivate = false
             p.canBecomeVisibleWithoutLogin = model.previewText == nil
@@ -4054,12 +5020,11 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         let p = makePanel()
         let other = split ? makePanel() : nil
         rightPanel = other
-        let loadedTheme = model.activeTheme
         activeThemeMaterial = loadedTheme.spec.material
-        let forcedApp = loadedTheme.spec.forcedAppearanceName.flatMap(NSAppearance.init(named:))
-        p.appearance = forcedApp
-        other?.appearance = forcedApp
-        let container = makeThemeContainer(for: loadedTheme.spec, size: sz, split: split)
+        let resolvedApp = resolvedKeyboardAppearance(for: loadedTheme.spec)
+        p.appearance = resolvedApp
+        other?.appearance = resolvedApp
+        let container = makeThemeContainer(for: loadedTheme.spec, size: sz, split: split && !splitGlass)
 
         let preview = model.previewText != nil
         let resultH = previewHeight
@@ -4076,6 +5041,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         let cv = FullKeyboardCanvasView(frame: NSRect(x: 0, y: 0, width: sz.width, height: keyHeight), preview: preview)
         cv.autoresizingMask = [.width, .height]
         cv.model = model
+        var builtRightContent: KeyboardContentView? = nil
         if let other {
             let rv = RightKeyboardView(frame: cv.frame)
             rv.autoresizingMask = cv.autoresizingMask
@@ -4084,11 +5050,21 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             rh.autoresizingMask = hb.autoresizingMask
             let right = KeyboardContentView(frame: NSRect(origin: .zero, size: sz))
             right.split = true
+            right.nine = model.usesNineSize
             right.themeSpec = loadedTheme.spec
+            right.autoresizingMask = [.width, .height]
             right.addSubview(rh)
             right.addSubview(rv)
-            other.contentView = right
+            if splitGlass {
+                let rightContainer = makeThemeContainer(for: loadedTheme.spec, size: sz, split: false)
+                mountContent(right, inside: rightContainer)
+                other.contentView = rightContainer
+            } else {
+                other.contentView = right
+            }
+            builtRightContent = right
         }
+        self.rightContent = builtRightContent
         // Apply only to the typing surfaces. Drag handles have independent windows.
         model.refreshOpacity = { [weak self, weak p, weak other] percent in
             let active = self?.model.activeTheme.spec
@@ -4119,6 +5095,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         if preview { cv.switchPage() } else { cv.inputSourceChanged() }
         cv.sound.enabled = model.prefs.sounds
         cv.hapticEnabled = model.prefs.haptics
+        cv.hapticConfig = model.prefs.hapticConfig
         let names = [
             "bs": "⌫", "del": "⌦", "esc": "Esc", "space": "Space", "ret": "Return", "tab": "Tab", "up": "↑",
             "down": "↓", "left": "←", "right": "→",
@@ -4141,10 +5118,12 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             case "结束命名": self?.hidePanel()
             case "退出试打" where preview: NSApp.terminate(nil)
             case "收起": self?.dismissManually()
+            case "回车": self?.scheduleFocusCheck(delay: FocusSchedulePolicy.returnCheckDelay)
             case "设置": self?.openSettings()
             case "快捷栏设置": self?.presentSettings(tab: 3)
             case "重启输入法": self?.restartKeyboard()
             case "授权": self?.openAccessibilitySettings()
+            case "听写设置": self?.openSystemDictationSettings()
             case "尺寸": self?.cycleSize()
             case "切换全拼尺寸": self?.toggleTouchCompactSize()
             case "输入源提示":
@@ -4165,13 +5144,37 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             }
             if prefs.haptics != previous.haptics {
                 cv.hapticEnabled = prefs.haptics
+                cv.hapticConfig = prefs.hapticConfig
                 if prefs.haptics { cv.previewHaptics() }
+            } else if prefs.hapticConfig != previous.hapticConfig {
+                cv.hapticConfig = prefs.hapticConfig
+                if prefs.haptics && (prefs.effectiveHapticMode != previous.effectiveHapticMode
+                    || prefs.effectiveHapticMotor != previous.effectiveHapticMotor)
+                {
+                    cv.previewHaptics()
+                }
             }
             if prefs.auto != previous.auto {
                 self.resetFocus()
-                if prefs.auto && !self.screenLocked { self.hidePanel() }
+                if prefs.auto && !self.screenLocked {
+                    self.hidePanel()
+                    let allowed = AXIsProcessTrusted()
+                    self.trusted = allowed
+                    if allowed, let front = NSWorkspace.shared.frontmostApplication {
+                        self.target = front
+                        self.attachFocusObserver(for: front.processIdentifier)
+                        self.updateFocusTimer(axTrusted: true)
+                        self.scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce)
+                    } else if !allowed {
+                        self.openAccessibilitySettings()
+                    }
+                }
                 hb?.refreshTrustState()
                 self.updateIcon()
+            }
+            if prefs.resolvedVoiceEngine != previous.resolvedVoiceEngine {
+                self.shortcutPress.stop()
+                self.cancelSystemDictationIfSafe()
             }
             if prefs.activeBoard != previous.activeBoard { self.model.panel = "" }
             if prefs.activeBoard != previous.activeBoard || prefs.numberRow != previous.numberRow
@@ -4187,6 +5190,18 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 || prefs.fuzzy != previous.fuzzy || prefs.glide != previous.glide
             {
                 cv.switchPage()
+            }
+            if prefs.effectiveShowsGrip != previous.effectiveShowsGrip
+                || prefs.effectiveGripHeight != previous.effectiveGripHeight
+            {
+                self.positionGrip()
+                self.grip.needsDisplay = true
+            }
+            if prefs.effectiveAppearanceMode != previous.effectiveAppearanceMode
+                || prefs.effectiveDarkStartMinutes != previous.effectiveDarkStartMinutes
+                || prefs.effectiveDarkEndMinutes != previous.effectiveDarkEndMinutes
+            {
+                self.applyKeyboardAppearance()
             }
             if !self.model.secure && (
                 prefs.geometryLayout != previous.geometryLayout
@@ -4215,20 +5230,22 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         pad.autoresizingMask = [.width, .height]
         pad.isHidden = true
         content.addSubview(pad)
-        let rightPad = other.map { wing in
+        let rightPad = builtRightContent.map { wingContent in
             let pad = NSHostingView(rootView: ShortcutPad(right: true, model: model))
             pad.sizingOptions = []
             pad.frame = cv.frame
             pad.autoresizingMask = [.width, .height]
             pad.isHidden = true
-            wing.contentView?.addSubview(pad)
+            wingContent.addSubview(pad)
             return pad
         }
         model.showPad = { [weak self, weak pad, weak cv, weak rightPad] visible in
             cv?.rightView?.isHidden = visible
             rightPad?.isHidden = !visible
-            self?.shortcutPress.stop()
-            self?.model.shortcutNotice = nil
+            guard let self else { return }
+            self.shortcutPress.stop()
+            self.cancelSystemDictationIfSafe()
+            self.model.shortcutNotice = nil
             cv?.isHidden = visible
             pad?.isHidden = !visible
         }
@@ -4244,10 +5261,15 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         self.panel = p
         self.headerBar = hb
         self.canvas = cv
-        if let other {
-            p.contentView = content
-            for (wing, right) in [(p, false), (other, true)] {
-                let bar = makePanel()
+        if let other, let builtRightContent {
+            if splitGlass {
+                mountContent(content, inside: container)
+                p.contentView = container
+            } else {
+                p.contentView = content
+            }
+            for (wing, wingContent, right) in [(p, content, false), (other, builtRightContent, true)] {
+                let bar = makePanel(shadow: false)
                 bar.setFrame(WingGeometry.handleFrame(wing.frame), display: false)
                 let handle = KeyboardGrip(frame: CGRect(origin: .zero, size: KeyboardGeometry.gripSize))
                 handle.onCommit = commit
@@ -4256,9 +5278,10 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                 bar.contentView = handle
                 handles.append((wing, bar))
                 corners.append(handle)
-                installCorners(in: wing.contentView!, right: right)
+                installCorners(in: wingContent, right: right)
             }
             fitPanel(animate: false)
+            applyKeyboardAppearance()
             return
         }
         for corner in KeyboardGeometry.Corner.allCases {
@@ -4275,15 +5298,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             corners.append(view)
             content.addSubview(view)
         }
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *), let glass = container as? NSGlassEffectView {
-            glass.contentView = content
-        } else {
-            container.addSubview(content)
-        }
-        #else
-        container.addSubview(content)
-        #endif
+        mountContent(content, inside: container)
         p.contentView = container
 
         let handle = FloatingKeyboardPanel(contentRect: grip.bounds, styleMask: [.borderless, .nonactivatingPanel],
@@ -4304,6 +5319,50 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         }
         for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(positionGrip), name: name, object: p)
+        }
+        applyKeyboardAppearance()
+    }
+
+    @objc private func applyKeyboardAppearance() {
+        let mode = model.prefs.effectiveAppearanceMode
+        let theme = model.activeTheme.spec
+        let target = resolvedKeyboardAppearance(for: theme)
+        panel?.appearance = target
+        rightPanel?.appearance = target
+        gripPanel?.appearance = target
+        lockPillPanel?.appearance = target
+        if let rightPanel {
+            // The split views or their glass containers already provide both backgrounds.
+            canvas?.superview?.needsDisplay = true
+            rightContent?.needsDisplay = true
+            panel.contentView?.needsDisplay = true
+            rightPanel.contentView?.needsDisplay = true
+        } else {
+            refreshThemeContainerAppearance(panel?.contentView, theme: theme, target: target)
+        }
+        for (_, bar) in handles {
+            bar.appearance = target
+            bar.contentView?.needsDisplay = true
+        }
+        canvas?.setCalloutAppearance(target)
+        canvas?.redraw()
+        headerBar?.needsDisplay = true
+        lockPillPanel?.contentView?.needsDisplay = true
+        grip.needsDisplay = true
+
+        appearanceTimer?.invalidate()
+        appearanceTimer = nil
+        if mode == .custom || mode == .solar {
+            // Align refresh to the next minute boundary so transitions occur promptly and
+            // automatically realign after clock, timezone, or wake notifications.
+            let now = Date()
+            let comps = Calendar.current.dateComponents([.second, .nanosecond], from: now)
+            let elapsed = Double(comps.second ?? 0) + Double(comps.nanosecond ?? 0) / 1_000_000_000.0
+            let delay = max(0.5, 60.0 - elapsed + 0.05)
+            let timer = Timer(timeInterval: delay, target: self, selector: #selector(applyKeyboardAppearance), userInfo: nil, repeats: false)
+            timer.tolerance = 1.0
+            RunLoop.main.add(timer, forMode: .common)
+            appearanceTimer = timer
         }
     }
 
@@ -4336,9 +5395,23 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     }
 
     @objc private func positionGrip() {
-        guard rightPanel == nil, !grip.dragging, let screen = panel.screen ?? NSScreen.main else { return }
-        let frame = KeyboardGeometry.gripFrame(for: panel.frame, in: screen.visibleFrame)
-        if gripPanel.frame != frame { gripPanel.setFrame(frame, display: false) }
+        guard rightPanel == nil, let gripPanel, !grip.dragging, let screen = panel.screen ?? NSScreen.main else { return }
+        guard model.prefs.effectiveShowsGrip else {
+            if gripPanel.parent != nil { panel.removeChildWindow(gripPanel) }
+            gripPanel.orderOut(nil)
+            return
+        }
+        let frame = KeyboardGeometry.gripFrame(
+            for: panel.frame, in: screen.visibleFrame, height: model.prefs.effectiveGripHeight
+        )
+        if gripPanel.frame != frame {
+            gripPanel.setFrame(frame, display: true)
+            grip.needsDisplay = true
+        }
+        if panel.isVisible {
+            if gripPanel.parent == nil { panel.addChildWindow(gripPanel, ordered: .above) }
+            gripPanel.orderFrontRegardless()
+        }
     }
 
     private func buildStatusItem() {
@@ -4358,6 +5431,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         let enabled: Bool
         if let val = notification.userInfo?["enabled"] as? Bool {
             enabled = val
+        } else if let flag = notification.object as? String, flag == "1" || flag == "0" {
+            enabled = flag == "1"
         } else {
             kEldenKeyboardDefaults.synchronize()
             enabled = kEldenKeyboardDefaults.object(forKey: "AutoShowOnFocus") as? Bool ?? true
@@ -4400,7 +5475,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         (canvas.superview as? KeyboardContentView)?.nine = model.usesNineSize
         if let rightPanel {
             let f = screen.visibleFrame
-            (rightPanel.contentView as? KeyboardContentView)?.nine = model.usesNineSize
+            rightContent?.nine = model.usesNineSize
             panel.setFrame(restoredWing(in: f, right: false), display: false)
             rightPanel.setFrame(restoredWing(in: f, right: true), display: false)
             updateGeometry()
@@ -4429,6 +5504,8 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     private func showPanel() {
         model.manuallyShown = !focus.automatic
         cancelClickFollowUp(clearRetap: true)
+        removeCaretObserver()
+        applyKeyboardAppearance()
         refit()
         if model.previewText == nil {
             canvas.inputSourceChanged()
@@ -4443,10 +5520,13 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             }
         } else {
             positionGrip()
-            if gripPanel.parent == nil { panel.addChildWindow(gripPanel, ordered: .above) }
-            gripPanel.orderFrontRegardless()
+            if model.prefs.effectiveShowsGrip, let gripPanel {
+                if gripPanel.parent == nil { panel.addChildWindow(gripPanel, ordered: .above) }
+                gripPanel.orderFrontRegardless()
+            }
         }
         updateIcon()
+        if model.previewText == nil { updateFocusTimer() }
         if model.previewText == nil && !CGPreflightPostEventAccess() && trustPollTimer == nil {
             trustPollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] t in
                 Task { @MainActor [weak self] in
@@ -4463,6 +5543,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
 
     private func hidePanel() {
         shortcutPress.stop()
+        cancelSystemDictationIfSafe()
         lockPanel.hide()
         trustPollTimer?.invalidate()
         trustPollTimer = nil
@@ -4480,10 +5561,18 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         }
         panel.orderOut(nil)
         updateIcon()
+        updateFocusTimer()
     }
 
     private func togglePanel() {
-        if panel.isVisible { dismissManually() } else { showPanel() }
+        if panel.isVisible {
+            dismissManually()
+        } else {
+            showPanel()
+            if !screenLocked && AXIsProcessTrusted() {
+                scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce)
+            }
+        }
     }
 
     private func cycleSize() {
@@ -4512,6 +5601,11 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         }
     }
 
+    private func openSystemDictationSettings() {
+        hidePanel()
+        _ = SystemDictationSettings.open()
+    }
+
     @objc private func statusClicked(_ sender: NSStatusBarButton) {
         let ev = NSApp.currentEvent
         if ev?.type == .rightMouseUp || (ev?.modifierFlags.contains(.control) == true) {
@@ -4525,7 +5619,7 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             let preferences = NSMenuItem(title:"键盘设置…",action:#selector(openSettings),keyEquivalent:",")
             preferences.target = self
             menu.addItem(preferences)
-            let auto = NSMenuItem(title: "输入时自动显示", action: #selector(menuAuto), keyEquivalent: "")
+            let auto = NSMenuItem(title: "点击输入框自动弹出", action: #selector(menuAuto), keyEquivalent: "")
             auto.target = self
             auto.state = autoEnabled ? .on : .off
             menu.addItem(auto)
@@ -4554,6 +5648,13 @@ final class EldenKeyboardAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     @objc private func menuToggle() { togglePanel() }
     @objc private func handleExternalHide() { hidePanel() }
     @objc private func handleReloadPacks() { model.reloadPacks() }
+    @objc private func menuShow() {
+        _ = instanceLock?.consumeShowRequest()
+        if !screenLocked && !panel.isVisible {
+            showPanel()
+            if AXIsProcessTrusted() { scheduleFocusCheck(delay: FocusSchedulePolicy.eventDebounce) }
+        }
+    }
     @objc private func menuSize()   { cycleSize(); if !panel.isVisible { showPanel() } }
     @objc private func menuAX()     { openAccessibilitySettings() }
     @objc private func menuQuit()   { NSApp.terminate(nil) }

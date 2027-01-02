@@ -37,7 +37,7 @@ source "$SCRIPT_DIR/../TinyASR/native.sh"
 cp "$tiny_src/LICENSE" "$APP/Contents/Resources/TinyASR-LICENSE.txt"
 swiftc "${tiny_flags[@]}" -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
   "$SCRIPT_DIR/../EldenPluginContract.swift" "$SCRIPT_DIR/KeyboardPackEngine.swift" \
-  "$SCRIPT_DIR/EldenFullKeyboard.swift" "$SCRIPT_DIR/KeyClickPlayer.swift" "$SCRIPT_DIR/FocusPolicy.swift" "$SCRIPT_DIR/FocusProbe.swift" "$SCRIPT_DIR/Lexicon.swift" "$SCRIPT_DIR/Preferences.swift" "$SCRIPT_DIR/DoubaoVoice.swift" "$SCRIPT_DIR/ShortcutPad.swift" "$SCRIPT_DIR/NumberPad.swift" "$SCRIPT_DIR/WingGeometry.swift" "$SCRIPT_DIR/SplitKeyboard.swift" "$SCRIPT_DIR/SymbolPager.swift" \
+  "$SCRIPT_DIR/EldenFullKeyboard.swift" "$SCRIPT_DIR/KeyClickPlayer.swift" "$SCRIPT_DIR/FocusPolicy.swift" "$SCRIPT_DIR/FocusProbe.swift" "$SCRIPT_DIR/AppearanceSchedule.swift" "$SCRIPT_DIR/Lexicon.swift" "$SCRIPT_DIR/Preferences.swift" "$SCRIPT_DIR/DoubaoVoice.swift" "$SCRIPT_DIR/SystemDictation.swift" "$SCRIPT_DIR/ShortcutPad.swift" "$SCRIPT_DIR/NumberPad.swift" "$SCRIPT_DIR/WingGeometry.swift" "$SCRIPT_DIR/SplitKeyboard.swift" "$SCRIPT_DIR/SymbolPager.swift" \
   -framework AppKit -framework CoreGraphics -framework Carbon -framework ApplicationServices -framework AVFoundation -framework IOKit \
   -o "$APP/Contents/MacOS/EldenKeyboard"
 
@@ -75,6 +75,18 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 cp "$SCRIPT_DIR/Pinyin.txt" "$SCRIPT_DIR/Lexicon-LICENSE.txt" "$APP/Contents/Resources/"
+
+cp -R "$SCRIPT_DIR/../../plugins/builtin/keyboard-packs" "$APP/Contents/Resources/BuiltinPlugins"
+plutil -lint -s "$APP/Contents/Info.plist"
+MIC_DESC="$(/usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$APP/Contents/Info.plist" 2>/dev/null || true)"
+if [[ -z "$MIC_DESC" ]]; then
+  echo "ERROR: $APP/Contents/Info.plist missing NSMicrophoneUsageDescription" >&2
+  exit 1
+fi
+if [[ ! -s "$APP/Contents/Resources/TinyASR-LICENSE.txt" ]]; then
+  echo "ERROR: $APP/Contents/Resources/TinyASR-LICENSE.txt missing or empty" >&2
+  exit 1
+fi
 
 source "$SCRIPT_DIR/../elden_codesign.sh"
 SIGN_ID="$(elden_find_local_signing_id)"

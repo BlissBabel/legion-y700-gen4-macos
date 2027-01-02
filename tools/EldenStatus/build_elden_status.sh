@@ -91,11 +91,12 @@ if [ -f "$KB_DIR/EldenFullKeyboard.swift" ] && [ -f "$DIR/../TinyASR/native.sh" 
   source "$DIR/../TinyASR/native.sh"
   cp "$tiny_src/LICENSE" "$APP/Contents/Resources/TinyASR-LICENSE.txt"
   cp "$KB_DIR/Pinyin.txt" "$KB_DIR/Lexicon-LICENSE.txt" "$APP/Contents/Resources/"
+  cp -R "$DIR/../../plugins/builtin/keyboard-packs" "$APP/Contents/Resources/BuiltinPlugins"
   swiftc "${tiny_flags[@]}" -parse-as-library -target "$KBD_TARGET" -sdk "$KBD_SDK" -O \
     "$DIR/../EldenPluginContract.swift" "$KB_DIR/KeyboardPackEngine.swift" \
     "$KB_DIR/EldenFullKeyboard.swift" "$KB_DIR/KeyClickPlayer.swift" "$KB_DIR/FocusPolicy.swift" \
-    "$KB_DIR/FocusProbe.swift" "$KB_DIR/Lexicon.swift" "$KB_DIR/Preferences.swift" \
-    "$KB_DIR/DoubaoVoice.swift" "$KB_DIR/ShortcutPad.swift" "$KB_DIR/NumberPad.swift" \
+    "$KB_DIR/FocusProbe.swift" "$KB_DIR/AppearanceSchedule.swift" "$KB_DIR/Lexicon.swift" "$KB_DIR/Preferences.swift" \
+    "$KB_DIR/DoubaoVoice.swift" "$KB_DIR/SystemDictation.swift" "$KB_DIR/ShortcutPad.swift" "$KB_DIR/NumberPad.swift" \
     "$KB_DIR/WingGeometry.swift" "$KB_DIR/SplitKeyboard.swift" "$KB_DIR/SymbolPager.swift" \
     -framework AppKit -framework CoreGraphics -framework Carbon -framework ApplicationServices \
     -framework AVFoundation -framework IOKit \

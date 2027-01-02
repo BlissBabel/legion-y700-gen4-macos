@@ -381,13 +381,317 @@ struct TypingTests {
         print("PASS opt-in touch/centered/sidebar/selection styles and customizable toolbars")
     }
 
+    static func checkGripAndRetap() {
+        // Adjustable drag grip defaults match upstream (visible, 30pt height).
+        var gripPrefs = Preferences()
+        precondition(gripPrefs.effectiveShowsGrip && gripPrefs.effectiveGripHeight == 30)
+        let visibleAppKit = CGRect(x: 0, y: 59, width: 762, height: 1128)
+        let panelAppKit = CGRect(x: 8, y: 67, width: 746, height: 376)
+        let defaultGrip = KeyboardGeometry.gripFrame(for: panelAppKit, in: visibleAppKit)
+        precondition(defaultGrip.height == 30 && defaultGrip.minY == panelAppKit.maxY)
+        let slimGrip = KeyboardGeometry.gripFrame(for: panelAppKit, in: visibleAppKit, height: 12)
+        precondition(slimGrip.height == 12 && slimGrip.minY == panelAppKit.maxY)
+        gripPrefs.effectiveGripHeight = 14
+        gripPrefs.effectiveShowsGrip = false
+        let encodedGrip = try! JSONEncoder().encode(gripPrefs)
+        let decodedGrip = try! JSONDecoder().decode(Preferences.self, from: encodedGrip)
+        precondition(!decodedGrip.effectiveShowsGrip && decodedGrip.effectiveGripHeight == 14)
+
+        // Lenient touch reopen tap, explicit cancellation rejection, and compact-container bounds.
+        var reopen = ReopenTap()
+        reopen.start(CGPoint(x: 100, y: 200))
+        reopen.moved(CGPoint(x: 118, y: 210)) // 20.6pt finger roll <= 28pt
+        precondition(reopen.finish(CGPoint(x: 120, y: 212)))
+        // Missed mouseDown still accepts mouseUp tap when not explicitly cancelled.
+        precondition(reopen.finish(CGPoint(x: 120, y: 212)))
+        // Explicit cancellation MUST reject a subsequent finish (e.g. cancelled multi-touch / scroll).
+        reopen.start(CGPoint(x: 100, y: 200))
+        reopen.cancel()
+        precondition(!reopen.finish(CGPoint(x: 100, y: 200)))
+        // Next fresh missed mouseDown after cancellation settles works again.
+        precondition(reopen.finish(CGPoint(x: 100, y: 200)))
+        // Scroll / drag gesture (> 28pt) must NOT reopen keyboard.
+        reopen.start(CGPoint(x: 100, y: 200))
+        reopen.moved(CGPoint(x: 100, y: 245))
+        precondition(!reopen.finish(CGPoint(x: 100, y: 245)))
+
+        let touch = CGPoint(x: 100, y: 200)
+        reopen.start(touch)
+        reopen.cancel()
+        precondition(!reopen.finish(touch, requireStart: true))
+        precondition(!reopen.finish(touch, requireStart: true))
+        reopen.start(touch)
+        precondition(reopen.finish(touch, requireStart: true))
+
+        // Compact composer container checks + editor proximity bounding (prevents tapping blank form space).
+        let editorRect = CGRect(x: 40, y: 620, width: 300, height: 36)
+        let formRect = CGRect(x: 20, y: 600, width: 600, height: 140)
+        precondition(isCompactEditorContainer(role: "AXGroup", frame: formRect))
+        precondition(isCompactEditorContainer(role: "AXScrollArea", frame: CGRect(x: 20, y: 600, width: 600, height: 180)))
+        precondition(!isCompactEditorContainer(role: "AXGroup", frame: CGRect(x: 0, y: 30, width: 762, height: 900)))
+        precondition(!isCompactEditorContainer(role: "AXButton", frame: CGRect(x: 20, y: 600, width: 80, height: 32)))
+        precondition(!isCompactEditorContainer(role: "AXGroup", frame: nil))
+        precondition(isPointNearEditorForCompactContainer(CGPoint(x: 350, y: 635), editorFrame: editorRect, containerFrame: formRect, margin: 24))
+        precondition(!isPointNearEditorForCompactContainer(CGPoint(x: 560, y: 720), editorFrame: editorRect, containerFrame: formRect, margin: 24))
+        precondition(!isPointNearEditorForCompactContainer(CGPoint(x: 560, y: 720), editorFrame: nil, containerFrame: formRect, margin: 24))
+
+        var reopenTracker = RetapTracker<Int>()
+        var reopenPolicy = FocusPolicy<Int>()
+        precondition(reopenPolicy.update(1, visible: false) == .show)
+        reopenPolicy.manualHide()
+        let cExtended = reopenTracker.recordClick(at: CGPoint(x: 150, y: 220), now: 50.0, ttl: 0.75)
+        precondition(reopenTracker.consumeIfValid(candidate: cExtended, hitEditor: true, sampled: 1, policy: reopenPolicy, now: 50.55))
+
+        // Direct-touch global event coordinate resolution.
+        let touchPts = resolveGlobalEventPoints(
+            cgLocation: CGPoint(x: 380, y: 950),
+            eventLocation: CGPoint(x: 380, y: 267),
+            mouseLocation: .zero,
+            primaryMaxY: 1217
+        )
+        precondition(touchPts.cg == CGPoint(x: 380, y: 950) && touchPts.appKit == CGPoint(x: 380, y: 267))
+        let evPts = resolveGlobalEventPoints(
+            cgLocation: nil,
+            eventLocation: CGPoint(x: 380, y: 267),
+            mouseLocation: .zero,
+            primaryMaxY: 1217
+        )
+        precondition(evPts.cg == CGPoint(x: 380, y: 950) && evPts.appKit == CGPoint(x: 380, y: 267))
+        let mousePts = resolveGlobalEventPoints(
+            cgLocation: nil,
+            eventLocation: .zero,
+            mouseLocation: CGPoint(x: 200, y: 400),
+            primaryMaxY: 1217
+        )
+        precondition(mousePts.cg == CGPoint(x: 200, y: 817) && mousePts.appKit == CGPoint(x: 200, y: 400))
+        print("PASS adjustable drag grip, ReopenTap cancellation, compact-container bounding & direct-touch coordinates")
+    }
+
+    static func checkHapticsAndSpaceTrackpad() {
+        // Dual AW86937 default matches legacy shorthand preset 2 (motorMask=3, gain=0x4c, wave=2, 12ms).
+        let defaultPrefs = Preferences()
+        let defaultHaptic = defaultPrefs.hapticConfig
+        precondition(defaultHaptic.mode == .medium && defaultHaptic.motor == .both)
+        precondition(defaultHaptic.hardwareGain == 0x4c && defaultHaptic.packedCommand == 0x034c02)
+        precondition(defaultHaptic.duration == 0.012)
+        // 2D spacebar trackpad is strictly opt-in so existing 1D spaceCursor defaults remain unchanged.
+        precondition(defaultPrefs.spaceCursor && !defaultPrefs.effectiveSpaceTrackpad2D)
+
+        var customPrefs = Preferences()
+        customPrefs.effectiveHapticMode = .crisp
+        customPrefs.effectiveHapticIntensity = 0.50
+        customPrefs.effectiveHapticMotor = .left
+        customPrefs.effectiveSpaceTrackpad2D = true
+        precondition(customPrefs.hapticConfig.hardwareGain == 48)
+        precondition(customPrefs.hapticConfig.packedCommand == ((1 << 16) | (48 << 8) | 1))
+        precondition(customPrefs.hapticConfig.duration == 0.006)
+        customPrefs.effectiveHapticIntensity = 2.0 // clamped safely to 1.0 -> 0x60 cap
+        customPrefs.effectiveHapticMode = .heavy
+        customPrefs.effectiveHapticMotor = .right
+        precondition(customPrefs.hapticConfig.hardwareGain == 0x60)
+        precondition(customPrefs.hapticConfig.packedCommand == ((2 << 16) | (0x60 << 8) | 3))
+        let encoded = try! JSONEncoder().encode(customPrefs)
+        let decoded = try! JSONDecoder().decode(Preferences.self, from: encoded)
+        precondition(decoded.hapticConfig == customPrefs.hapticConfig)
+        precondition(decoded.effectiveSpaceTrackpad2D)
+
+        // Frame-rate consistent damped 2D SpaceTrackpadEngine physics.
+        var tp60 = SpaceTrackpadEngine()
+        var tp120 = SpaceTrackpadEngine()
+        tp60.begin(at: CGPoint(x: 200, y: 200), time: 0.0)
+        tp120.begin(at: CGPoint(x: 200, y: 200), time: 0.0)
+        var steps60 = 0, stepsY60 = 0
+        for i in 1...12 {
+            let (dx, dy) = tp60.update(to: CGPoint(x: 200 + CGFloat(i) * 8, y: 200 + CGFloat(i % 2)), time: Double(i) / 60.0)
+            steps60 += dx
+            stepsY60 += abs(dy)
+        }
+        var steps120 = 0, stepsY120 = 0
+        for i in 1...24 {
+            let (dx, dy) = tp120.update(to: CGPoint(x: 200 + CGFloat(i) * 4, y: 200 + CGFloat(i % 2)), time: Double(i) / 120.0)
+            steps120 += dx
+            stepsY120 += abs(dy)
+        }
+        precondition(steps60 >= 6 && abs(steps60 - steps120) <= 1)
+        precondition(stepsY60 == 0 && stepsY120 == 0)
+
+        var tpV = SpaceTrackpadEngine()
+        tpV.begin(at: CGPoint(x: 200, y: 200), time: 0.0)
+        var upSteps = 0, driftX = 0
+        for i in 1...15 {
+            let (dx, dy) = tpV.update(to: CGPoint(x: 200, y: 200 - CGFloat(i) * 6), time: Double(i) / 60.0)
+            driftX += abs(dx)
+            upSteps += dy
+        }
+        precondition(upSteps <= -3 && driftX == 0)
+
+        var revSteps = 0
+        for i in 1...10 {
+            let (dx, _) = tp60.update(to: CGPoint(x: 296 - CGFloat(i) * 10, y: 200), time: 0.2 + Double(i) / 60.0)
+            revSteps += dx
+        }
+        precondition(revSteps <= -4)
+        tp60.reset()
+        precondition(!tp60.active)
+        print("PASS AW86937 haptics config packing and opt-in 2D spacebar trackpad physics")
+    }
+
+    static func checkAppearanceSchedule() {
+        func makeDate(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int, tz: TimeZone) -> Date {
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = tz
+            return cal.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))!
+        }
+        func localTimes(_ cycle: SolarCycle, in timeZone: TimeZone) -> (Int, Int) {
+            guard case .regular(let rise, let set) = cycle else {
+                preconditionFailure("Expected regular solar cycle")
+            }
+            return (AppearanceSchedule.minuteOfDay(for: rise, in: timeZone),
+                    AppearanceSchedule.minuteOfDay(for: set, in: timeZone))
+        }
+        let shTZ = TimeZone(identifier: "Asia/Shanghai")!
+        let cnLocale = Locale(identifier: "zh_CN")
+        let noonJan = makeDate(2027, 1, 1, 12, 0, tz: shTZ)
+        precondition(AppearanceSchedule.resolveDark(mode: .system, date: noonJan, timeZone: shTZ, locale: cnLocale) == nil)
+        precondition(AppearanceSchedule.resolveDark(mode: .light, date: noonJan, timeZone: shTZ, locale: cnLocale) == false)
+        precondition(AppearanceSchedule.resolveDark(mode: .dark, date: noonJan, timeZone: shTZ, locale: cnLocale) == true)
+
+        // Custom wrap-around schedule: 19:00 -> 07:00
+        let start19 = 19 * 60, end07 = 7 * 60
+        precondition(AppearanceSchedule.resolveDark(mode: .custom, darkStartMinutes: start19, darkEndMinutes: end07,
+                                                    date: makeDate(2027, 1, 1, 18, 59, tz: shTZ), timeZone: shTZ) == false)
+        precondition(AppearanceSchedule.resolveDark(mode: .custom, darkStartMinutes: start19, darkEndMinutes: end07,
+                                                    date: makeDate(2027, 1, 1, 19, 0, tz: shTZ), timeZone: shTZ) == true)
+        precondition(AppearanceSchedule.resolveDark(mode: .custom, darkStartMinutes: start19, darkEndMinutes: end07,
+                                                    date: makeDate(2027, 1, 1, 0, 5, tz: shTZ), timeZone: shTZ) == true)
+        precondition(AppearanceSchedule.resolveDark(mode: .custom, darkStartMinutes: start19, darkEndMinutes: end07,
+                                                    date: makeDate(2027, 1, 1, 6, 59, tz: shTZ), timeZone: shTZ) == true)
+        precondition(AppearanceSchedule.resolveDark(mode: .custom, darkStartMinutes: start19, darkEndMinutes: end07,
+                                                    date: makeDate(2027, 1, 1, 7, 0, tz: shTZ), timeZone: shTZ) == false)
+        // Custom daytime schedule: 12:00 -> 14:00
+        precondition(AppearanceSchedule.resolveDark(mode: .custom, darkStartMinutes: 12 * 60, darkEndMinutes: 14 * 60,
+                                                    date: makeDate(2027, 1, 1, 13, 0, tz: shTZ), timeZone: shTZ) == true)
+        precondition(AppearanceSchedule.resolveDark(mode: .custom, darkStartMinutes: 12 * 60, darkEndMinutes: 14 * 60,
+                                                    date: makeDate(2027, 1, 1, 14, 0, tz: shTZ), timeZone: shTZ) == false)
+
+        // Seasonal variation in Shanghai (CN)
+        let shRegion = AppearanceSchedule.resolveRegion(timeZone: shTZ, locale: cnLocale, date: noonJan)
+        precondition(shRegion.latitude > 30 && shRegion.longitude > 120)
+        let winterCycle = AppearanceSchedule.solarCycle(for: makeDate(2027, 1, 1, 12, 0, tz: shTZ), region: shRegion, timeZone: shTZ)
+        let summerCycle = AppearanceSchedule.solarCycle(for: makeDate(2027, 6, 21, 12, 0, tz: shTZ), region: shRegion, timeZone: shTZ)
+        let (wRise, wSet) = localTimes(winterCycle, in: shTZ)
+        let (sRise, sSet) = localTimes(summerCycle, in: shTZ)
+        precondition(wRise >= 6 * 60 + 40 && wRise <= 7 * 60 + 10)
+        precondition(wSet >= 16 * 60 + 50 && wSet <= 17 * 60 + 20)
+        precondition(sRise >= 4 * 60 + 35 && sRise <= 5 * 60 + 10)
+        precondition(sSet >= 18 * 60 + 45 && sSet <= 19 * 60 + 20)
+        precondition((sSet - sRise) - (wSet - wRise) > 180)
+        precondition(AppearanceSchedule.resolveDark(mode: .solar, date: makeDate(2027, 1, 1, 6, 0, tz: shTZ), timeZone: shTZ, locale: cnLocale) == true)
+        precondition(AppearanceSchedule.resolveDark(mode: .solar, date: makeDate(2027, 1, 1, 12, 0, tz: shTZ), timeZone: shTZ, locale: cnLocale) == false)
+        precondition(AppearanceSchedule.resolveDark(mode: .solar, date: makeDate(2027, 1, 1, 18, 0, tz: shTZ), timeZone: shTZ, locale: cnLocale) == true)
+        precondition(AppearanceSchedule.resolveDark(mode: .solar, date: makeDate(2027, 6, 21, 18, 0, tz: shTZ), timeZone: shTZ, locale: cnLocale) == false)
+
+        // DST transition day (Europe/London 2027-03-28): 00:30 GMT and 12:00 BST must agree on sunrise/sunset!
+        let londonTZ = TimeZone(identifier: "Europe/London")!
+        let londonRegion = AppearanceSchedule.resolveRegion(timeZone: londonTZ, locale: Locale(identifier: "en_GB"), date: noonJan)
+        let dstBefore = AppearanceSchedule.solarCycle(for: makeDate(2027, 3, 28, 0, 30, tz: londonTZ), region: londonRegion, timeZone: londonTZ)
+        let dstAfter = AppearanceSchedule.solarCycle(for: makeDate(2027, 3, 28, 12, 0, tz: londonTZ), region: londonRegion, timeZone: londonTZ)
+        precondition(dstBefore == dstAfter)
+        let (lRise, lSet) = localTimes(dstBefore, in: londonTZ)
+        precondition(lRise >= 6 * 60 + 35 && lRise <= 7 * 60 + 0)
+        precondition(lSet >= 19 * 60 + 15 && lSet <= 19 * 60 + 40)
+
+        // Cross-midnight sunset preservation (fi_FI + GMT+04:30 on 2027-06-20 -> sunset ~00:19, not clamped to 23:59).
+        let tzPlus430 = TimeZone(secondsFromGMT: 4 * 3600 + 30 * 60)!
+        let fiLocale = Locale(identifier: "fi_FI")
+        let fiDate = makeDate(2027, 6, 20, 12, 0, tz: tzPlus430)
+        let fiRegion = AppearanceSchedule.resolveRegion(timeZone: tzPlus430, locale: fiLocale, date: fiDate)
+        let fiCycle = AppearanceSchedule.solarCycle(for: fiDate, region: fiRegion, timeZone: tzPlus430)
+        let (fiRise, fiSet) = localTimes(fiCycle, in: tzPlus430)
+        precondition(fiSet < 60 && fiRise > fiSet)
+        func isDark(_ date: Date) -> Bool {
+            AppearanceSchedule.resolveDark(mode: .solar, date: date, timeZone: tzPlus430, locale: fiLocale)!
+        }
+        precondition(!isDark(makeDate(2027, 6, 20, 0, max(0, fiSet - 5), tz: tzPlus430)))
+        precondition(isDark(makeDate(2027, 6, 20, 0, fiSet + 5, tz: tzPlus430)))
+        precondition(!isDark(fiDate))
+
+        // June 4's sunset is on June 5 at 00:02. June 5's own sunset is two minutes later the next day.
+        let midnight = makeDate(2027, 6, 5, 0, 0, tz: tzPlus430)
+        precondition(!isDark(midnight.addingTimeInterval(60)))
+        precondition(isDark(midnight.addingTimeInterval(120)))
+        let solarPreview = AppearanceSchedule.statusSummary(
+            mode: .solar, darkStartMinutes: start19, darkEndMinutes: end07,
+            date: midnight.addingTimeInterval(120), timeZone: tzPlus430, locale: fiLocale
+        )
+        precondition(solarPreview.isDark == true && solarPreview.headline.contains("次日00:04"))
+
+        func preview(_ mode: KeyboardAppearanceMode, themeDark: Bool) -> Bool? {
+            AppearanceSchedule.statusSummary(
+                mode: mode, darkStartMinutes: start19, darkEndMinutes: end07,
+                themeDark: themeDark, date: makeDate(2027, 1, 1, 19, 0, tz: shTZ), timeZone: shTZ
+            ).isDark
+        }
+        precondition(preview(.system, themeDark: true) == true)
+        precondition(preview(.system, themeDark: false) == false)
+        precondition(preview(.light, themeDark: true) == false)
+        precondition(preview(.custom, themeDark: false) == true)
+
+        // Region override within UTC+8 & polar safety.
+        let sgRegion = AppearanceSchedule.resolveRegion(timeZone: shTZ, locale: Locale(identifier: "en_SG"), date: noonJan)
+        precondition(abs(sgRegion.latitude) < 5.0)
+        let arctic = SolarRegion(name: "Svalbard", latitude: 78.22, longitude: 15.65, sourceLabel: "Arctic")
+        let utc = TimeZone(secondsFromGMT: 0)!
+        precondition(AppearanceSchedule.solarCycle(for: makeDate(2027, 6, 21, 12, 0, tz: utc), region: arctic, timeZone: utc) == .polarDay)
+        precondition(AppearanceSchedule.solarCycle(for: makeDate(2027, 12, 21, 12, 0, tz: utc), region: arctic, timeZone: utc) == .polarNight)
+
+        // DST spring-forward safety: pickerDate preserves exact hour/minute even for DST gap hours (02:30 in America/New_York).
+        var nyCal = Calendar(identifier: .gregorian)
+        nyCal.timeZone = TimeZone(identifier: "America/New_York")!
+        let nyPicker = AppearanceSchedule.pickerDate(forMinutes: 2 * 60 + 30, calendar: nyCal)
+        let nyComps = nyCal.dateComponents([.hour, .minute], from: nyPicker)
+        precondition(nyComps.hour == 2 && nyComps.minute == 30)
+
+        // Opt-in default (.system) and Codable round-trip.
+        var appPrefs = Preferences()
+        precondition(appPrefs.effectiveAppearanceMode == .system)
+        precondition(appPrefs.effectiveDarkStartMinutes == 19 * 60 && appPrefs.effectiveDarkEndMinutes == 7 * 60)
+        appPrefs.effectiveAppearanceMode = .solar
+        appPrefs.effectiveDarkStartMinutes = 20 * 60 + 30
+        appPrefs.effectiveDarkEndMinutes = 6 * 60 + 45
+        let encodedApp = try! JSONEncoder().encode(appPrefs)
+        let decodedApp = try! JSONDecoder().decode(Preferences.self, from: encodedApp)
+        precondition(decodedApp.effectiveAppearanceMode == .solar)
+        precondition(decodedApp.effectiveDarkStartMinutes == 20 * 60 + 30)
+        precondition(decodedApp.effectiveDarkEndMinutes == 6 * 60 + 45)
+        print("PASS scheduled & solar dark mode (DST, cross-midnight, polar safety, opt-in system default)")
+    }
+
+    static func checkSplitOptInOptions() throws {
+        var slots = EldenSlotSelectionStore()
+        let slot = EldenPluginSlot.keyboardLayout.rawValue
+        precondition(slots.activeSlots[slot] == nil)
+        let ipad = "org.elden.builtin.keyboard.layout.split_ipad"
+        precondition(!KeyboardLayoutSpec.defaultEnabledLayoutIds.contains(ipad))
+        slots.activeSlots[slot] = ipad
+        let encoded = try JSONEncoder().encode(slots)
+        let decoded = try JSONDecoder().decode(EldenSlotSelectionStore.self, from: encoded)
+        precondition(decoded.activeSlots[slot] == ipad)
+        print("PASS opt-in iPad split layout defaults and slot persistence")
+    }
+
     @MainActor static func main() async throws {
         setbuf(stdout, nil)
         try await checkShortcuts()
+        try await checkSystemDictation()
         checkCandidateInsertion()
         checkPanelSizes()
         checkPlacements()
         checkOptInLayoutsAndToolbars()
+        checkGripAndRetap()
+        checkHapticsAndSpaceTrackpad()
+        checkAppearanceSchedule()
+        try checkSplitOptInOptions()
         try checkSplit()
         try PackTests.run()
         checkNumberPad()
@@ -435,6 +739,7 @@ struct TypingTests {
         checkKeyClicks()
         checkSpotlight()
         try checkWebFocus()
+        checkEventDrivenPolicies()
         let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try "ni 泥 1\nni 你 100\nhao 好 90\n".write(to: fixture, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: fixture) }

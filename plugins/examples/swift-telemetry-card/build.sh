@@ -10,6 +10,10 @@ codesign --force --sign - "$OUT"
 echo "[OK] Built $OUT"
 
 if [ "${1:-}" = "--install" ]; then
+  if [ "$(plutil -extract id raw -o - "$DIR/manifest.json" | tr '[:upper:]' '[:lower:]')" = com.elden.example.swift-telemetry-card ]; then
+    echo "请先将 manifest.json 中的示例 ID 改为自己的插件 ID。" >&2
+    exit 1
+  fi
   DEST="$HOME/Library/Application Support/Elden/Plugins/swift-telemetry-card"
   mkdir -p "$DEST"
   cp "$DIR/manifest.json" "$OUT" "$DEST/"

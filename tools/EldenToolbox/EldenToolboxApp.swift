@@ -145,6 +145,7 @@ final class ToolboxViewModel: ObservableObject {
     @Published var storeCatalogItems: [PluginStore.Listing] = []
     private var storeRefreshTask: Task<Void, Never>?
     private var pluginRefreshTask: Task<Void, Never>?
+    private var pluginRefreshQueued = false
     @Published var storeLoading = false
     @Published var storeStatusMessage = ""
     @Published var installingStoreItemId: String? = nil
@@ -621,15 +622,21 @@ final class ToolboxViewModel: ObservableObject {
         }
     }
 
-    func refreshPluginsOnly() {
-        pluginRefreshTask?.cancel()
-        pluginRefreshTask = Task {
-            let items = await Task.detached(priority: .userInitiated) { Self.loadPlugins() }.value
-            guard !Task.isCancelled else { return }
-            self.plugins = items
-            self.slotStore = EldenSlotSelectionStore.load()
-            self.feedStore = EldenPluginFeedStore.load()
+    // Coalesce notifications into the next scan. An install must await a scan started after its write.
+    @discardableResult
+    func refreshPluginsOnly() -> Task<Void, Never> {
+        if pluginRefreshQueued, let pluginRefreshTask { return pluginRefreshTask }
+        let previous = pluginRefreshTask
+        pluginRefreshQueued = true
+        let scan = Task {
+            await previous?.value
+            pluginRefreshQueued = false
+            plugins = await Task.detached(priority: .userInitiated) { Self.loadPlugins() }.value
+            slotStore = EldenSlotSelectionStore.load()
+            feedStore = EldenPluginFeedStore.load()
         }
+        pluginRefreshTask = scan
+        return scan
     }
 
     nonisolated static func describePackError(_ err: EldenPackInstaller.InstallError) -> String {
@@ -802,7 +809,9 @@ final class ToolboxViewModel: ObservableObject {
         let sources = feedStore
         let store = PluginStore()
         storeRefreshTask = Task {
+            let local = refreshPluginsOnly()
             let result = await store.load(sources, force: force)
+            await local.value
             guard !Task.isCancelled else { return }
             storeCatalogItems = result.listings
             storeLoading = false
@@ -813,8 +822,11 @@ final class ToolboxViewModel: ObservableObject {
         }
     }
 
-    func installStoreItem(_ item: EldenStoreCatalogItem) {
-        guard installingStoreItemId == nil, PluginStore.valid(item) else { return }
+    func installStoreItem(_ listing: PluginStore.Listing) {
+        let item = listing.item
+        let local = plugins.first { $0.id.lowercased() == listing.id }
+        guard installingStoreItemId == nil, PluginStore.valid(item),
+              listing.installState(for: local?.plugin) != .installed else { return }
         installingStoreItemId = item.id
         Task {
             let (installed, errMsg) = await Task.detached(priority: .userInitiated) { () -> (EldenPackInstaller.InstallResult?, String?) in
@@ -856,6 +868,7 @@ final class ToolboxViewModel: ObservableObject {
                 }
                 return (nil, checksumFailure ?? "全部镜像均下载失败，请检查网络或手动拖入 .eldenpack")
             }.value
+            await refreshPluginsOnly().value
             self.installingStoreItemId = nil
             if let res = installed {
                 DistributedNotificationCenter.default().postNotificationName(
@@ -864,7 +877,6 @@ final class ToolboxViewModel: ObservableObject {
                     EldenPluginPaths.reloadSlotsNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
                 let next = res.kind.executesCode ? "请在「已安装与权限」确认权限后启用。" : "请在「外观与插槽」中选用。"
                 self.showBanner("已安装「\(item.name)」。" + next)
-                self.refreshPluginsOnly()
             } else {
                 self.showBanner("安装失败：\(errMsg ?? "未知错误")", isError: true)
             }
@@ -2343,8 +2355,8 @@ private struct PluginsPage: View {
                 Button {
                     DistributedNotificationCenter.default().postNotificationName(
                         EldenPluginPaths.reloadNotificationName, object: nil, userInfo: nil, deliverImmediately: true)
-                    vm.refreshPluginsOnly()
                     if selectedTab == 2 { vm.refreshStoreFeeds() }
+                    else { vm.refreshPluginsOnly() }
                 } label: {
                     Label("刷新", systemImage: "arrow.clockwise")
                         .lineLimit(1)
@@ -2628,6 +2640,7 @@ private struct PluginsPage: View {
                 ForEach(visibleItems) { entry in
                     let it = entry.item
                     let installed = vm.plugins.first { $0.id.lowercased() == entry.id }
+                    let state = entry.installState(for: installed?.plugin)
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text(it.name).font(.headline).lineLimit(1)
@@ -2663,12 +2676,12 @@ private struct PluginsPage: View {
                                     .controlSize(.small)
                                     .disabled(vm.installingStoreItemId != nil)
                             }
-                            if let installed, installed.plugin.source != .user ||
-                                installed.plugin.manifest.version.compare(it.version, options: .numeric) != .orderedAscending {
-                                Text("已安装").font(.caption)
-                            } else {
-                                Button(vm.installingStoreItemId == it.id ? "安装中…" : (installed == nil ? "安装" : "更新")) {
-                                    vm.installStoreItem(it)
+                            if state != .available {
+                                Text("已安装").font(.caption).foregroundStyle(.secondary)
+                            }
+                            if state != .installed {
+                                Button(vm.installingStoreItemId == it.id ? "安装中…" : (state == .update ? "更新" : "安装")) {
+                                    vm.installStoreItem(entry)
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)

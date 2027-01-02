@@ -15,6 +15,7 @@ applet() {
     local js="$work/$name.js"
     echo "var eldenRole = '$name'" > "$js"
     cat "$source.js" >> "$js"
+    if [[ "$source" == Display || "$source" == Gestures ]]; then cat DesktopPanel.js >> "$js"; fi
     if [[ "$source" == Display ]]; then cat layout.js >> "$js"; fi
     compile "$work/$name" "$assets/$name.app" "$name" "$icon"
     local plist="$assets/$name.app/Contents/Info.plist"

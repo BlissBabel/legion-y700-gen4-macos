@@ -281,11 +281,9 @@ ObjC.registerSubclass({name:"Y700GestureActions",superclass:"NSObject",methods:{
     "scaleTimeout:":method(function(){
         scaleTimeout = null
         gestureViews.scaleStatus.stringValue = "请仅使用内屏，并检查手势服务"
-    }),
-    "close:":method(function(){ $.NSApplication.sharedApplication.terminate(null) })
+    })
 }})
 function run() {
-    var app = $.NSApplication.sharedApplication
     gestureController = $.Y700GestureActions.alloc.init
     if (typeof eldenRole !== "undefined") {
         $.NSDistributedNotificationCenter.defaultCenter.addObserverSelectorNameObject(
@@ -294,12 +292,8 @@ function run() {
     var screen = $.NSScreen.mainScreen
     if (!screen || screen.isNil()) screen = $.NSScreen.screens.firstObject
     var visible = screen && !screen.isNil() ? screen.visibleFrame : $.NSMakeRect(0,0,430,700)
-    var height = Math.min(648, Math.max(520, Math.floor(visible.size.height - 38)))
-    win = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer($.NSMakeRect(0,0,430,height),7,2,false)
-    win.title = "Y700 手势"
-    win.releasedWhenClosed = false
-    win.titlebarAppearsTransparent = true
-    glassWindow(win,18)
+    var height = Math.min(648, Math.max(520, Math.floor(visible.size.height - 54)))
+    win = desktopPanel.create("全面屏手势",height)
     var parent = win.contentView
     function toggle(y,title,icon,action) {
         parent.addSubview(roundedBox($.NSMakeRect(16,y,398,44),14,rgba(0.65,0.8,1,0.10)))
@@ -369,27 +363,12 @@ function run() {
     restore.controlSize = 3
     parent.addSubview(restore)
     var center = $.NSNotificationCenter.defaultCenter
-    center.addObserverSelectorNameObject(gestureController,"close:",$.NSWindowWillCloseNotification,win)
     center.addObserverSelectorNameObject(gestureController,"active:",$.NSWindowDidBecomeKeyNotification,win)
     center.addObserverSelectorNameObject(gestureController,"screen:",$.NSApplicationDidChangeScreenParametersNotification,$())
     $.NSDistributedNotificationCenter.defaultCenter.addObserverSelectorNameObject(
         gestureController,"scaleAck:",$("local.y700guide.scale.ack"),$("Y700Tablet"))
     gestureSync()
     updateScale()
-    placeWindow()
-    win.makeKeyAndOrderFront(null)
-    app.activateIgnoringOtherApps(true)
+    desktopPanel.attach()
 }
-function placeWindow() {
-    if (!win) return
-    win.center
-    var frame = win.frame
-    var screen = win.screen
-    if (!screen || screen.isNil()) screen = $.NSScreen.mainScreen
-    if (!screen || screen.isNil()) return
-    var area = screen.visibleFrame
-    var x = Math.max(area.origin.x,Math.min(frame.origin.x,area.origin.x+area.size.width-frame.size.width))
-    var y = Math.max(area.origin.y,Math.min(frame.origin.y,area.origin.y+area.size.height-frame.size.height))
-    if (x !== frame.origin.x || y !== frame.origin.y) win.setFrameOrigin($.NSMakePoint(x,y))
-}
-function reopen(){ if (win) { placeWindow(); win.makeKeyAndOrderFront(null) } }
+function reopen(){ desktopPanel.show() }

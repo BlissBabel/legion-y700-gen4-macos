@@ -10,6 +10,7 @@ struct SplitWindowTests {
         EldenKeyboardAppDelegate().verifyPresentation()
         let canvas = FullKeyboardCanvasView(frame: CGRect(x: 0, y: 0, width: 800, height: 300), preview: true)
         canvas.model = KeyboardState()
+        canvas.verifySpaceTrackpad()
         canvas.verifySingleSymbols()
         canvas.verifyLayout()
     }
@@ -67,6 +68,80 @@ private extension EldenKeyboardAppDelegate {
         model.action?("收起")
         check(false)
         print("PASS external keyboard pause, focus, retained editor, re-entry and blur, split =", model.prefs.split)
+    }
+
+    func verifyLockedWake() {
+        screenLocked = true
+        updateSessionUnlockTimer()
+        precondition(sessionUnlockTimer?.isValid == true)
+        handleFocusActivity(NSWorkspace.screensDidSleepNotification) { true }
+        precondition(sessionUnlockTimer == nil)
+        handleFocusActivity(NSWorkspace.sessionDidResignActiveNotification) { true }
+        handleFocusActivity(NSWorkspace.screensDidWakeNotification) { true }
+        precondition(sessionUnlockTimer == nil)
+        handleFocusActivity(NSWorkspace.sessionDidBecomeActiveNotification) { true }
+        precondition(screenLocked && sessionUnlockTimer?.isValid == true)
+        handleFocusActivity(NSWorkspace.screensDidSleepNotification) { true }
+        handleFocusActivity(NSWorkspace.screensDidWakeNotification) { true }
+        precondition(screenLocked && sessionUnlockTimer?.isValid == true)
+        screenLocked = false
+        updateSessionUnlockTimer()
+        print("PASS unlock fallback resumes after locked display and session wake")
+    }
+
+    func verifySplitAppearance() {
+        let savedTheme = model.activeTheme.id
+        defer {
+            model.prefs.effectiveAppearanceMode = .system
+            model.selectTheme(savedTheme)
+        }
+        model.selectTheme("org.elden.builtin.keyboard.theme.frosted_dark")
+        precondition(panel.appearance?.name == .darkAqua)
+        model.prefs.effectiveAppearanceMode = .light
+        for wing in [panel!, rightPanel!] {
+            precondition(wing.appearance?.name == .aqua)
+            let content = wing.contentView as! KeyboardContentView
+            precondition(content.split && content.themeSpec.material == .frosted)
+            precondition(!content.subviews.contains { $0.identifier?.rawValue == "elden-theme-tint" })
+        }
+        model.prefs.effectiveAppearanceMode = .solar
+        precondition(appearanceTimer?.isValid == true && panel.appearance?.name == rightPanel?.appearance?.name)
+        model.prefs.effectiveAppearanceMode = .system
+        precondition(appearanceTimer == nil && rightPanel?.appearance?.name == .darkAqua)
+        print("PASS split keyboard appearance, independent wing backgrounds and opt-in timer")
+    }
+
+    func verifySplitPacks() {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let packs = root.appendingPathComponent("plugins/builtin/keyboard-packs")
+        let empty = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let slotURL = empty.appendingPathComponent("slots.json")
+        defer { try? FileManager.default.removeItem(at: empty) }
+        func snapshot() -> KeyboardPackSnapshot {
+            KeyboardPackRegistry.loadSnapshot(
+                builtinDir: packs, adminDir: empty, userDir: empty.appendingPathComponent("Plugins"),
+                slotStateURL: slotURL, safeModeFlagURL: empty.appendingPathComponent("safe"))
+        }
+        model.prefs.selectLayout(.split, splitInput: .touch)
+        for (ipad, glass) in [(true, false), (true, true), (false, true), (false, false)] {
+            var slots = EldenSlotSelectionStore()
+            if ipad { slots.activeSlots["keyboard.layout"] = "org.elden.builtin.keyboard.layout.split_ipad" }
+            if glass { slots.activeSlots["keyboard.theme"] = "org.elden.builtin.keyboard.theme.split_liquid_glass" }
+            try! slots.save(to: slotURL)
+            model.packSnapshot = snapshot()
+            applyTheme(model.activeTheme)
+            precondition(canvas.window === panel && canvas.rightView?.window === rightPanel)
+            precondition(panel.hasShadow == glass && rightPanel?.hasShadow == glass)
+            for mode in [KeyboardAppearanceMode.light, .dark] {
+                model.prefs.effectiveAppearanceMode = mode
+                let expected: NSAppearance.Name = mode == .light ? .aqua : .darkAqua
+                precondition(panel.appearance?.name == expected && rightPanel?.appearance?.name == expected)
+            }
+            model.prefs.effectiveAppearanceMode = .system
+            canvas.verifySplitKeys(ipad: ipad)
+        }
+        print("PASS split keyboard pack switching, dual glass containers and key hit testing")
     }
 
     func verifyPresentation() {
@@ -155,13 +230,74 @@ private extension EldenKeyboardAppDelegate {
         hidePanel()
         verifyFocus()
         model.prefs.board = .split
+        verifySplitAppearance()
         verifyFocus()
+        verifySplitPacks()
+        verifyLockedWake()
         print("PASS live presentation switching, toolbar, nonblocking gap and transparency")
     }
 }
 
 @MainActor
 private extension FullKeyboardCanvasView {
+    func verifySpaceTrackpad() {
+        model.previewText = ""
+        model.prefs = Preferences()
+        model.prefs.board = .touch
+        model.prefs.glide = true
+        model.sourceMode = .english
+        lexicon = try! Lexicon(url: URL(fileURLWithPath: "Pinyin.txt"))
+        switchPage()
+        _ = capsTracker.syncSystemCapsLock(false)
+        func center(_ id: String) -> CGPoint {
+            let rect = keyRects.first { $0.0.id == id }!.1
+            return CGPoint(x: rect.midX, y: rect.midY)
+        }
+        let space = center("space")
+        let shift = center("lshift")
+        pointerDown(token: 1, point: space)
+        precondition(activeSlots[1]?.repeatTickTimer != nil)
+        pointerUp(token: 1, point: space, cancelled: false)
+        precondition(model.previewText == " ")
+
+        model.prefs.effectiveSpaceTrackpad2D = true
+        pointerDown(token: 1, point: space)
+        pointerDown(token: 2, point: shift)
+        activeSlots[1]?.holdTimer?.fire()
+        precondition(isSpaceTrackpadActive && effectiveFlags().contains(.maskShift))
+        pointerUp(token: 2, point: shift, cancelled: false)
+        precondition(effectiveFlags().isEmpty)
+        pointerUp(token: 1, point: space, cancelled: false)
+
+        pointerDown(token: 3, point: center("a"))
+        pointerMoved(token: 3, point: center("d"))
+        precondition(trail.path != nil)
+        pointerDown(token: 4, point: space)
+        pointerMoved(token: 4, point: center("f"))
+        precondition(trail.path == nil && rightTrail.path == nil && isTrackpadSelecting)
+        pointerUp(token: 3, point: center("d"), cancelled: false)
+        precondition(isSpaceTrackpadActive && !isTrackpadSelecting)
+        pointerUp(token: 4, point: center("f"), cancelled: true)
+        precondition(!isSpaceTrackpadActive && activeSlots.isEmpty && model.previewText == " ")
+        print("PASS Space repeat, Shift during pending trackpad hold, glide handoff and cancellation")
+    }
+
+    func verifySplitKeys(ipad: Bool) {
+        for numberRow in [false, true] {
+            model.prefs.numberRow = numberRow
+            let comma = keyRects.first { $0.0.id == "comma" }!.1
+            let dot = keyRects.first { $0.0.id == "dot" }!.1
+            precondition((comma.midY == dot.midY) == ipad)
+            precondition(keyRects.filter { $0.0.id == "space" }.count == 2)
+            let right = rightView!.bounds.offsetBy(dx: rightOffset.x, dy: rightOffset.y)
+            for (key, rect) in keyRects {
+                precondition(bounds.contains(rect) || right.contains(rect))
+                precondition(hitKeyAndRect(at: CGPoint(x: rect.midX, y: rect.midY))?.0.id == key.id)
+            }
+        }
+        model.prefs.numberRow = false
+    }
+
     func verifySingleSymbols() {
         model.previewText = ""
         model.prefs = Preferences()

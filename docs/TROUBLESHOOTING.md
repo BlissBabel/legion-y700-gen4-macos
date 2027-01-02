@@ -5,7 +5,7 @@
 <!-- AUTO-INDEX:START -->
 ## 快速排障索引（症状 / 报错签名速查）
 
-> **命令行检索**覆盖本文、全部 178 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
+> **命令行检索**覆盖本文、全部 179 条 Pitfall 与 `AI_AGENT_PLAYBOOK.md`，无需安装额外依赖。<br>
 > `python3 scripts/elden_kb.py search "<报错码或症状>" --json` · `python3 scripts/elden_kb.py diagnose <黑匣子日志.txt>`
 
 | 章节 | 症状 / 排障主题 | 关联 Pitfall | 跳转 |
@@ -609,5 +609,12 @@ fi
   - 实机反馈两类现象：① 先进入 `s2idle` 深睡再插充电器，可能锁死约 `14 V` 且 `IsCharging=0`，唤醒后仍净放电，**临时规避为重新拔插一次充电线**；② 亮屏正常 PPS 快充后再进入长时间深睡，可能几分钟后中途断充，唤醒后无需拔插约 8 秒自动恢复。
 - **连接 4K60 外接 DP 显示器时用 `EldenUnlock` 解锁瞬间仅剩背光假死（Issue #90，待对照验证）**：
   - 社区报告在 `v1.0.3-elden` 下连接 4K60 DP 外屏后通过 `EldenUnlock` 解锁进入桌面瞬间可能内外屏假死；如遇到同类问题，建议先升级最新工具箱与内核并采集复现后的黑匣子日志反馈。
-- **`EldenKeyboard 3.4` 离线语音「按住说」按下无反应（Issue #88，排查中）**：
-  - 社区报告在 `v1.0.4-elden` 上模型已就位但按住「按住说」未触发录音；排查时请先确认麦克风权限与独立语音模型状态，并附带 `EldenKeyboard` 版本与系统日志反馈。
+- **`EldenKeyboard 3.4` 离线语音「按住说」按下无反应（Issue #88）**：
+  - **常见原因与逐项排查**：
+    1. **检查语音组件**。使用控制中心时查看 `EldenCenter.app`，独立键盘查看 `EldenKeyboard.app`。确认应用包内的 `Contents/Info.plist` 含 `NSMicrophoneUsageDescription`，并且 `Contents/Resources/TinyASR-LICENSE.txt` 存在。缺失时更新对应组件。
+    2. **确认已切换至本机语音引擎**：默认语音引擎为「豆包输入法」，需进入「键盘设置 → 快捷键 → 语音输入 → 语音引擎」选择「本机识别」（TinyASR）。若仍选中「豆包」，按住时顶栏会显示「豆包语音（按住 ⌃Z）」等快捷键提示。
+    3. **核对 `~/Library/Application Support/Elden/TinyASR/c2e03f26/` 下的模型文件**：
+       - `auto`（中英文自动识别）模式必需 `silero_vad.onnx`、`tinylid.bin`、`zh.tzf` 与 `en-ru-uk.tzf`（四项缺一不可，且文件字节数须与目录定义一致）。
+       - **`en-es-it-pt.tzf` 仅覆盖西班牙语、意大利语与葡萄牙语，不含英语**，无法替代 `en-ru-uk.tzf`；如仅需中文识别，可在设置中将「识别语言」切换为「中文（简体）」或「中文（繁體）」（仅需 `silero_vad.onnx` 与 `zh.tzf`）。
+       - **`tinypar.tpar` 非本应用必需文件**，放入或缺失均不影响 TinyASR 本机识别。
+    4. **检查权限**。在「系统设置 → 隐私与安全性」中为 `EldenCenter` 开启辅助功能和麦克风权限。独立运行时给 `EldenKeyboard` 授权，旧版状态栏托管时给 `EldenStatus` 授权。授权后点回目标输入框重新按住录音。

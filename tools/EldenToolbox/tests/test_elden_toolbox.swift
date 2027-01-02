@@ -869,14 +869,35 @@ struct TestEldenToolbox {
             precondition(legacy.githubEnabled)
             let discovered = EldenPluginDiscovery.discoverAll(builtinDir: cache, adminDir: cache, userDir: pluginRoot)
             let theme = discovered.first!
+            precondition(frost.installState(for: theme) == .installed)
+            func listing(version: String) throws -> PluginStore.Listing {
+                var fields = try JSONSerialization.jsonObject(with: metadata) as! [String: Any]
+                fields["version"] = version
+                fields["id"] = frost.id.uppercased()
+                let data = try JSONSerialization.data(withJSONObject: fields)
+                return PluginStore.Listing(feedName: frost.feedName,
+                    item: try JSONDecoder().decode(EldenStoreCatalogItem.self, from: data))
+            }
+            let older = try listing(version: "0.9.9")
+            let newer = try listing(version: "1.0.10")
+            precondition(older.installState(for: theme) == .installed && newer.installState(for: theme) == .update)
+            if case .success = EldenPackInstaller.install(packURL: generated.appendingPathComponent("dist/plugin.eldenpack"),
+                                                          destinationDir: pluginRoot, listing: frost.item) {
+                preconditionFailure("store installed the same version twice")
+            }
             var disabled = EldenPluginTrustStore()
             disabled.setEnabled(theme, enabled: false)
             let trust = emptyDir.appendingPathComponent("plugin_state.json")
             try disabled.save(to: trust)
             precondition(EldenPluginDiscovery.enabledPacks(builtinDir: cache, adminDir: cache, userDir: pluginRoot).isEmpty)
+            func localTheme() -> EldenDiscoveredPlugin? {
+                EldenPluginDiscovery.discoverAll(builtinDir: cache, adminDir: cache, userDir: pluginRoot).first
+            }
+            precondition(frost.installState(for: localTheme()) == .installed)
             try EldenPackInstaller.uninstall(theme, directory: pluginRoot, trustURL: trust,
                                              slotURL: emptyDir.appendingPathComponent("slot_state.json"))
             precondition(EldenPluginTrustStore.load(from: trust).records.isEmpty)
+            precondition(frost.installState(for: localTheme()) == .available)
             print("PASS: generated GitHub template, topic discovery, repository binding, cache, install, disable and removal")
             var totalBuiltinPacks = 0
             for group in ["keyboard-packs", "center-packs", "overlay-packs", "trackpad-packs", "lockscreen-packs", "automation-packs"] {
@@ -884,7 +905,7 @@ struct TestEldenToolbox {
                 let found = EldenPluginDiscovery.discoverAll(builtinDir: gDir, adminDir: emptyDir, userDir: emptyDir)
                 totalBuiltinPacks += found.count
             }
-            precondition(totalBuiltinPacks == 31, "expected 31 bundled v2/v2.1 packs (13+3+3+5+3+4), got \(totalBuiltinPacks)")
+            precondition(totalBuiltinPacks == 33, "expected 33 bundled v2/v2.1 packs (15+3+3+5+3+4), got \(totalBuiltinPacks)")
         } else {
             assertionFailure("could not locate registry/plugins-v2.json from \(cwd.path)")
         }

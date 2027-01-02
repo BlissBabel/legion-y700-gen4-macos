@@ -93,6 +93,83 @@ struct EditorTap {
     }
 }
 
+/// Lenient touch tap detector used only when the keyboard is hidden and the user
+/// taps a manually dismissed input box to reopen it. Tolerates natural touchscreen
+/// finger roll (up to 28pt) and handles mouse-up even if mouse-down was not delivered,
+/// while rejecting explicit cancellations and scroll/drag gestures beyond `maxDrift`.
+struct ReopenTap {
+    private var down: CGPoint?
+    private var dragged = false
+    private var cancelled = false
+    let maxDrift: CGFloat
+
+    init(maxDrift: CGFloat = 28) {
+        self.maxDrift = maxDrift
+    }
+
+    mutating func start(_ point: CGPoint) {
+        down = point
+        dragged = false
+        cancelled = false
+    }
+
+    mutating func cancel() {
+        down = nil
+        dragged = false
+        cancelled = true
+    }
+
+    mutating func moved(_ point: CGPoint) {
+        if let down, hypot(point.x - down.x, point.y - down.y) > maxDrift {
+            dragged = true
+        }
+    }
+
+    mutating func finish(_ point: CGPoint, requireStart: Bool = false) -> Bool {
+        moved(point)
+        let accepted = !dragged && !cancelled && (!requireStart || down != nil)
+        down = nil
+        dragged = false
+        cancelled = false
+        return accepted
+    }
+}
+
+/// Returns true when an ancestor AX container is a compact input box wrapper
+/// (e.g. a padded chat composer `AXGroup`/`AXScrollArea` around a single-line editable leaf)
+/// rather than a full page or window.
+func isCompactEditorContainer(role: String?, frame: CGRect?, maxHeight: CGFloat = 320) -> Bool {
+    guard let role, ["AXGroup", "AXScrollArea", "AXTextArea", "AXTextField"].contains(role),
+          let frame, frame.width > 0, frame.height > 0, frame.height <= maxHeight else {
+        return false
+    }
+    return true
+}
+
+/// Bounds compact-ancestor retap matches to the composer padding near the actual editor frame
+/// so tapping blank space elsewhere inside a short form never reopens a dismissed keyboard.
+func isPointNearEditorForCompactContainer(_ point: CGPoint, editorFrame: CGRect?,
+                                          containerFrame: CGRect?, margin: CGFloat = 24) -> Bool {
+    guard let editorFrame, !editorFrame.isEmpty, let containerFrame, containerFrame.contains(point) else {
+        return false
+    }
+    return editorFrame.insetBy(dx: -margin, dy: -margin).contains(point)
+}
+
+/// Resolves global AppKit and CoreGraphics screen coordinates for an NSEvent, preferring
+/// direct-touch / event-carried coordinates over `NSEvent.mouseLocation` (which stays stale
+/// under macOS direct touch).
+func resolveGlobalEventPoints(cgLocation: CGPoint?, eventLocation: CGPoint,
+                              mouseLocation: CGPoint, primaryMaxY: CGFloat) -> (appKit: CGPoint, cg: CGPoint) {
+    if let cg = cgLocation, cg != .zero {
+        return (CGPoint(x: cg.x, y: primaryMaxY - cg.y), cg)
+    }
+    if eventLocation != .zero {
+        return (eventLocation, CGPoint(x: eventLocation.x, y: primaryMaxY - eventLocation.y))
+    }
+    return (mouseLocation, CGPoint(x: mouseLocation.x, y: primaryMaxY - mouseLocation.y))
+}
+
 /// Evaluates whether a screen click point belongs to the focused editor.
 /// Uses the element's AX frame (expanded by `margin`) when available, and otherwise falls back
 /// to an explicit AX hit-test callback. Never treats an unresolvable frame as a hit.
@@ -277,5 +354,284 @@ enum UnicodeTextChunker {
             i = end
         }
         return out
+    }
+}
+
+/// Event-driven focus cadence policy: replaces unconditional 150 ms polling with
+/// AXObserver/NSWorkspace/IOHIDManager callbacks plus an adaptive low-frequency
+/// safety sweep (or 0 Hz pause when sleeping, locked, disabled, or external-suppressed).
+struct FocusSchedulePolicy: Equatable {
+    static let eventDebounce: Double = 0.025
+    static let returnCheckDelay: Double = 0.060
+    static let untrustedBackoff: Double = 1.5
+    static let observerActiveVisible: Double = 0.45
+    static let observerActiveHidden: Double = 1.2
+    static let observerWebPending: Double = 0.30
+    static let fallbackNoObserver: Double = 0.25
+
+    static func sweepInterval(
+        sleeping: Bool,
+        screenLocked: Bool,
+        autoEnabled: Bool,
+        panelVisible: Bool,
+        axTrusted: Bool,
+        externalConnected: Bool,
+        observerAttached: Bool,
+        webPending: Bool
+    ) -> Double? {
+        if sleeping || screenLocked { return nil }
+        if !autoEnabled && !panelVisible { return nil }
+        if externalConnected && !panelVisible { return nil }
+        if !axTrusted { return untrustedBackoff }
+        if !observerAttached { return fallbackNoObserver }
+        if webPending { return observerWebPending }
+        return panelVisible ? observerActiveVisible : observerActiveHidden
+    }
+}
+
+/// Kernel-atomic per-user exclusive file lock (`flock`) for single-instance launches.
+/// Serializes overlapping launches in the kernel so exactly one instance survives,
+/// automatically releases on crash/exit, supports `--replace-pid` restarts, and
+/// leaves `--preview-t9` processes completely isolated.
+final class SingleInstanceLock: @unchecked Sendable {
+    enum AcquireResult {
+        case acquired(SingleInstanceLock)
+        case alreadyHeld(ownerToken: String?)
+        case unavailable
+    }
+
+    private let guardLock = NSLock()
+    private var fd: Int32
+    let ownerToken: String
+    let showRequestPath: String
+
+    private init(fd: Int32, path: String, ownerToken: String) {
+        self.fd = fd
+        self.ownerToken = ownerToken
+        self.showRequestPath = Self.showRequestPath(for: path)
+    }
+
+    deinit { release() }
+
+    func release() {
+        guardLock.lock()
+        let cur = fd
+        fd = -1
+        guardLock.unlock()
+        if cur >= 0 {
+            if Self.readTokenFile(path: showRequestPath) == ownerToken {
+                _ = unlink(showRequestPath)
+            }
+            _ = ftruncate(cur, 0)
+            _ = flock(cur, LOCK_UN)
+            close(cur)
+        }
+    }
+
+    static func defaultPath(uid: uid_t = getuid()) -> String {
+        let base = NSTemporaryDirectory()
+        let sep = base.hasSuffix("/") ? "" : "/"
+        return "\(base)\(sep)org.elden.EldenKeyboard.\(uid).lock"
+    }
+
+    static func showRequestPath(for lockPath: String = defaultPath()) -> String {
+        "\(lockPath).show"
+    }
+
+    private static func readToken(fd: Int32) -> String? {
+        var buf = [UInt8](repeating: 0, count: 128)
+        let n = pread(fd, &buf, buf.count, 0)
+        guard n > 0 else { return nil }
+        guard let raw = String(bytes: buf[0..<Int(n)], encoding: .utf8),
+              let nl = raw.firstIndex(of: "\n") else { return nil }
+        let token = String(raw[..<nl]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return token.isEmpty ? nil : token
+    }
+
+    private static func liveOwnerToken(fd: Int32) -> String? {
+        // A crash releases flock without clearing the previous owner's token.
+        guard let token = readToken(fd: fd), let separator = token.firstIndex(of: ":"),
+              let pid = pid_t(token[..<separator]), pid > 0,
+              kill(pid, 0) == 0 || errno == EPERM else { return nil }
+        return token
+    }
+
+    private static func readTokenFile(path: String) -> String? {
+        let rfd = open(path, O_RDONLY | O_CLOEXEC)
+        guard rfd >= 0 else { return nil }
+        defer { close(rfd) }
+        return readToken(fd: rfd)
+    }
+
+    /// Persists a pending show request scoped to `ownerToken` so an overlapping launch that
+    /// loses the lock before the winning instance finishes registering its observer is never
+    /// dropped, while stale markers from exited owners are rejected by later instances.
+    static func recordShowRequest(lockPath: String = defaultPath(), ownerToken: String) {
+        guard !ownerToken.isEmpty else { return }
+        let marker = showRequestPath(for: lockPath)
+        let tmp = "\(marker).\(getpid()).\(UUID().uuidString)"
+        let mfd = open(tmp, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard mfd >= 0 else { return }
+        var payload = "\(ownerToken)\n"
+        let written = payload.withUTF8 { buf in
+            pwrite(mfd, buf.baseAddress, buf.count, 0)
+        }
+        close(mfd)
+        if written == payload.utf8.count {
+            if rename(tmp, marker) != 0 {
+                _ = unlink(tmp)
+            }
+        } else {
+            _ = unlink(tmp)
+        }
+    }
+
+    /// Atomically consumes a pending show request only if it targets this lock owner.
+    /// Any stale marker belonging to an earlier exited owner is cleaned up and ignored.
+    func consumeShowRequest() -> Bool {
+        guard let markerToken = Self.readTokenFile(path: showRequestPath) else {
+            return false
+        }
+        _ = unlink(showRequestPath)
+        return markerToken == ownerToken
+    }
+
+    static func acquire(
+        path: String = defaultPath(),
+        waitTimeout: TimeInterval = 0,
+        pollIntervalUs: useconds_t = 20_000
+    ) -> AcquireResult {
+        let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { return .unavailable }
+        let deadline = waitTimeout > 0 ? (Date().timeIntervalSinceReferenceDate + waitTimeout) : 0
+        while true {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                let token = "\(getpid()):\(UUID().uuidString)"
+                _ = ftruncate(fd, 0)
+                var payload = "\(token)\n"
+                _ = payload.withUTF8 { buf in
+                    pwrite(fd, buf.baseAddress, buf.count, 0)
+                }
+                return .acquired(SingleInstanceLock(fd: fd, path: path, ownerToken: token))
+            }
+            let err = errno
+            if err == EINTR { continue }
+            guard err == EWOULDBLOCK || err == EAGAIN else {
+                close(fd)
+                return .unavailable
+            }
+            if waitTimeout <= 0 || Date().timeIntervalSinceReferenceDate >= deadline {
+                var ownerToken = liveOwnerToken(fd: fd)
+                for _ in 0..<50 {
+                    if ownerToken != nil { break }
+                    usleep(1_000)
+                    ownerToken = liveOwnerToken(fd: fd)
+                }
+                close(fd)
+                return .alreadyHeld(ownerToken: ownerToken)
+            }
+            usleep(pollIntervalUs)
+        }
+    }
+}
+
+/// Single-instance launch guard compatible with intentional in-app restarts (`--replace-pid`)
+/// and isolated `--preview-t9` preview processes.
+struct SingleInstancePolicy: Equatable {
+    enum LaunchAction: Equatable {
+        case run
+        case forwardAndExit(show: Bool)
+    }
+
+    static let replacePidFlag = "--replace-pid"
+    static let previewFlag = "--preview-t9"
+    static let replaceWaitTimeout: TimeInterval = 5.0
+
+    static func replacedPid(in arguments: [String]) -> Int32? {
+        guard let idx = arguments.firstIndex(of: replacePidFlag),
+              arguments.indices.contains(idx + 1),
+              let pid = Int32(arguments[idx + 1]), pid > 0 else { return nil }
+        return pid
+    }
+
+    static func isPreviewLaunch(arguments: [String]) -> Bool {
+        arguments.contains(previewFlag)
+    }
+
+    static func wantsShow(arguments: [String]) -> Bool {
+        arguments.contains("--show") || !arguments.contains("--background")
+    }
+
+    /// Serialized single-instance gate backed by `SingleInstanceLock`:
+    /// - `--preview-t9` never contends for the normal instance lock.
+    /// - `--replace-pid <pid>` waits up to `replaceTimeout` for the departing instance
+    ///   to release its exclusive lock before taking over.
+    /// - Concurrent normal launches serialize atomically in the kernel so exactly one
+    ///   process wins and every losing process forwards and exits.
+    static func acquireOrForward(
+        arguments: [String],
+        lockPath: String = SingleInstanceLock.defaultPath(),
+        replaceTimeout: TimeInterval = replaceWaitTimeout
+    ) -> (action: LaunchAction, lock: SingleInstanceLock?) {
+        if isPreviewLaunch(arguments: arguments) {
+            return (.run, nil)
+        }
+        let wait = replacedPid(in: arguments) != nil ? replaceTimeout : 0
+        switch SingleInstanceLock.acquire(path: lockPath, waitTimeout: wait) {
+        case .acquired(let lock):
+            return (.run, lock)
+        case .alreadyHeld(let ownerToken):
+            let show = wantsShow(arguments: arguments)
+            if show, let ownerToken {
+                SingleInstanceLock.recordShowRequest(lockPath: lockPath, ownerToken: ownerToken)
+            }
+            return (.forwardAndExit(show: show), nil)
+        case .unavailable:
+            return (.run, nil)
+        }
+    }
+}
+
+/// Rate-limits repeated blocking AXObserver attachment attempts for a PID whose
+/// accessibility server rejected or failed registration, keeping the main actor responsive.
+struct ObserverRetryGate: Equatable {
+    static let defaultBackoff: Double = 5.0
+    private(set) var failedPid: Int32 = 0
+    private(set) var retryAfter: Double = 0
+
+    func shouldAttempt(pid: Int32, now: Double) -> Bool {
+        !(failedPid == pid && now < retryAfter)
+    }
+
+    mutating func recordFailure(pid: Int32, now: Double, backoff: Double = defaultBackoff) {
+        failedPid = pid
+        retryAfter = now + backoff
+    }
+
+    mutating func recordSuccess() {
+        reset()
+    }
+
+    mutating func reset() {
+        failedPid = 0
+        retryAfter = 0
+    }
+}
+
+/// Validates that an asynchronous AX focus probe completion still belongs to the
+/// exact frontmost application and epoch that initiated the sample.
+struct FocusSampleGuard: Equatable {
+    static func accepts(
+        ticket: Int,
+        currentEpoch: Int,
+        sampledPid: Int32,
+        targetPid: Int32?,
+        frontmostPid: Int32?,
+        sleeping: Bool,
+        screenLocked: Bool
+    ) -> Bool {
+        guard ticket == currentEpoch, !sleeping, !screenLocked else { return false }
+        guard let targetPid, let frontmostPid else { return false }
+        return sampledPid == targetPid && sampledPid == frontmostPid
     }
 }

@@ -2,9 +2,9 @@
   "schema_version": 1,
   "generator": "scripts/elden_kb.py",
   "counts": {
-    "total": 239,
+    "total": 240,
     "troubleshooting": 38,
-    "pitfalls": 178,
+    "pitfalls": 179,
     "playbook": 23
   },
   "entries": [
@@ -993,7 +993,7 @@
       "section": "13",
       "anchor": "#known-investigating",
       "start_line": 601,
-      "end_line": 613,
+      "end_line": 620,
       "title": "13. 近期社区上报、尚在排查中的已知现象与临时规避",
       "display_title": "近期社区上报、尚在排查中的已知现象与临时规避",
       "pitfalls": [],
@@ -1002,7 +1002,15 @@
         "EldenKeyboard.app",
         "elden-refreshd",
         "v1.0.3-elden",
-        "v1.0.4-elden"
+        "EldenCenter.app",
+        "Contents/Info.plist",
+        "Contents/Resources/TinyASR-LICENSE.txt",
+        "silero_vad.onnx",
+        "tinylid.bin",
+        "zh.tzf",
+        "en-ru-uk.tzf",
+        "en-es-it-pt.tzf",
+        "tinypar.tpar"
       ],
       "excerpt": "以下条目来自近期 GitHub 开放 Issue，根因或修复尚未最终合入验证，仅作现象对照与临时规避参考；复现时欢迎先运行 `sudo bash scripts/collect_blackbox_logs.sh` 附上脱敏日志协助定位。 `EldenKeyboard` 后台驻留导致息屏无法进入自动休眠（Issue #83，主线 PR #84 已修复）： 在 `v1.0.6-elden` 正式包上有实机反馈：`EldenKeyboard…"
     },
@@ -5133,7 +5141,7 @@
       "section": "#178",
       "anchor": "",
       "start_line": 2494,
-      "end_line": 2506,
+      "end_line": 2507,
       "title": "Pitfall #178 [P1] center_update_window_and_multiboot_sparse_guard",
       "display_title": "center_update_window_and_multiboot_sparse_guard",
       "severity": "P1",
@@ -5148,6 +5156,28 @@
         "ANDROID_SPARSE_MAGIC"
       ],
       "excerpt": "Issue #119 and #69. NSHostingController with sizingOptions=[.preferredContentSize] on SystemUpdate's animated SwiftUI window triggered an AppKit _postWindowNeedsUpdateConstraints NSGenericException crash on macOS 27.3; use NSHostingView wi…"
+    },
+    {
+      "id": "pitfall:179",
+      "source": "pitfalls",
+      "path": "config/pitfall_registry.toml",
+      "level": 2,
+      "section": "#179",
+      "anchor": "",
+      "start_line": 2509,
+      "end_line": 2522,
+      "title": "Pitfall #179 [P1] desktop_window_controls",
+      "display_title": "desktop_window_controls",
+      "severity": "P1",
+      "subsystem": "desktop_window_controls",
+      "pitfalls": [
+        179
+      ],
+      "related_troubleshooting": [],
+      "signatures": [
+        "desktop_window_controls"
+      ],
+      "excerpt": "A disabled close button can acknowledge AXPress. Recheck focus after leaving full screen. Minimize the QQ 7.0.6 login window to avoid a crash. Disable panel animations so a pending dismissal cannot hide a reopened panel."
     },
     {
       "id": "playbook:playbook",

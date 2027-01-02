@@ -81,6 +81,123 @@ enum KeyboardTransparency {
     }
 }
 
+enum VoiceEngine: String, CaseIterable, Codable, Sendable {
+    case doubao = "doubao"
+    case tinyASR = "tiny"
+    case systemDictation = "system"
+}
+
+// Forward-compatible decoding for optional string-backed enums: unknown future
+// values fall back to nil instead of rejecting the entire Typing.v2 payload.
+@propertyWrapper
+struct LossyEnum<Value: RawRepresentable & Equatable & Sendable>: Codable, Equatable, Sendable
+where Value.RawValue == String {
+    var wrappedValue: Value?
+
+    init(wrappedValue: Value? = nil) {
+        self.wrappedValue = wrappedValue
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            wrappedValue = nil
+        } else if let raw = try? container.decode(String.self) {
+            wrappedValue = Value(rawValue: raw)
+        } else {
+            wrappedValue = nil
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        if let wrappedValue {
+            try container.encode(wrappedValue.rawValue)
+        } else {
+            try container.encodeNil()
+        }
+    }
+}
+
+extension KeyedDecodingContainer {
+    func decode(
+        _ type: LossyEnum<VoiceEngine>.Type,
+        forKey key: Self.Key
+    ) throws -> LossyEnum<VoiceEngine> {
+        try decodeIfPresent(type, forKey: key) ?? LossyEnum(wrappedValue: nil)
+    }
+}
+
+extension KeyedEncodingContainer {
+    mutating func encode(
+        _ value: LossyEnum<VoiceEngine>,
+        forKey key: Self.Key
+    ) throws {
+        if let wrapped = value.wrappedValue {
+            try encode(wrapped.rawValue, forKey: key)
+        }
+    }
+}
+
+/// Hardware SRAM waveforms built into ErhaiButtons/EldenHaptics (dual AW86937 170Hz LRA).
+enum HapticMode: Int, Codable, CaseIterable, Sendable {
+    case crisp = 1   // 6ms resonant Hanning pulse
+    case medium = 2  // 12ms resonant Hanning pulse (legacy default)
+    case heavy = 3   // 18ms resonant Hanning pulse
+
+    var title: String {
+        switch self {
+        case .crisp: return "清脆 (6ms)"
+        case .medium: return "标准 (12ms)"
+        case .heavy: return "沉稳 (18ms)"
+        }
+    }
+
+    var duration: TimeInterval {
+        switch self {
+        case .crisp: return 0.006
+        case .medium: return 0.012
+        case .heavy: return 0.018
+        }
+    }
+}
+
+/// Motor routing mask for ErhaiButtons/EldenHaptics (bit0=left 0x5A, bit1=right 0x5B).
+enum HapticMotor: Int, Codable, CaseIterable, Sendable {
+    case both = 3
+    case left = 1
+    case right = 2
+
+    var title: String {
+        switch self {
+        case .both: return "双马达"
+        case .left: return "左马达"
+        case .right: return "右马达"
+        }
+    }
+}
+
+struct HapticConfig: Equatable, Sendable {
+    var mode: HapticMode = .medium
+    var intensity: Double = defaultIntensity
+    var motor: HapticMotor = .both
+
+    static let maxHardwareGain: UInt32 = 0x60 // 96 (75% full-scale kernel safety ceiling)
+    static let defaultIntensity = Double(0x4c) / Double(maxHardwareGain)
+
+    var hardwareGain: UInt32 {
+        let clamped = max(0, min(1.0, intensity))
+        return max(1, UInt32((clamped * Double(Self.maxHardwareGain)).rounded()))
+    }
+
+    /// Packed uint32 for ErhaiButtons "elden-haptic-pulse": (motorMask << 16) | (gain << 8) | wave.
+    var packedCommand: UInt32 {
+        (UInt32(motor.rawValue) << 16) | (hardwareGain << 8) | UInt32(mode.rawValue)
+    }
+
+    var duration: TimeInterval { mode.duration }
+}
+
 struct Shortcut: Codable, Identifiable, Equatable {
     var id = UUID().uuidString
     var name = ""
@@ -90,6 +207,7 @@ struct Shortcut: Codable, Identifiable, Equatable {
     var isHold: Bool { hold == true }
     var isVoice: Bool { id == Self.voice.id }
     static let voice = Shortcut(id: "豆包语音", name: "语音", key: "Z", command: false, control: true, hold: true)
+    static let systemDictation = Shortcut(id: voice.id, name: "听写", key: "", command: false, hold: false)
     static let starters = [
         Shortcut(name: "复制", key: "C"), Shortcut(name: "粘贴", key: "V"), Shortcut(name: "剪切", key: "X"),
         Shortcut(name: "全选", key: "A"), Shortcut(name: "撤销", key: "Z"), Shortcut(name: "重做", key: "Z", shift: true),
@@ -135,9 +253,32 @@ struct Preferences: Codable, Equatable {
     var shortcuts = [Shortcut]()
     var voice: Shortcut?
     var localVoice: Bool?
+    @LossyEnum var voiceEngine: VoiceEngine? = nil
     var speechLanguage: String?
-    var voiceShortcut: Shortcut { localVoice == true ? .voice : voice ?? .voice }
-    var voiceButtonTitle: String { voiceShortcut.isHold ? "按住说" : "语音" }
+    var resolvedVoiceEngine: VoiceEngine {
+        get {
+            if let voiceEngine { return voiceEngine }
+            return localVoice == true ? .tinyASR : .doubao
+        }
+        set {
+            voiceEngine = newValue
+            localVoice = newValue == .tinyASR
+        }
+    }
+    var voiceShortcut: Shortcut {
+        switch resolvedVoiceEngine {
+        case .doubao: return voice ?? .voice
+        case .tinyASR: return .voice
+        case .systemDictation: return .systemDictation
+        }
+    }
+    var voiceButtonTitle: String {
+        switch resolvedVoiceEngine {
+        case .doubao: return voiceShortcut.isHold ? "按住说" : "语音"
+        case .tinyASR: return "按住说"
+        case .systemDictation: return "听写"
+        }
+    }
     private var addedStarters: Bool?
 
     // Fixed entries share the existing hidden set but never enter the scrollable
@@ -548,12 +689,40 @@ struct Preferences: Codable, Equatable {
     var fuzzy = Set<String>()
     var sounds = kEldenKeyboardDefaults.object(forKey: "KeySounds") as? Bool ?? true
     var haptics = kEldenKeyboardDefaults.object(forKey: "KeyHaptics") as? Bool ?? true
+    var hapticMode: HapticMode?
+    var hapticIntensity: Double?
+    var hapticMotor: HapticMotor?
+    var spaceTrackpad2D: Bool?
+    var effectiveHapticMode: HapticMode {
+        get { hapticMode ?? .medium }
+        set { hapticMode = newValue }
+    }
+    var effectiveHapticIntensity: Double {
+        get { max(0.10, min(1.0, hapticIntensity ?? HapticConfig.defaultIntensity)) }
+        set { hapticIntensity = max(0.10, min(1.0, newValue)) }
+    }
+    var effectiveHapticMotor: HapticMotor {
+        get { hapticMotor ?? .both }
+        set { hapticMotor = newValue }
+    }
+    var hapticConfig: HapticConfig {
+        HapticConfig(mode: effectiveHapticMode, intensity: effectiveHapticIntensity, motor: effectiveHapticMotor)
+    }
+    var effectiveSpaceTrackpad2D: Bool {
+        get { spaceTrackpad2D == true }
+        set { spaceTrackpad2D = newValue }
+    }
     var auto = kEldenKeyboardDefaults.object(forKey: "AutoShowOnFocus") as? Bool ?? true
     var fullStyle: FullKeyboardStyle?
     var touchStyle: TouchLayoutStyle?
     var symbolStyle: SymbolPanelStyle?
     var selectionStyle: SelectionPadStyle?
     var showAccessBadge: Bool?
+    var showsGrip: Bool?
+    var gripHeight: Double?
+    var appearanceMode: KeyboardAppearanceMode?
+    var darkStartMinutes: Int?
+    var darkEndMinutes: Int?
     var effectiveFullStyle: FullKeyboardStyle {
         get { fullStyle ?? .standard }
         set { fullStyle = newValue }
@@ -574,6 +743,26 @@ struct Preferences: Codable, Equatable {
         get { showAccessBadge == true }
         set { showAccessBadge = newValue }
     }
+    var effectiveShowsGrip: Bool {
+        get { showsGrip ?? true }
+        set { showsGrip = newValue }
+    }
+    var effectiveGripHeight: CGFloat {
+        get { CGFloat(max(12.0, min(30.0, gripHeight ?? Double(KeyboardGeometry.gripSize.height)))) }
+        set { gripHeight = max(12.0, min(30.0, Double(newValue))) }
+    }
+    var effectiveAppearanceMode: KeyboardAppearanceMode {
+        get { appearanceMode ?? .system }
+        set { appearanceMode = newValue }
+    }
+    var effectiveDarkStartMinutes: Int {
+        get { AppearanceSchedule.clampMinutes(darkStartMinutes ?? AppearanceSchedule.defaultDarkStartMinutes) }
+        set { darkStartMinutes = AppearanceSchedule.clampMinutes(newValue) }
+    }
+    var effectiveDarkEndMinutes: Int {
+        get { AppearanceSchedule.clampMinutes(darkEndMinutes ?? AppearanceSchedule.defaultDarkEndMinutes) }
+        set { darkEndMinutes = AppearanceSchedule.clampMinutes(newValue) }
+    }
     // Keep number/symbol pages distinct for each originating keyboard.
     var geometryBase: String { (split ? "split." : "single.") + activeLetters.rawValue }
     var geometryLayout: String {
@@ -593,28 +782,45 @@ struct Preferences: Codable, Equatable {
 }
 
 @MainActor final class KeyboardState: ObservableObject {
-    private static func loadPreferences() -> Preferences {
-        var p = savedPreferences()
-        p.migrateToolbar()
-        p.addStarterKeys()
-        return p
+    nonisolated static func loadPreferences(from defaults: UserDefaults = kEldenKeyboardDefaults) -> Preferences {
+        var loaded = savedPreferences(from: defaults)
+        loaded.migrateToolbar()
+        loaded.addStarterKeys()
+        return loaded
     }
-    private static func savedPreferences() -> Preferences {
-        let defaults = kEldenKeyboardDefaults
+    private nonisolated static func savedPreferences(from defaults: UserDefaults) -> Preferences {
+        var loaded: Preferences
         if let data = defaults.data(forKey: "Typing.v2"),
-           let prefs = try? JSONDecoder().decode(Preferences.self, from: data) { return prefs }
-        guard let data = defaults.data(forKey: "Typing.v1"),
-              var old = try? JSONDecoder().decode(Preferences.self, from: data) else { return Preferences() }
-        // Move only the unchanged default toolbar. Preserve a user's pinned actions.
-        if old.order == Preferences.legacyTools && old.hidden == Preferences.oldHidden {
-            old.hidden = Preferences().hidden
+           let prefs = try? JSONDecoder().decode(Preferences.self, from: data) {
+            loaded = prefs
+        } else if let data = defaults.data(forKey: "Typing.v1"),
+                  var old = try? JSONDecoder().decode(Preferences.self, from: data) {
+            if old.order == Preferences.legacyTools && old.hidden == Preferences.oldHidden {
+                old.hidden = Preferences().hidden
+            }
+            loaded = old
+        } else {
+            loaded = Preferences()
         }
-        return old
+        if let externalAuto = defaults.object(forKey: "AutoShowOnFocus") as? Bool {
+            loaded.auto = externalAuto
+        }
+        return loaded
     }
     // A preview has its own output and does not persist layout changes.
     @Published var previewText: String?
     @Published var shortcutNotice: String?
-    @Published var packSnapshot: KeyboardPackSnapshot = KeyboardPackRegistry.loadSnapshot()
+    @Published var systemDictationActive = false
+    @Published var packSnapshot: KeyboardPackSnapshot = KeyboardPackRegistry.loadSnapshot() {
+        didSet {
+            if prefs.split && oldValue.usesIPadSplit != packSnapshot.usesIPadSplit {
+                customLayoutChanged?()
+            }
+        }
+    }
+    var usesIPadSplit: Bool {
+        prefs.split && board == .touch && panel.isEmpty && packSnapshot.usesIPadSplit
+    }
     private var lastAppliedLayoutSlotId: String? = nil
     @Published var activeCustomLayoutId: String? = nil {
         didSet {
@@ -748,9 +954,13 @@ struct Preferences: Codable, Equatable {
                     activeCustomLayoutId = layout.id
                     if prefs.board != .full { prefs.selectLayout(.full) }
                 } else if let firstRaw = layout.spec.mappedBoards?.first,
-                          let targetBoard = Board(rawValue: firstRaw) {
+                          let targetBoard = Board(rawValue: firstRaw), allowedBoards.contains(targetBoard) {
                     activeCustomLayoutId = nil
-                    prefs.board = targetBoard
+                    if layout.spec.isIPadSplit {
+                        prefs.selectLayout(.split, splitInput: .touch)
+                    } else {
+                        prefs.board = targetBoard
+                    }
                 }
             }
         } else if snap.activeLayoutId == nil, lastAppliedLayoutSlotId != nil {
@@ -788,6 +998,7 @@ struct Preferences: Codable, Equatable {
     }
 
     func selectTheme(_ themeId: String) {
+        guard !packSnapshot.safeMode else { return }
         if previewText == nil {
             KeyboardPackRegistry.saveActiveTheme(themeId, postNotification: true)
         }
@@ -814,6 +1025,8 @@ struct Preferences: Codable, Equatable {
 
     @discardableResult
     func setLayoutPackEnabled(_ layoutId: String, enabled: Bool) -> Bool {
+        guard !packSnapshot.safeMode,
+              let layout = packSnapshot.layouts.first(where: { $0.id == layoutId }) else { return false }
         var ids = packSnapshot.enabledLayoutIds
         if enabled {
             if !ids.contains(layoutId) { ids.append(layoutId) }
@@ -821,19 +1034,20 @@ struct Preferences: Codable, Equatable {
             guard ids.count > 1 || !ids.contains(layoutId) else { return false }
             ids.removeAll { $0 == layoutId }
         }
-        let finalIds: [String]
+        let selected = enabled && layout.spec.isIPadSplit ? layoutId : nil
         if previewText == nil {
-            finalIds = KeyboardPackRegistry.saveEnabledLayouts(ids, postNotification: false)
-        } else {
-            finalIds = ids.isEmpty ? [KeyboardLayoutSpec.defaultFullId] : ids
+            KeyboardPackRegistry.saveEnabledLayouts(ids, selecting: selected)
+            reloadPacks()
+            return true
         }
+        let active = selected ?? packSnapshot.activeLayoutId.flatMap { ids.contains($0) ? $0 : nil }
         let updated = KeyboardPackSnapshot(
             themes: packSnapshot.themes,
             layouts: packSnapshot.layouts,
             activeThemeId: packSnapshot.activeThemeId,
-            enabledLayoutIds: finalIds,
+            enabledLayoutIds: ids,
             safeMode: packSnapshot.safeMode,
-            activeLayoutId: packSnapshot.activeLayoutId,
+            activeLayoutId: active,
             lexiconPacks: packSnapshot.lexiconPacks,
             symbolPacks: packSnapshot.symbolPacks,
             shortcutPacks: packSnapshot.shortcutPacks,
@@ -857,7 +1071,7 @@ struct Preferences: Codable, Equatable {
 
     func resetPacksToDefault() {
         if previewText == nil {
-            KeyboardPackRegistry.resetKeyboardPacksToDefault(postNotification: false)
+            KeyboardPackRegistry.resetKeyboardPacksToDefault()
         }
         activeCustomLayoutId = nil
         reloadPacks()
@@ -1086,12 +1300,24 @@ struct TopStrip: View {
             if !layouts.isEmpty || !model.packSnapshot.customGridLayouts().isEmpty { layoutSwitch(layouts) }
         case Shortcut.voice.id:
             ShortcutButton(model: model, shortcut: model.prefs.voiceShortcut) {
+                let dictating = model.prefs.resolvedVoiceEngine == .systemDictation && model.systemDictationActive
+                let voiceTitle = dictating ? "结束听写" : model.prefs.voiceButtonTitle
                 HStack(spacing: 3) {
-                    if !model.usesNineSize { Image(systemName: "mic.fill") }
-                    Text(model.prefs.voiceButtonTitle)
-                }.font(.system(size: 13, weight: .medium))
-                    .frame(width: 62, height: 32)
-                    .background(toolBackground, in: RoundedRectangle(cornerRadius: 9))
+                    if !model.usesNineSize {
+                        Image(systemName: dictating ? "stop.circle.fill" : "mic.fill")
+                    }
+                    Text(voiceTitle).lineLimit(1)
+                }.font(.system(size: 13, weight: dictating ? .semibold : .medium))
+                    .padding(.horizontal, dictating ? 8 : 5)
+                    .frame(minWidth: 62).frame(height: 32)
+                    .foregroundStyle(dictating ? Color.accentColor : ink)
+                    .background(dictating ? Color.accentColor.opacity(0.18) : toolBackground,
+                                in: RoundedRectangle(cornerRadius: 9))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9)
+                            .stroke(dictating ? Color.accentColor.opacity(0.45) : .clear, lineWidth: 0.5)
+                    )
+                    .fixedSize()
             }
         case "快捷键":
             Button { model.action?("快捷键") } label: {
@@ -1183,12 +1409,24 @@ struct TopStrip: View {
                     LayoutMenu(model: model)
                     if model.prefs[showsTool: Shortcut.voice.id] {
                         ShortcutButton(model: model, shortcut: model.prefs.voiceShortcut) {
+                            let dictating = model.prefs.resolvedVoiceEngine == .systemDictation && model.systemDictationActive
+                            let voiceTitle = dictating ? "结束听写" : model.prefs.voiceButtonTitle
                             HStack(spacing: 3) {
-                                if !model.usesNineSize { Image(systemName: "mic.fill") }
-                                Text(model.prefs.voiceButtonTitle)
-                            }.font(.system(size: 13, weight: .medium))
-                                .frame(width: 62, height: 32)
-                                .background(toolBackground, in: RoundedRectangle(cornerRadius: 9))
+                                if !model.usesNineSize {
+                                    Image(systemName: dictating ? "stop.circle.fill" : "mic.fill")
+                                }
+                                Text(voiceTitle).lineLimit(1)
+                            }.font(.system(size: 13, weight: dictating ? .semibold : .medium))
+                                .padding(.horizontal, dictating ? 8 : 5)
+                                .frame(minWidth: 62).frame(height: 32)
+                                .foregroundStyle(dictating ? Color.accentColor : ink)
+                                .background(dictating ? Color.accentColor.opacity(0.18) : toolBackground,
+                                            in: RoundedRectangle(cornerRadius: 9))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9)
+                                        .stroke(dictating ? Color.accentColor.opacity(0.45) : .clear, lineWidth: 0.5)
+                                )
+                                .fixedSize()
                         }
                     }
                     Button { model.action?("快捷键") } label: {
@@ -1363,6 +1601,16 @@ struct KeyboardSettings: View {
         }
     }
 
+    private func minutesBinding(_ get: @escaping () -> Int, _ set: @escaping (Int) -> Void) -> Binding<Date> {
+        Binding(
+            get: { AppearanceSchedule.pickerDate(forMinutes: get()) },
+            set: { date in
+                let comps = Calendar.current.dateComponents([.hour, .minute], from: date)
+                set((comps.hour ?? 0) * 60 + (comps.minute ?? 0))
+            }
+        )
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if model.previewText == nil {
@@ -1495,6 +1743,35 @@ struct KeyboardSettings: View {
                         }
                         .accessibilityValue("\(Int(model.transparency.rounded()))%")
                     }
+                    Section("外观与深色模式") {
+                        AppearanceInlinePreview(model: model)
+                        Picker("键盘外观", selection: $model.prefs.effectiveAppearanceMode) {
+                            ForEach(KeyboardAppearanceMode.allCases, id: \.self) { mode in
+                                Text(mode.shortTitle).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        if model.prefs.effectiveAppearanceMode == .custom {
+                            HStack(spacing: 18) {
+                                DatePicker(
+                                    "进入深色",
+                                    selection: minutesBinding(
+                                        { model.prefs.effectiveDarkStartMinutes },
+                                        { model.prefs.effectiveDarkStartMinutes = $0 }
+                                    ),
+                                    displayedComponents: .hourAndMinute
+                                )
+                                DatePicker(
+                                    "恢复浅色",
+                                    selection: minutesBinding(
+                                        { model.prefs.effectiveDarkEndMinutes },
+                                        { model.prefs.effectiveDarkEndMinutes = $0 }
+                                    ),
+                                    displayedComponents: .hourAndMinute
+                                )
+                            }
+                        }
+                    }
                     Section("外观皮肤与布局包") {
                         Picker("键盘皮肤", selection: Binding(
                             get: { model.packSnapshot.activeThemeId },
@@ -1505,6 +1782,7 @@ struct KeyboardSettings: View {
                                     .tag(theme.id)
                             }
                         }
+                        .disabled(model.packSnapshot.safeMode)
                         if let desc = model.activeTheme.spec.description, !desc.isEmpty {
                             Text(desc).font(.caption).foregroundStyle(.secondary)
                         }
@@ -1523,15 +1801,68 @@ struct KeyboardSettings: View {
                                 )
                             )
                             .toggleStyle(.checkbox)
-                            .disabled(isLast)
+                            .disabled(isLast || model.packSnapshot.safeMode)
                         }
                         Button("重置默认皮肤与布局") {
                             model.resetPacksToDefault()
                         }
                     }
+                    Section("拖动横杆") {
+                        GripInlinePreview(model: model)
+                        Toggle("显示顶部拖动横杆", isOn: $model.prefs.effectiveShowsGrip)
+                        if model.prefs.effectiveShowsGrip {
+                            HStack(spacing: 10) {
+                                Text("拖动横杆高度")
+                                Slider(value: Binding(
+                                    get: { Double(model.prefs.effectiveGripHeight) },
+                                    set: { model.prefs.effectiveGripHeight = CGFloat($0) }
+                                ), in: 12...30, step: 2) {
+                                    Text("拖动横杆高度")
+                                }
+                                .labelsHidden()
+                                Text("\(Int(model.prefs.effectiveGripHeight.rounded())) pt")
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 42, alignment: .trailing)
+                            }
+                        }
+                    }
                     Section("按键反馈与权限") {
                         Toggle("按键音", isOn: $model.prefs.sounds)
                         Toggle("触感反馈", isOn: $model.prefs.haptics)
+                        if model.prefs.haptics {
+                            LabeledContent("震动模式") {
+                                Picker("震动模式", selection: $model.prefs.effectiveHapticMode) {
+                                    ForEach(HapticMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .frame(width: 260)
+                            }
+                            HStack(spacing: 10) {
+                                Text("震动强度")
+                                Slider(value: $model.prefs.effectiveHapticIntensity, in: 0.10...1.0, step: 0.01) {
+                                    Text("震动强度")
+                                } onEditingChanged: { editing in
+                                    if !editing { model.action?("试震") }
+                                }
+                                .labelsHidden()
+                                Text("\(Int((model.prefs.effectiveHapticIntensity * 100).rounded()))%")
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 38, alignment: .trailing)
+                                Button("试震") { model.action?("试震") }
+                                    .controlSize(.small)
+                            }
+                            LabeledContent("马达选择") {
+                                Picker("马达选择", selection: $model.prefs.effectiveHapticMotor) {
+                                    ForEach(HapticMotor.allCases, id: \.self) { Text($0.title).tag($0) }
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .frame(width: 210)
+                            }
+                        }
                         HStack {
                             Button("打开系统与App保护覆盖设置…") { model.action?("授权") }
                             Spacer()
@@ -1551,6 +1882,11 @@ struct KeyboardSettings: View {
                         Toggle("英文滑行选词后添加空格", isOn: $model.prefs.autoSpace).disabled(
                             model.mode != .english || !model.canGlide || !model.prefs.glide)
                         Toggle("在空格键上横滑移动光标", isOn: $model.prefs.spaceCursor)
+                        Toggle("长按空格启用 2D 光标触控板（触屏全拼）", isOn: $model.prefs.effectiveSpaceTrackpad2D)
+                            .disabled(!model.prefs.spaceCursor)
+                        Text("开启 2D 光标触控板后，在触屏全拼长按或拖动空格可自由移动光标，双指按住可扩选文本。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                     Section("长按") {
                         Toggle("长按输入键角符号", isOn: $model.prefs.alternate)
@@ -2333,7 +2669,9 @@ private struct WritingGestureInlinePreview: View {
                 HStack(spacing: 4) {
                     Image(systemName: "scribble.variable").font(.system(size: 13, weight: .medium))
                         .foregroundStyle(model.prefs.glide ? Color.accentColor : .secondary)
-                    Image(systemName: "arrow.left.and.right").font(.system(size: 11, weight: .medium))
+                    Image(systemName: model.prefs.spaceCursor && model.prefs.effectiveSpaceTrackpad2D
+                          ? "arrow.up.and.down.and.arrow.left.and.right" : "arrow.left.and.right")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(model.prefs.spaceCursor ? Color.accentColor : .secondary)
                 }
                 RoundedRectangle(cornerRadius: 3)
@@ -2345,8 +2683,11 @@ private struct WritingGestureInlinePreview: View {
             .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.7))
 
             VStack(alignment: .leading, spacing: 2) {
+                let spaceStatus = !model.prefs.spaceCursor
+                    ? "空格横滑移光标已关闭"
+                    : (model.prefs.effectiveSpaceTrackpad2D ? "空格 2D 光标触控板已开启" : "空格横滑移光标已开启")
                 Text("触控手势与长按").font(.system(size: 13, weight: .semibold))
-                Text("滑行输入\(model.prefs.glide ? "已开启" : "已关闭") · 空格横滑移光标\(model.prefs.spaceCursor ? "已开启" : "已关闭") · 长按 \(Int((model.prefs.delay * 1000).rounded()))ms")
+                Text("滑行输入\(model.prefs.glide ? "已开启" : "已关闭") · \(spaceStatus) · 长按 \(Int((model.prefs.delay * 1000).rounded()))ms")
                     .font(.system(size: 11.5)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -2419,6 +2760,104 @@ private struct TransparencyInlinePreview: View {
                         .font(.system(size: 11, weight: .medium)).foregroundStyle(Color.accentColor).monospacedDigit()
                 }
                 Text("所有布局与分体双翼共用同一透明度；顶部拖动横杆始终保持 100% 不透明。")
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+private struct GripInlinePreview: View {
+    @ObservedObject var model: KeyboardState
+
+    var body: some View {
+        let shown = model.prefs.effectiveShowsGrip
+        let h = model.prefs.effectiveGripHeight
+        let visualGap = shown ? (7.0 + (h - 12.0) / 18.0 * 11.0) : 0.0
+        let pillH = max(2.5, min(6.0, h * 0.20))
+
+        HStack(spacing: 12) {
+            VStack(spacing: 0) {
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(Color.primary.opacity(0.08))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 3)
+                            .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.7)
+                    )
+                    .overlay(
+                        Text("应用窗口")
+                            .font(.system(size: 8))
+                            .foregroundStyle(.secondary)
+                    )
+                    .frame(maxHeight: .infinity)
+
+                if shown {
+                    HStack(spacing: 3) {
+                        Spacer(minLength: 0)
+                        Capsule()
+                            .fill(Color.accentColor.opacity(0.85))
+                            .frame(width: 28, height: pillH)
+                        Spacer(minLength: 0)
+                    }
+                    .frame(height: visualGap)
+                    .background(Color.accentColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 2.5))
+                    .overlay(alignment: .trailing) {
+                        Rectangle()
+                            .fill(Color.accentColor.opacity(0.75))
+                            .frame(width: 1.5, height: max(4, visualGap - 2))
+                            .padding(.trailing, 3)
+                    }
+                    .padding(.vertical, 1)
+                } else {
+                    Spacer().frame(height: 2)
+                }
+
+                VStack(spacing: 2) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(Color.primary.opacity(0.14))
+                        .frame(height: 4)
+                    HStack(spacing: 2) {
+                        ForEach(0..<6, id: \.self) { _ in
+                            RoundedRectangle(cornerRadius: 1.5)
+                                .fill(Color.primary.opacity(0.20))
+                                .frame(height: 6)
+                        }
+                    }
+                }
+                .padding(3)
+                .background(Color.primary.opacity(0.09), in: RoundedRectangle(cornerRadius: 4))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.7)
+                )
+            }
+            .padding(4)
+            .frame(width: 82, height: 60)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.7))
+            .animation(.easeOut(duration: 0.14), value: shown)
+            .animation(.easeOut(duration: 0.10), value: h)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(shown ? "顶部拖动横杆 · \(Int(h.rounded())) pt" : "顶部拖动横杆已隐藏")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(shown ? .primary : .secondary)
+                    if !shown {
+                        Text("最大化空间")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                    } else if h <= 16 {
+                        Text("纤细紧凑")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                Text(shown
+                     ? "按住键盘上方胶囊可拖动位置；默认 30 pt，可按需调低高度减少占用空间。"
+                     : "隐藏后不再占用键盘上方高度，仍可拖动四角微调尺寸。")
                     .font(.system(size: 11.5)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -2637,11 +3076,13 @@ enum KeyboardGeometry {
 
     static let gripSize = CGSize(width: 104, height: 30)
 
-    static func gripFrame(for keyboard: CGRect, in screen: CGRect) -> CGRect {
+    static func gripFrame(for keyboard: CGRect, in screen: CGRect,
+                          height: CGFloat = gripSize.height) -> CGRect {
+        let clampedH = max(10, min(36, height))
         let above = keyboard.midY <= screen.midY
         return CGRect(x: keyboard.midX - gripSize.width / 2,
-                      y: above ? keyboard.maxY : keyboard.minY - gripSize.height,
-                      width: gripSize.width, height: gripSize.height)
+                      y: above ? keyboard.maxY : keyboard.minY - clampedH,
+                      width: gripSize.width, height: clampedH)
     }
 
     static func fit(_ size: CGSize, in available: CGSize, nine: Bool = false,
@@ -2870,5 +3311,188 @@ struct SymbolPanelLayout {
             x += w + gap
         }
         self.bottomRects = bottom
+    }
+}
+
+/// Frame-rate independent damped 2D cursor trackpad physics for optional iOS-style Touch Spacebar Trackpad.
+/// Uses exponential low-pass filtering (consistent damping across 60/120/165Hz), smoothstep velocity
+/// scaling, gentle axis bias to prevent accidental line jumps during horizontal scrubbing, and
+/// direction-reversal residual damping for crisp micro-corrections.
+struct SpaceTrackpadEngine {
+    var dampingTau: TimeInterval = 0.022
+    var stepX: CGFloat = 11.5
+    var stepY: CGFloat = 22.0
+
+    private(set) var active = false
+    private(set) var filteredPoint: CGPoint = .zero
+    private var lastTime: TimeInterval = 0
+    private var accumX: CGFloat = 0
+    private var accumY: CGFloat = 0
+
+    mutating func begin(at point: CGPoint, time: TimeInterval) {
+        active = true
+        filteredPoint = point
+        lastTime = time
+        accumX = 0
+        accumY = 0
+    }
+
+    mutating func reset() {
+        active = false
+        accumX = 0
+        accumY = 0
+        lastTime = 0
+    }
+
+    /// Updates the damped finger position and returns integer (dx, dy) cursor steps.
+    /// Positive dx = right, negative dx = left; positive dy = down (flipped canvas), negative dy = up.
+    mutating func update(to rawPoint: CGPoint, time: TimeInterval) -> (dx: Int, dy: Int) {
+        guard active else { return (0, 0) }
+        let dt = max(0.001, min(0.10, time - lastTime))
+        lastTime = time
+
+        let alpha = CGFloat(1.0 - exp(-dt / dampingTau))
+        let prev = filteredPoint
+        let next = CGPoint(
+            x: prev.x + alpha * (rawPoint.x - prev.x),
+            y: prev.y + alpha * (rawPoint.y - prev.y)
+        )
+        filteredPoint = next
+
+        let dxRaw = next.x - prev.x
+        let dyRaw = next.y - prev.y
+        let speed = hypot(dxRaw, dyRaw) / CGFloat(dt)
+
+        // Smoothstep velocity gain: 1.0x below 180 pt/s for single-char precision,
+        // ramping smoothly up to 1.75x at 650 pt/s for effortless line traversal.
+        let t = max(0, min(1, (speed - 180) / 470))
+        let gain: CGFloat = 1.0 + 0.75 * (t * t * (3 - 2 * t))
+
+        // Gentle axis bias prevents accidental line jumps while scrubbing horizontally.
+        let ax = abs(dxRaw), ay = abs(dyRaw)
+        let yBias: CGFloat = (ax > ay * 2.4 && ax > 0.4) ? 0.25 : 1.0
+        let xBias: CGFloat = (ay > ax * 2.4 && ay > 0.4) ? 0.35 : 1.0
+
+        let effDX = dxRaw * gain * xBias
+        let effDY = dyRaw * gain * yBias
+
+        // Reversal damping clears stale opposite-sign residual so nudging back 1 char feels crisp.
+        if (effDX > 0.6 && accumX < 0) || (effDX < -0.6 && accumX > 0) { accumX *= 0.25 }
+        if (effDY > 0.8 && accumY < 0) || (effDY < -0.8 && accumY > 0) { accumY *= 0.25 }
+
+        accumX += effDX
+        accumY += effDY
+
+        let outX = Int((accumX / stepX).rounded(.towardZero))
+        let outY = Int((accumY / stepY).rounded(.towardZero))
+        if outX != 0 { accumX -= CGFloat(outX) * stepX }
+        if outY != 0 { accumY -= CGFloat(outY) * stepY }
+        return (max(-12, min(12, outX)), max(-8, min(8, outY)))
+    }
+}
+
+private struct AppearanceInlinePreview: View {
+    @ObservedObject var model: KeyboardState
+    @Environment(\.colorScheme) private var systemScheme
+
+    var body: some View {
+        switch model.prefs.effectiveAppearanceMode {
+        case .custom, .solar:
+            TimelineView(.everyMinute) { context in
+                preview(at: context.date)
+            }
+        case .system, .light, .dark:
+            preview(at: Date())
+        }
+    }
+
+    private func preview(at date: Date) -> some View {
+        let p = model.prefs
+        let info = AppearanceSchedule.statusSummary(
+            mode: p.effectiveAppearanceMode,
+            darkStartMinutes: p.effectiveDarkStartMinutes,
+            darkEndMinutes: p.effectiveDarkEndMinutes,
+            themeDark: model.activeTheme.spec.forcedAppearanceName.map { $0 == .darkAqua },
+            date: date
+        )
+        let previewDark = info.isDark ?? (systemScheme == .dark)
+
+        return HStack(spacing: 12) {
+            ZStack(alignment: .topTrailing) {
+                VStack(spacing: 3) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(previewDark ? Color.white.opacity(0.14) : Color.black.opacity(0.10))
+                        .frame(height: 5)
+                    ForEach(0..<2, id: \.self) { _ in
+                        HStack(spacing: 2.5) {
+                            ForEach(0..<5, id: \.self) { _ in
+                                RoundedRectangle(cornerRadius: 2)
+                                    .fill(previewDark ? Color.white.opacity(0.22) : Color.white.opacity(0.92))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 2)
+                                            .strokeBorder(previewDark ? Color.white.opacity(0.10) : Color.black.opacity(0.10), lineWidth: 0.5)
+                                    )
+                                    .frame(height: 8)
+                            }
+                        }
+                    }
+                    HStack(spacing: 2.5) {
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(previewDark ? Color.white.opacity(0.15) : Color.black.opacity(0.08))
+                            .frame(width: 14, height: 8)
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(previewDark ? Color.white.opacity(0.24) : Color.white.opacity(0.92))
+                            .frame(height: 8)
+                        RoundedRectangle(cornerRadius: 2)
+                            .fill(Color.accentColor.opacity(previewDark ? 0.72 : 0.60))
+                            .frame(width: 14, height: 8)
+                    }
+                }
+                .padding(6)
+                .frame(width: 82, height: 60)
+                .background(
+                    LinearGradient(
+                        colors: previewDark
+                            ? [Color(white: 0.14), Color(white: 0.08)]
+                            : [Color(white: 0.94), Color(white: 0.86)],
+                        startPoint: .top, endPoint: .bottom
+                    ),
+                    in: RoundedRectangle(cornerRadius: 7)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .strokeBorder(previewDark ? Color.white.opacity(0.18) : Color.black.opacity(0.16), lineWidth: 0.8)
+                )
+
+                Image(systemName: previewDark ? "moon.stars.fill" : "sun.max.fill")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(previewDark ? Color.indigo : Color.orange)
+                    .padding(3.5)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .padding(3)
+            }
+            .animation(.easeOut(duration: 0.16), value: previewDark)
+
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 6) {
+                    Text(info.headline)
+                        .font(.system(size: 13, weight: .semibold))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(info.badge)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .padding(.horizontal, 6).padding(.vertical, 1.5)
+                        .background(
+                            (previewDark ? Color.indigo : Color.orange).opacity(0.14),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(previewDark ? Color.indigo : Color.orange)
+                }
+                Text(info.detail)
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 2)
     }
 }

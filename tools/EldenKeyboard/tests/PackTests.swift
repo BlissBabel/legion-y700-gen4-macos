@@ -3,28 +3,21 @@ import Foundation
 
 enum PackTests {
     static func run() throws {
-        // 1. All 4 builtin themes & 4 builtin layouts exist and clamp cleanly
-        precondition(KeyboardThemeSpec.builtinThemes.count == 4, "expected 4 builtin keyboard themes")
-        precondition(KeyboardLayoutSpec.builtinLayouts.count == 4, "expected 4 builtin keyboard layouts")
-        for theme in KeyboardThemeSpec.builtinThemes {
-            let encoded = try JSONEncoder().encode(theme)
-            let decoded = try JSONDecoder().decode(KeyboardThemeSpec.self, from: encoded)
-            precondition(decoded == theme)
-            precondition(decoded.clampedPanelOpacity >= 0.15 && decoded.clampedPanelOpacity <= 1.0)
-            precondition(decoded.clampedKeyCornerRadius >= 2 && decoded.clampedKeyCornerRadius <= 18)
-        }
+        // Fallbacks remain available without optional packs.
+        precondition(KeyboardThemeSpec.builtinThemes.count == 4)
+        precondition(!KeyboardThemeSpec.builtinThemes[0].usesSplitGlassContainer)
+        precondition(KeyboardLayoutSpec.builtinLayouts.count == 4)
 
-        // 2. Bundled plugins/builtin/keyboard-packs/ pass Protocol v2 discovery (8 packs)
+        // Load bundled themes and layouts through the same discovery path as the worker.
         let repoRoot = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .deletingLastPathComponent().deletingLastPathComponent()
         let bundledDir = repoRoot.appendingPathComponent("plugins/builtin/keyboard-packs", isDirectory: true)
         let emptyDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("elden-kbpack-empty-\(UUID().uuidString)", isDirectory: true)
-        let userDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("elden-kbpack-user-\(UUID().uuidString)", isDirectory: true)
+        let userDir = emptyDir.appendingPathComponent("Plugins", isDirectory: true)
         let slotURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("elden-kbpack-slot-\(UUID().uuidString).json")
         let safeFlagURL = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("elden-kbpack-safe-\(UUID().uuidString).flag")
         defer {
             try? FileManager.default.removeItem(at: emptyDir)
-            try? FileManager.default.removeItem(at: userDir)
             try? FileManager.default.removeItem(at: slotURL)
             try? FileManager.default.removeItem(at: safeFlagURL)
         }
@@ -32,8 +25,57 @@ enum PackTests {
         try FileManager.default.createDirectory(at: userDir, withIntermediateDirectories: true)
 
         let discoveredBundled = EldenPluginDiscovery.discoverAll(builtinDir: bundledDir, adminDir: emptyDir, userDir: emptyDir)
-        precondition(discoveredBundled.count == 13, "expected 13 bundled keyboard packs (8 core + 5 v2.1 content), got \(discoveredBundled.count)")
+        precondition(discoveredBundled.count == 15, "expected 15 bundled keyboard packs (10 core + 5 v2.1 content), got \(discoveredBundled.count)")
         precondition(discoveredBundled.allSatisfy { !$0.manifest.parsedKind.executesCode })
+
+        func snapshot() -> KeyboardPackSnapshot {
+            KeyboardPackRegistry.loadSnapshot(
+                builtinDir: bundledDir, adminDir: emptyDir, userDir: userDir,
+                slotStateURL: slotURL, safeModeFlagURL: safeFlagURL)
+        }
+        let bundled = snapshot()
+        precondition(bundled.themes.count == 5 && bundled.layouts.count == 5)
+        for theme in bundled.themes {
+            let encoded = try JSONEncoder().encode(theme.spec)
+            let decoded = try JSONDecoder().decode(KeyboardThemeSpec.self, from: encoded)
+            precondition(decoded == theme.spec)
+            precondition(decoded.clampedPanelOpacity >= 0.15 && decoded.clampedPanelOpacity <= 1.0)
+            precondition(decoded.clampedKeyCornerRadius >= 2 && decoded.clampedKeyCornerRadius <= 18)
+        }
+        let ipad = "org.elden.builtin.keyboard.layout.split_ipad"
+        let liquid = "org.elden.builtin.keyboard.theme.split_liquid_glass"
+        precondition(!bundled.usesIPadSplit && !bundled.activeTheme.spec.usesSplitGlassContainer)
+        precondition(bundled.enabledLayoutIds == KeyboardLayoutSpec.defaultEnabledLayoutIds)
+        let slots = EldenSlotSelectionStore(activeSlots: ["keyboard.layout": ipad, "keyboard.theme": liquid])
+        try slots.save(to: slotURL)
+        let selected = snapshot()
+        precondition(selected.usesIPadSplit && selected.activeTheme.spec.usesSplitGlassContainer)
+        precondition(selected.enabledLayoutIds.contains(ipad) && selected.enabledBoards(includeSplit: true).contains(.split))
+        precondition(!selected.enabledBoards(includeSplit: false).contains(.split))
+        try Data("1".utf8).write(to: safeFlagURL)
+        let safeSplit = snapshot()
+        precondition(!safeSplit.usesIPadSplit && safeSplit.activeTheme.id == KeyboardThemeSpec.defaultGlassId)
+        try FileManager.default.removeItem(at: safeFlagURL)
+
+        var trust = EldenPluginTrustStore()
+        let trustURL = emptyDir.appendingPathComponent("plugin_state.json")
+        for plugin in discoveredBundled where plugin.id == ipad || plugin.id == liquid {
+            trust.setEnabled(plugin, enabled: false)
+        }
+        try trust.save(to: trustURL)
+        let disabled = snapshot()
+        precondition(!disabled.usesIPadSplit && disabled.activeLayoutId == nil)
+        precondition(!disabled.enabledLayoutIds.contains(ipad) && disabled.activeTheme.id == KeyboardThemeSpec.defaultGlassId)
+        precondition(!disabled.themes.contains { $0.id == liquid })
+        try FileManager.default.removeItem(at: trustURL)
+        KeyboardPackRegistry.saveEnabledLayouts(bundled.enabledLayoutIds, slotStateURL: slotURL, postNotification: false)
+        precondition(!snapshot().usesIPadSplit && snapshot().activeTheme.spec.usesSplitGlassContainer)
+        KeyboardPackRegistry.saveEnabledLayouts(selected.enabledLayoutIds, selecting: ipad, slotStateURL: slotURL, postNotification: false)
+        precondition(snapshot().usesIPadSplit)
+        KeyboardPackRegistry.resetKeyboardPacksToDefault(slotStateURL: slotURL, postNotification: false)
+        let reset = snapshot()
+        precondition(!reset.usesIPadSplit && reset.activeTheme.id == KeyboardThemeSpec.defaultGlassId)
+        precondition(reset.activeLayoutId == nil && reset.enabledLayoutIds == bundled.enabledLayoutIds)
 
         // 3. Community theme with valid sound asset & path-traversal sound asset (traversal must be dropped)
         let goodThemeDir = userDir.appendingPathComponent("good-theme", isDirectory: true)
@@ -158,6 +200,6 @@ enum PackTests {
         precondition(cleanCands.count == 1)
         precondition(cleanCands[0].text == "你好")
         precondition(cleanCands[0].consumed == 4)
-        print("PASS: keyboard theme/layout/v2.1 content packs, 13 bundled v2 manifests, IME gate, sound traversal guard, and safe mode")
+        print("PASS: keyboard theme/layout/v2.1 content packs, 15 bundled v2 manifests, IME gate, sound traversal guard, and safe mode")
     }
 }
